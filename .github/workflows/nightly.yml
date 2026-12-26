@@ -69,6 +69,12 @@ jobs:
           blood check
           if($LASTEXITCODE){throw 'Blood check failed'}
           ./scripts/build-winblood-msi.ps1 -PublicNightly -Version "0.3.$env:GITHUB_RUN_NUMBER"
+      - name: Exercise install, repair and removal on the disposable runner
+        if: steps.plan.outputs.skip != 'true' && github.ref == 'refs/heads/main' && github.repository == 'HumanDotPy/WinBlood'
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/test-hosted-install.ps1 -Version "0.3.$env:GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.publish == 'true'
         with:
