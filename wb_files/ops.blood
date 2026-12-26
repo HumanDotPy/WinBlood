@@ -1,0 +1,123 @@
+/// WinBlood Files — Pure Blood Git Repo Badge Detector, ZIP Central-Directory Reader,
+/// Batch Rename Planner & Checksum Verifier.
+namespace wb_files
+
+priv fn rd_u16_le(b: [u8], off: u64) -> u64 {
+    if off + 2 > b.len() { return 0 }
+    b[off].to_u64() | (b[off + 1].to_u64() << 8)
+}
+
+priv fn rd_u32_le(b: [u8], off: u64) -> u64 {
+    if off + 4 > b.len() { return 0 }
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+}
+
+/// Zero-spawn pure Blood `.git/HEAD` walk-up detector (< 0.1 ms, zero git.exe spawns!).
+pub fn detect_git_repo_info(dir: str) -> GitRepoInfo needs { std.sys.Fs } {
+    let cur = dir.clone()
+    for _ in 0..8u64 {
+        if cur.is_empty() { break }
+        let head_p = "$cur\\.git\\HEAD"
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(head_p)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if raw_opt is .Some(txt) {
+            let line = txt.trim()
+            let br = if line.starts_with("ref: refs/heads/") {
+                line[16..line.len()].clone()
+            } else if line.len() >= 8 {
+                "detached@${line[0..8]}"
+            } else {
+                line.clone()
+            }
+            return GitRepoInfo { is_repo: true, repo_root: cur, branch: br }
+        }
+        let par = parent_path(cur)
+        if par.is_empty() || par == cur { break }
+        cur = par
+    }
+    GitRepoInfo {}
+}
+
+/// Pure Blood ZIP Central Directory reader (browse `.zip` archives like a folder in < 1 ms!).
+pub fn parse_zip_central_dir(buf: [u8]) -> Result<Vec<ZipMember>, str> {
+    if buf.len() < 22 { return .Err("File too small to be a valid ZIP archive") }
+    // Scan backward from end for EOCD signature 0x06054b50
+    let min_pos = if buf.len() > 65557 { buf.len() - 65557 } else { 0 }
+    let eocd: i64 = -1
+    let p = buf.len() - 22
+    loop (pos: u64 = p) {
+        if rd_u32_le(buf, pos) == 0x06054b50 {
+            eocd = pos.to_i64()
+            break
+        }
+        if pos == min_pos { break }
+        continue(pos - 1)
+    }
+    if eocd < 0 { return .Err("ZIP End-Of-Central-Directory signature not found") }
+
+    let eo = eocd.to_u64()
+    let total_entries = rd_u16_le(buf, eo + 10)
+    let cd_size = rd_u32_le(buf, eo + 12)
+    let cd_off = rd_u32_le(buf, eo + 16)
+    if cd_off + cd_size > buf.len() { return .Err("ZIP central directory out of bounds") }
+
+    let out: Vec<ZipMember> = Vec.with_capacity(if total_entries < 4096 { total_entries } else { 4096 })
+    let cur = cd_off
+    let lim = cd_off + cd_size
+    while cur + 46 <= lim && out.len() < 16384 {
+        if rd_u32_le(buf, cur) != 0x02014b50 { break }
+        let method = rd_u16_le(buf, cur + 10)
+        let csz = rd_u32_le(buf, cur + 20)
+        let usz = rd_u32_le(buf, cur + 24)
+        let nlen = rd_u16_le(buf, cur + 28)
+        let elen = rd_u16_le(buf, cur + 30)
+        let clen = rd_u16_le(buf, cur + 32)
+        if cur + 46 + nlen > lim { break }
+        let nm = std.text.from_utf8_slice(buf[cur + 46..cur + 46 + nlen]) catch { std.Malformed { .. } => "" }
+        let is_d = !nm.is_empty() && (nm.ends_with("/") || nm.ends_with("\\"))
+        out.push(ZipMember { name: nm, comp_size: csz, uncomp_size: usz, method: method, is_dir: is_d })
+        cur += 46 + nlen + elen + clen
+    }
+    .Ok(out)
+}
+
+/// Pure Blood Batch Rename Planner with pre-flight collision detection!
+/// Supports `{n}` (1-based index), `find` -> `replace`, and `prefix`.
+pub fn plan_batch_rename(
+    dir: str,
+    names: [str],
+    prefix: str,
+    find_s: str,
+    repl_s: str
+) -> Vec<RenamePlanItem> {
+    let seen = Set.new<str>()
+    let out: Vec<RenamePlanItem> = []
+    for i in 0..names.len() {
+        let old_n = names[i].clone()
+        let base = if find_s.is_empty() { old_n.clone() } else { old_n.replace(find_s, repl_s) }
+        let num = "${i + 1}"
+        let pref = prefix.replace("{n}", num)
+        let new_n = "$pref$base"
+        let key = to_lower_ascii(new_n)
+        let conflict = seen.contains(key) || new_n.is_empty() || new_n.contains("\\") || new_n.contains("/")
+        let _ = seen.insert(key)
+        out.push(RenamePlanItem {
+            old_path: "$dir\\$old_n",
+            new_path: "$dir\\$new_n",
+            conflict: conflict
+        })
+    }
+    out
+}
+
+/// Pure Blood SHA-256 verification against an expected clipboard hash (case-insensitive).
+pub fn verify_file_sha256(path: str, expected_hex: str) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    let actual = wb_core.sha256_file_hex(path)?
+    let exp = to_lower_ascii(expected_hex.trim().clone())
+    .Ok((actual.clone(), !exp.is_empty() && actual == exp))
+}

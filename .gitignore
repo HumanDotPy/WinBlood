@@ -1,0 +1,7 @@
+.blood/
+bench/tmp_*/
+bench/*.exe
+*.tmp
+*.old
+.wix/
+artifacts/

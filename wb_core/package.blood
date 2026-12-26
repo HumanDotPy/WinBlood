@@ -1,0 +1,6 @@
+Package {
+    name: "wb_core"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs]
+    test_caps: [.Clock, .Env, .Fs]
+}

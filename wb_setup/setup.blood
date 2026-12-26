@@ -1,0 +1,111 @@
+/// WinBlood Setup — Visual Desktop Component Picker, 15-Min Try Mode, Signed Manifest Verifier & Tests.
+namespace wb_setup
+
+extern service WbSetupWin {
+    fn installed() -> u8 = "wb_setup_installed"
+    fn update_config(scheduled: u8, mut version: [u8]) -> i32 = "wb_setup_update_config"
+    fn fetch_releases(mut data: [u8]) -> i32 = "wb_setup_fetch_releases"
+    fn update_notice(state: u8, version: [u8]) -> u8 = "wb_setup_update_notice"
+    fn edit(look: [u8], following: u8, failed: u8) -> u64 = "wb_setup_edit"
+    fn component(title: [u8], binary: [u8], summary: [u8], selected: u8) -> u8 = "wb_setup_component"
+    fn ui_run(dist_dir: [u8], preview_mode: u8) -> i32 = "wb_setup_ui_run"
+}
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { WbSetupWin } {
+        if args.len() > 0 && (args[0] == "--check-updates" || args[0] == "--scheduled") {
+            return check_updates(args[0] == "--scheduled")
+        }
+        if args.len() > 0 && args[0] == "catalog" {
+            out_ln(std.json.encode<Vec<WbComponent>>(winblood_catalog()))
+            return 0
+        }
+        if args.len() > 1 && args[0] == "plan" {
+            let sel: Vec<str> = []
+            for i in 1..args.len() { sel.push(args[i].clone()) }
+            out_ln(std.json.encode<Vec<InstallPlanStep>>(resolve_install_order(sel)))
+            return 0
+        }
+        if args.len() > 1 && args[0] == "verify" {
+            match verify_staged_release_dir(args[1]) {
+                .Ok(rep) => {
+                    out_ln(std.json.encode<ManifestVerifyReport>(rep))
+                    return if rep.ok { 0 } else { 2 }
+                }
+                .Err(e) => {
+                    out_ln("{\"ok\":false,\"error\":\"$e\"}")
+                    return 2
+                }
+            }
+        }
+        let preview: u8 = 0
+        let ddir = ""
+        if (args.len() > 0 && args[0] == "--personalize") || (args.len() == 0 && WbSetupWin.installed() == 1) {
+            provide { wb_native.Appearance } { return personalize() }
+        }
+        for a in args {
+            if a == "--preview" { preview = 1 }
+            else if !a.starts_with("-") { ddir = a.clone() }
+        }
+        provide { wb_native.Appearance } { wb_native.apply_theme() }
+        for app in winblood_catalog() {
+            if WbSetupWin.component(app.display_name, app.binary_name, app.description, if app.default_selected { 1 } else { 0 }) == 0 {
+                return 1
+            }
+        }
+        let rc = WbSetupWin.ui_run(ddir, preview)
+        if rc == 0 { 0 } else { 1 }
+    }
+}
+
+test "wb_setup resolves transitive component dependencies and verifies SHA-256 staged manifest" {
+    // Selecting only wb_bar automatically pulls in wb_search and wb_files BEFORE wb_bar!
+    let steps = resolve_install_order(["wb_bar"])
+    assert steps.len() == 3
+    assert steps[2].component_id == "wb_bar"
+
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/stage")
+        let _ = try std.sys.write_text("/stage/wb-files.exe", "abc")
+        let m = "winblood-manifest 1\nversion v0.1.0\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad wb-files.exe wb_files\n"
+        let _ = try std.sys.write_text("/stage/manifest.txt", m)
+        assert verify_staged_release_dir("/stage") is .Ok(rep) && rep.ok && rep.matched_files == 1
+
+        // Tampered file fails fail-closed!
+        let _ = try std.sys.write_text("/stage/wb-files.exe", "tampered")
+        assert verify_staged_release_dir("/stage") is .Ok(bad) && !bad.ok && bad.mismatches.len() == 1
+    }
+}
+
+priv fn personalize() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.Env, std.sys.Fs } {
+    let path = wb_native.theme_path()
+    let t = wb_core.load_theme(path)
+    let looks = ["RequiemDark", "RequiemLight", "Terminal", "Ruby", "Classic"]
+    let failed: u8 = 0
+    loop {
+        wb_native.preview(t)
+        let action = WbSetupWin.edit(t.name, if t.follow_windows { 1 } else { 0 }, failed)
+        if action == 0 { return 0 }
+        if action == 1 {
+            if wb_core.save_theme(path, t) { return 0 }
+            failed = 1
+        } else if action >= 10 && action < 15 {
+            t = wb_core.change_look(t, looks[action - 10])
+        } else if action == 15 { t.follow_windows = !t.follow_windows }
+        else if action == 16 { t.accent_rgb = 0x1000000 }
+        else if action == 17 { t.accent_rgb = wb_core.preset_theme(t.name).accent_rgb }
+        else if action == 18 { t.corner_radius = if t.corner_radius == 0 { 8 } else { 0 } }
+        else if action == 19 { t.bar_edge = if t.bar_edge == "bottom" { "top" } else { "bottom" } }
+        else if action == 20 { t.bar_centered = !t.bar_centered }
+        else if action == 21 { t.bar_height_px = if t.bar_height_px >= 60 { 36 } else { t.bar_height_px + 4 } }
+        else if action == 22 { t.bar_opacity_pct = if t.bar_opacity_pct >= 100 { 80 } else { std.num.min(t.bar_opacity_pct + 4, 100) } }
+        else if action == 23 { t.bar_auto_hide = !t.bar_auto_hide }
+        else if action == 24 { t.enable_gpu_glass = !t.enable_gpu_glass }
+        else if action >= 0x2000000 { t.accent_rgb = action - 0x2000000 }
+    }
+}

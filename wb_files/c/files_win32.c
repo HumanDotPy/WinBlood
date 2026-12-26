@@ -1,0 +1,1076 @@
+#include "../../wb_native/c/theme.h"
+// WinBlood Files — Narrow High-Speed Win32 File I/O & Tabbed Presentation Shim (`wb_files_*`)
+// Pure Blood (`model.blood`, `ops.blood`, `files.blood`) owns natural sorting, long-path rules,
+// Git repo detection, ZIP central-directory parsing, SHA-256 verification & batch-rename planning.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#define _CRT_SECURE_NO_WARNINGS
+#pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")
+#include <windows.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+
+static void copy_u8_z(const uint8_t* s, size_t n, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!s || n == 0) { out[0] = '\0'; return; }
+    if (n >= cap) n = cap - 1;
+    memcpy(out, s, n);
+    out[n] = '\0';
+}
+
+// Convert UTF-8 path to extended-length UTF-16LE (\\?\...) when >= 240 chars
+static int utf8_to_wide_ext(const char* u8, WCHAR* out, int cap) {
+    WCHAR tmp[1024];
+    int n = MultiByteToWideChar(CP_UTF8, 0, u8, -1, tmp, 1023);
+    if (n <= 0) { out[0] = L'\0'; return 0; }
+    for (int i = 0; tmp[i]; ++i) if (tmp[i] == L'/') tmp[i] = L'\\';
+    size_t len = wcslen(tmp);
+    if (len >= 240 && wcsncmp(tmp, L"\\\\?\\", 4) != 0) {
+        if (tmp[0] == L'\\' && tmp[1] == L'\\') {
+            _snwprintf(out, (size_t)cap - 1, L"\\\\?\\UNC\\%ls", tmp + 2);
+        } else {
+            _snwprintf(out, (size_t)cap - 1, L"\\\\?\\%ls", tmp);
+        }
+        out[cap - 1] = L'\0';
+        return (int)wcslen(out);
+    }
+    wcsncpy_s(out, (size_t)cap, tmp, _TRUNCATE);
+    return (int)wcslen(out);
+}
+
+static uint64_t ft_to_unix(const FILETIME* ft) {
+    uint64_t t = ((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    return (t > 116444736000000000ULL) ? ((t - 116444736000000000ULL) / 10000000ULL) : 0;
+}
+
+// ============================================================================
+// 1. High-Speed Directory Listing (FindFirstFileExW + LARGE_FETCH + >260 paths)
+// ============================================================================
+
+int32_t wb_files_list_dir_tsv(const uint8_t* dir_u8, size_t dlen, uint8_t* out_buf, size_t out_cap) {
+    if (!dir_u8 || dlen == 0 || !out_buf || out_cap < 32) return 0;
+    char dir[1024]; copy_u8_z(dir_u8, dlen, dir, sizeof(dir));
+    WCHAR wdir[1060], wpat[1080];
+    if (!utf8_to_wide_ext(dir, wdir, 1060)) return 0;
+    size_t wl = wcslen(wdir);
+    if (wl > 0 && wdir[wl - 1] == L'\\') _snwprintf(wpat, 1079, L"%ls*", wdir);
+    else _snwprintf(wpat, 1079, L"%ls\\*", wdir);
+    wpat[1079] = L'\0';
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(wpat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+
+    char* dst = (char*)out_buf;
+    size_t pos = 0;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
+            continue;
+        char un[512];
+        if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, un, sizeof(un) - 1, NULL, NULL) <= 0) continue;
+        int is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+        int is_h = (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ? 1 : 0;
+        uint64_t sz = is_d ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
+        uint64_t mt = ft_to_unix(&fd.ftLastWriteTime);
+        if (pos + strlen(un) + 64 >= out_cap) break;
+        pos += (size_t)snprintf(dst + pos, out_cap - pos, "%s\t%d\t%d\t%llu\t%llu\n",
+            un, is_d, is_h, (unsigned long long)sz, (unsigned long long)mt);
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    dst[pos] = '\0';
+    return (int32_t)pos;
+}
+
+// ============================================================================
+// 2. Parallel Multi-Worker Win32 SSD Batch Copier (Supports >260-char paths!)
+// ============================================================================
+
+typedef struct {
+    WCHAR* src;
+    WCHAR* dst;
+    uint64_t size;
+} CopyJob;
+
+typedef struct {
+    CopyJob* jobs;
+    LONG     count;
+    LONG     cap;
+    volatile LONG next_idx;
+    volatile LONG copied;
+    volatile LONG failed;
+    volatile LONGLONG bytes_copied;
+} CopyPool;
+
+static void ensure_dirs_w(const WCHAR* path) {
+    WCHAR tmp[1080];
+    wcsncpy_s(tmp, 1080, path, _TRUNCATE);
+    size_t start = 0;
+    if (wcsncmp(tmp, L"\\\\?\\", 4) == 0) start = 7;
+    else if (tmp[1] == L':') start = 3;
+    for (size_t i = start; tmp[i]; ++i) {
+        if (tmp[i] == L'\\') {
+            tmp[i] = L'\0';
+            CreateDirectoryW(tmp, NULL);
+            tmp[i] = L'\\';
+        }
+    }
+    CreateDirectoryW(tmp, NULL);
+}
+
+static void collect_copy_tree(const WCHAR* sdir, const WCHAR* ddir, CopyPool* pool, int depth) {
+    if (depth > 32) return;
+    ensure_dirs_w(ddir);
+    WCHAR pat[1100];
+    _snwprintf(pat, 1099, L"%ls\\*", sdir);
+    pat[1099] = L'\0';
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
+            continue;
+        WCHAR cs[1100], cd[1100];
+        _snwprintf(cs, 1099, L"%ls\\%ls", sdir, fd.cFileName); cs[1099] = L'\0';
+        _snwprintf(cd, 1099, L"%ls\\%ls", ddir, fd.cFileName); cd[1099] = L'\0';
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            collect_copy_tree(cs, cd, pool, depth + 1);
+        } else {
+            if (pool->count >= pool->cap) {
+                LONG ncap = pool->cap ? pool->cap * 2 : 1024;
+                CopyJob* nj = (CopyJob*)realloc(pool->jobs, (size_t)ncap * sizeof(CopyJob));
+                if (!nj) continue;
+                pool->jobs = nj; pool->cap = ncap;
+            }
+            pool->jobs[pool->count].src = _wcsdup(cs);
+            pool->jobs[pool->count].dst = _wcsdup(cd);
+            pool->jobs[pool->count].size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            pool->count++;
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+static DWORD WINAPI copy_worker_thr(LPVOID param) {
+    CopyPool* pool = (CopyPool*)param;
+    for (;;) {
+        LONG i = InterlockedIncrement(&pool->next_idx) - 1;
+        if (i >= pool->count) break;
+        if (CopyFileW(pool->jobs[i].src, pool->jobs[i].dst, FALSE)) {
+            InterlockedIncrement(&pool->copied);
+            InterlockedAdd64(&pool->bytes_copied, (LONGLONG)pool->jobs[i].size);
+        } else {
+            InterlockedIncrement(&pool->failed);
+        }
+    }
+    return 0;
+}
+
+int32_t wb_files_parallel_copy(const uint8_t* src_u8, size_t slen, const uint8_t* dst_u8, size_t dlen, uint32_t workers, uint8_t* out_buf, size_t out_cap) {
+    char s[1024], d[1024];
+    copy_u8_z(src_u8, slen, s, sizeof(s));
+    copy_u8_z(dst_u8, dlen, d, sizeof(d));
+    WCHAR ws[1060], wd[1060];
+    if (!utf8_to_wide_ext(s, ws, 1060) || !utf8_to_wide_ext(d, wd, 1060)) return 0;
+
+    ULONGLONG t0 = GetTickCount64();
+    CopyPool pool; memset(&pool, 0, sizeof(pool));
+    DWORD attr = GetFileAttributesW(ws);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        collect_copy_tree(ws, wd, &pool, 0);
+    } else if (attr != INVALID_FILE_ATTRIBUTES) {
+        pool.jobs = (CopyJob*)calloc(1, sizeof(CopyJob));
+        pool.cap = 1; pool.count = 1;
+        pool.jobs[0].src = _wcsdup(ws);
+        pool.jobs[0].dst = _wcsdup(wd);
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(ws, GetFileExInfoStandard, &fad))
+            pool.jobs[0].size = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    }
+
+    if (workers < 1) workers = 1;
+    if (workers > 12) workers = 12;
+    if ((LONG)workers > pool.count && pool.count > 0) workers = (uint32_t)pool.count;
+
+    HANDLE th[12]; uint32_t launched = 0;
+    for (uint32_t w = 0; w < workers && pool.count > 0; ++w) {
+        th[launched] = CreateThread(NULL, 0, copy_worker_thr, &pool, 0, NULL);
+        if (th[launched]) launched++;
+    }
+    if (launched > 0) {
+        WaitForMultipleObjects(launched, th, TRUE, INFINITE);
+        for (uint32_t w = 0; w < launched; ++w) CloseHandle(th[w]);
+    }
+    ULONGLONG el = GetTickCount64() - t0;
+
+    for (LONG i = 0; i < pool.count; ++i) { free(pool.jobs[i].src); free(pool.jobs[i].dst); }
+    free(pool.jobs);
+
+    int n = snprintf((char*)out_buf, out_cap,
+        "{\"files_copied\":%ld,\"total_bytes\":%lld,\"elapsed_ms\":%llu,\"workers\":%u,\"failed\":%ld}",
+        (long)pool.copied, (long long)pool.bytes_copied, (unsigned long long)el, (unsigned)launched, (long)pool.failed);
+    return n > 0 ? n : 0;
+}
+
+// ============================================================================
+// 3. Fast Native ZIP Packer (Zero PowerShell Overhead, Standard ZIP + CRC-32!)
+// ============================================================================
+
+static uint32_t g_crc_tbl[256];
+static int g_crc_ready = 0;
+static void init_crc32(void) {
+    if (g_crc_ready) return;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+        g_crc_tbl[i] = c;
+    }
+    g_crc_ready = 1;
+}
+static uint32_t calc_crc32(const uint8_t* p, size_t n) {
+    init_crc32();
+    uint32_t c = 0xFFFFFFFFU;
+    for (size_t i = 0; i < n; ++i) c = g_crc_tbl[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFU;
+}
+
+typedef struct {
+    char*    rel;
+    uint32_t crc;
+    uint32_t size;
+    uint32_t lfh_off;
+} ZipCdRec;
+
+static void zip_pack_walk(const WCHAR* root, const char* rel_prefix, HANDLE hOut, ZipCdRec** cds, size_t* cd_cnt, size_t* cd_cap, uint32_t* cur_off, int depth) {
+    if (depth > 24) return;
+    WCHAR pat[1100]; _snwprintf(pat, 1099, L"%ls\\*", root); pat[1099] = L'\0';
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
+            continue;
+        char un[512];
+        if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, un, sizeof(un) - 1, NULL, NULL) <= 0) continue;
+        char rel[1024];
+        if (rel_prefix[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, un);
+        else snprintf(rel, sizeof(rel), "%s", un);
+        WCHAR child[1100]; _snwprintf(child, 1099, L"%ls\\%ls", root, fd.cFileName); child[1099] = L'\0';
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            zip_pack_walk(child, rel, hOut, cds, cd_cnt, cd_cap, cur_off, depth + 1);
+        } else {
+            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            if (fsz > 64ULL * 1024ULL * 1024ULL) continue; // cap single store entry in fast packer at 64 MiB
+            HANDLE hIn = CreateFileW(child, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+            if (hIn == INVALID_HANDLE_VALUE) continue;
+            uint8_t* data = fsz ? (uint8_t*)malloc((size_t)fsz) : NULL;
+            DWORD rd = 0;
+            BOOL ok = (fsz == 0) || (data && ReadFile(hIn, data, (DWORD)fsz, &rd, NULL) && rd == (DWORD)fsz);
+            CloseHandle(hIn);
+            if (ok) {
+                uint32_t crc = data ? calc_crc32(data, (size_t)fsz) : 0;
+                uint16_t nlen = (uint16_t)strlen(rel);
+                uint8_t lfh[30]; memset(lfh, 0, sizeof(lfh));
+                uint32_t sig = 0x04034b50U; uint16_t ver = 20, flags = 0x0800; // UTF-8 flag
+                memcpy(lfh + 0, &sig, 4); memcpy(lfh + 4, &ver, 2); memcpy(lfh + 6, &flags, 2);
+                memcpy(lfh + 14, &crc, 4); uint32_t sz32 = (uint32_t)fsz;
+                memcpy(lfh + 18, &sz32, 4); memcpy(lfh + 22, &sz32, 4); memcpy(lfh + 26, &nlen, 2);
+                DWORD bw = 0;
+                uint32_t my_off = *cur_off;
+                WriteFile(hOut, lfh, 30, &bw, NULL);
+                WriteFile(hOut, rel, nlen, &bw, NULL);
+                if (data && sz32 > 0) WriteFile(hOut, data, sz32, &bw, NULL);
+                *cur_off += 30U + nlen + sz32;
+                if (*cd_cnt >= *cd_cap) {
+                    size_t nc = *cd_cap ? (*cd_cap * 2) : 256;
+                    ZipCdRec* nr = (ZipCdRec*)realloc(*cds, nc * sizeof(ZipCdRec));
+                    if (nr) { *cds = nr; *cd_cap = nc; }
+                }
+                if (*cd_cnt < *cd_cap) {
+                    (*cds)[*cd_cnt].rel = _strdup(rel);
+                    (*cds)[*cd_cnt].crc = crc;
+                    (*cds)[*cd_cnt].size = sz32;
+                    (*cds)[*cd_cnt].lfh_off = my_off;
+                    (*cd_cnt)++;
+                }
+            }
+            free(data);
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+int32_t wb_files_pack_zip(const uint8_t* src_u8, size_t slen, const uint8_t* out_u8, size_t olen, uint8_t* out_buf, size_t out_cap) {
+    char s[1024], o[1024];
+    copy_u8_z(src_u8, slen, s, sizeof(s));
+    copy_u8_z(out_u8, olen, o, sizeof(o));
+    WCHAR ws[1060], wo[1060];
+    if (!utf8_to_wide_ext(s, ws, 1060) || !utf8_to_wide_ext(o, wo, 1060)) return 0;
+
+    ULONGLONG t0 = GetTickCount64();
+    HANDLE hOut = CreateFileW(wo, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) return 0;
+
+    ZipCdRec* cds = NULL; size_t cd_cnt = 0, cd_cap = 0; uint32_t cur_off = 0;
+    zip_pack_walk(ws, "", hOut, &cds, &cd_cnt, &cd_cap, &cur_off, 0);
+
+    uint32_t cd_start = cur_off, cd_size = 0;
+    for (size_t i = 0; i < cd_cnt; ++i) {
+        uint8_t cdh[46]; memset(cdh, 0, sizeof(cdh));
+        uint32_t sig = 0x02014b50U; uint16_t ver = 20, flags = 0x0800;
+        uint16_t nlen = (uint16_t)strlen(cds[i].rel);
+        memcpy(cdh + 0, &sig, 4); memcpy(cdh + 4, &ver, 2); memcpy(cdh + 6, &ver, 2);
+        memcpy(cdh + 8, &flags, 2); memcpy(cdh + 16, &cds[i].crc, 4);
+        memcpy(cdh + 20, &cds[i].size, 4); memcpy(cdh + 24, &cds[i].size, 4);
+        memcpy(cdh + 28, &nlen, 2); memcpy(cdh + 42, &cds[i].lfh_off, 4);
+        DWORD bw = 0;
+        WriteFile(hOut, cdh, 46, &bw, NULL);
+        WriteFile(hOut, cds[i].rel, nlen, &bw, NULL);
+        cd_size += 46U + nlen;
+        free(cds[i].rel);
+    }
+    free(cds);
+
+    uint8_t eocd[22]; memset(eocd, 0, sizeof(eocd));
+    uint32_t esig = 0x06054b50U; uint16_t cnt16 = (uint16_t)(cd_cnt > 65535 ? 65535 : cd_cnt);
+    memcpy(eocd + 0, &esig, 4); memcpy(eocd + 8, &cnt16, 2); memcpy(eocd + 10, &cnt16, 2);
+    memcpy(eocd + 12, &cd_size, 4); memcpy(eocd + 16, &cd_start, 4);
+    DWORD bw = 0; WriteFile(hOut, eocd, 22, &bw, NULL);
+    CloseHandle(hOut);
+
+    ULONGLONG el = GetTickCount64() - t0;
+    int n = snprintf((char*)out_buf, out_cap,
+        "{\"files_packed\":%llu,\"out_bytes\":%u,\"elapsed_ms\":%llu}",
+        (unsigned long long)cd_cnt, (unsigned)(cd_start + cd_size + 22U), (unsigned long long)el);
+    return n > 0 ? n : 0;
+}
+
+// ============================================================================
+// 4. Decoupled Native Win32 Tabbed File Manager UI (`WinBlood Files`)
+// ============================================================================
+
+#define MAX_FM_ROWS  65536
+#define MAX_FM_TABS  12
+#define FM_ADDR_ID   4001
+#define FM_FIND_ID   4002
+
+typedef struct {
+    char     name[260];
+    char     ext[24];
+    uint8_t  is_dir;
+    uint8_t  is_hidden;
+    uint64_t size_bytes;
+    uint64_t mtime_unix;
+} FmRow;
+
+typedef struct {
+    char path[1024];
+    char label[64];
+    char git_branch[64];
+    int  scroll_y;
+    int  sel_idx;
+    char history[16][1024];
+    int current, count;
+} FmTab;
+
+typedef struct { RECT rc; int id; } FmHit;
+
+static HWND   g_fm_hwnd = NULL, g_fm_addr = NULL, g_fm_find = NULL;
+static int    g_fm_dpi = 96;
+static HFONT  g_fm_fb = NULL, g_fm_fn = NULL, g_fm_fs = NULL;
+static HBRUSH g_fm_bg = NULL, g_fm_inp = NULL;
+
+static FmTab  g_tabs[MAX_FM_TABS];
+static int    g_tab_cnt = 0, g_tab_cur = 0;
+static char   g_closed_tabs[8][1024];
+static int    g_closed_cnt = 0;
+
+static FmRow* g_rows = NULL;
+static int row_capacity;
+
+// Keep the row addresses stable while committing storage in 256-row blocks.
+static int fm_commit_rows(int count) {
+    int needed=(count+255)&~255;
+    if(needed==row_capacity) return 1;
+    if(needed>row_capacity) {
+        if(!VirtualAlloc(g_rows+row_capacity,(needed-row_capacity)*sizeof(FmRow),MEM_COMMIT,PAGE_READWRITE)) return 0;
+    } else if(!VirtualFree(g_rows+needed,(row_capacity-needed)*sizeof(FmRow),MEM_DECOMMIT)) return 0;
+    row_capacity=needed;
+    return 1;
+}
+static int    g_row_cnt = 0;
+static int*   g_vis = NULL;
+static int    g_vis_cnt = 0;
+static int    g_sort_col = 0, g_sort_desc = 0, g_show_hidden = 0;
+static char   g_find_lo[128] = "";
+static char   g_status[256] = "Ready";
+static RECT back_rc, forward_rc, refresh_rc, hidden_rc;
+
+static FmHit  g_tab_hits[MAX_FM_TABS + 1]; static int g_tab_hit_cnt = 0;
+static FmHit  g_nav_hits[32];              static int g_nav_hit_cnt = 0;
+static char   g_nav_paths[32][512];
+static char   g_nav_labels[32][64];
+static int    g_nav_total = 0;
+static RECT   g_rc_up, g_rc_newdir, g_rc_term, g_rc_list_area;
+
+static inline int fsc(int px) { return MulDiv(px, g_fm_dpi, 96); }
+
+static int nat_cmp_c(const char* a, const char* b) {
+    while (*a && *b) {
+        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+            unsigned long long va = 0, vb = 0;
+            while (isdigit((unsigned char)*a)) va = va * 10 + (unsigned)(*a++ - '0');
+            while (isdigit((unsigned char)*b)) vb = vb * 10 + (unsigned)(*b++ - '0');
+            if (va != vb) return va < vb ? -1 : 1;
+            continue;
+        }
+        int ca = tolower((unsigned char)*a++), cb = tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return *a ? 1 : (*b ? -1 : 0);
+}
+
+static int fm_cmp(const void* pa, const void* pb) {
+    const FmRow* a = &g_rows[*(const int*)pa];
+    const FmRow* b = &g_rows[*(const int*)pb];
+    if (a->is_dir != b->is_dir) return a->is_dir ? -1 : 1;
+    int c = 0;
+    if (g_sort_col == 1) c = (a->size_bytes < b->size_bytes) ? -1 : (a->size_bytes > b->size_bytes ? 1 : nat_cmp_c(a->name, b->name));
+    else if (g_sort_col == 2) c = (a->mtime_unix < b->mtime_unix) ? -1 : (a->mtime_unix > b->mtime_unix ? 1 : nat_cmp_c(a->name, b->name));
+    else if (g_sort_col == 3) { c = _stricmp(a->ext, b->ext); if (!c) c = nat_cmp_c(a->name, b->name); }
+    else c = nat_cmp_c(a->name, b->name);
+    return g_sort_desc ? -c : c;
+}
+
+static void fm_rebuild_vis(void) {
+    g_vis_cnt = 0;
+    for (int i = 0; i < g_row_cnt; ++i) {
+        if (!g_show_hidden && g_rows[i].is_hidden) continue;
+        if (g_find_lo[0]) {
+            char lo[260]; size_t j = 0;
+            for (; g_rows[i].name[j] && j < 259; ++j) lo[j] = (char)tolower((unsigned char)g_rows[i].name[j]);
+            lo[j] = '\0';
+            if (!strstr(lo, g_find_lo)) continue;
+        }
+        g_vis[g_vis_cnt++] = i;
+    }
+    g_tabs[g_tab_cur].scroll_y=0;
+    if (g_vis_cnt > 1) qsort(g_vis, (size_t)g_vis_cnt, sizeof(int), fm_cmp);
+    if (g_tabs[g_tab_cur].sel_idx >= g_vis_cnt) g_tabs[g_tab_cur].sel_idx = g_vis_cnt > 0 ? g_vis_cnt - 1 : 0;
+}
+
+static void fm_detect_git(const char* dir, char* out, size_t cap) {
+    out[0] = '\0';
+    char cur[1024]; snprintf(cur, sizeof(cur), "%s", dir);
+    for (int d = 0; d < 6 && cur[0]; ++d) {
+        char hp[1060]; snprintf(hp, sizeof(hp), "%s\\.git\\HEAD", cur);
+        FILE* fp = fopen(hp, "rb");
+        if (fp) {
+            char ln[128] = ""; fgets(ln, sizeof(ln) - 1, fp); fclose(fp);
+            size_t L = strlen(ln); while (L > 0 && (ln[L - 1] == '\r' || ln[L - 1] == '\n')) ln[--L] = '\0';
+            if (strncmp(ln, "ref: refs/heads/", 16) == 0) snprintf(out, cap, "%s", ln + 16);
+            else if (L >= 8) snprintf(out, cap, "%.8s", ln);
+            return;
+        }
+        char* sl = strrchr(cur, '\\');
+        if (!sl || sl <= cur + 2) break;
+        *sl = '\0';
+    }
+}
+
+static int creating_folder;
+static HICON file_icon,folder_icon;
+
+static void fm_load_dir(const char* input) {
+    // Reload may originate from the active tab itself.
+    char dir[1024];
+    if(snprintf(dir,sizeof(dir),"%s",input)>=(int)sizeof(dir)) return;
+    creating_folder=0;
+    FmTab *tab=&g_tabs[g_tab_cur];
+    if(!tab->count || strcmp(tab->history[tab->current],dir)) {
+        if(tab->count && tab->current==15) {
+            memmove(tab->history,tab->history+1,15*sizeof(tab->history[0]));
+        } else if(tab->count) tab->current++;
+        strcpy(tab->history[tab->current],dir);
+        tab->count=tab->current+1;
+        if(g_fm_find) SetWindowTextW(g_fm_find,L"");
+    }
+    snprintf(g_tabs[g_tab_cur].path, sizeof(g_tabs[g_tab_cur].path), "%s", dir);
+    const char* bn = strrchr(dir, '\\');
+    snprintf(g_tabs[g_tab_cur].label, sizeof(g_tabs[g_tab_cur].label), "%s", (bn && bn[1]) ? bn + 1 : dir);
+    fm_detect_git(dir, g_tabs[g_tab_cur].git_branch, sizeof(g_tabs[g_tab_cur].git_branch));
+
+    WCHAR wdir[1060], wpat[1080];
+    utf8_to_wide_ext(dir, wdir, 1060);
+    size_t wl = wcslen(wdir);
+    if (wl > 0 && wdir[wl - 1] == L'\\') _snwprintf(wpat, 1079, L"%ls*", wdir);
+    else _snwprintf(wpat, 1079, L"%ls\\*", wdir);
+    wpat[1079] = L'\0';
+
+    g_row_cnt = 0;
+    int limited=0;
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(wpat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
+                continue;
+            if (g_row_cnt >= MAX_FM_ROWS || (g_row_cnt==row_capacity && !fm_commit_rows(g_row_cnt+1))) { limited=1; break; }
+            FmRow* r = &g_rows[g_row_cnt];
+            if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, r->name, sizeof(r->name) - 1, NULL, NULL) <= 0) continue;
+            r->is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+            r->is_hidden = (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ? 1 : 0;
+            r->size_bytes = r->is_dir ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
+            r->mtime_unix = ft_to_unix(&fd.ftLastWriteTime);
+            const char* dot = r->is_dir ? NULL : strrchr(r->name, '.');
+            if (dot && dot[1]) snprintf(r->ext, sizeof(r->ext), "%s", dot + 1);
+            else r->ext[0] = '\0';
+            g_row_cnt++;
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    if(row_capacity>g_row_cnt+512) fm_commit_rows(g_row_cnt);
+    g_tabs[g_tab_cur].scroll_y = 0;
+    g_tabs[g_tab_cur].sel_idx = 0;
+    fm_rebuild_vis();
+    snprintf(g_status, sizeof(g_status), "%d items%s%s",g_vis_cnt,
+        g_tabs[g_tab_cur].git_branch[0] ? "  ·  git: " : "", g_tabs[g_tab_cur].git_branch);
+    if(limited) snprintf(g_status,sizeof(g_status),"Showing the first %d entries",g_row_cnt);
+    else if(hf==INVALID_HANDLE_VALUE) strcpy(g_status,"Could not read this folder.");
+    if (g_fm_addr) {
+        WCHAR wa[1024]={0}; MultiByteToWideChar(CP_UTF8, 0, dir, -1, wa, 1024);
+        SetWindowTextW(g_fm_addr, wa);
+    }
+    if (g_fm_hwnd) InvalidateRect(g_fm_hwnd, NULL, FALSE);
+}
+
+static void fm_init_nav(void) {
+    g_nav_total = 0;
+    char up[320] = "C:\\Users";
+    GetEnvironmentVariableA("USERPROFILE", up, sizeof(up));
+    static const char* kSubs[4] = { "Desktop", "Downloads", "Documents", "Pictures" };
+    snprintf(g_nav_labels[g_nav_total], 64, "Home"); snprintf(g_nav_paths[g_nav_total], 512, "%s", up); g_nav_total++;
+    for (int i = 0; i < 4; ++i) {
+        snprintf(g_nav_labels[g_nav_total], 64, "%s", kSubs[i]);
+        snprintf(g_nav_paths[g_nav_total], 512, "%s\\%s", up, kSubs[i]);
+        g_nav_total++;
+    }
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26 && g_nav_total < 30; ++i) {
+        if (!(mask & (1U << i))) continue;
+        char root[8]; snprintf(root, sizeof(root), "%c:\\", 'A' + i);
+        snprintf(g_nav_labels[g_nav_total], 64, "Drive %c:", 'A' + i);
+        snprintf(g_nav_paths[g_nav_total], 512, "%s", root);
+        g_nav_total++;
+    }
+}
+
+static void fm_draw_box(HDC m, RECT r, int rad, COLORREF f, COLORREF b) {
+    HBRUSH br = CreateSolidBrush(f); HPEN pn = CreatePen(PS_SOLID, 1, b);
+    HGDIOBJ ob = SelectObject(m, br), op = SelectObject(m, pn);
+    if(!wb.radius) rad=0;
+    RoundRect(m, r.left, r.top, r.right, r.bottom, rad, rad);
+    SelectObject(m, ob); SelectObject(m, op); DeleteObject(br); DeleteObject(pn);
+}
+
+static void fm_fmt_sz(uint64_t b, char* out, size_t cap) {
+    if (b >= 1073741824ULL) snprintf(out, cap, "%.1f GB", (double)b / 1073741824.0);
+    else if (b >= 1048576ULL) snprintf(out, cap, "%.1f MB", (double)b / 1048576.0);
+    else if (b >= 1024ULL) snprintf(out, cap, "%llu KB", (unsigned long long)(b / 1024ULL));
+    else snprintf(out, cap, "%llu B", (unsigned long long)b);
+}
+
+static void fm_step(int delta) {
+    FmTab *t=&g_tabs[g_tab_cur];
+    if(t->current+delta<0 || t->current+delta>=t->count) return;
+    t->current+=delta;
+    fm_load_dir(t->history[t->current]);
+}
+
+static void fm_paint(HWND hwnd) {
+    PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    int W = rc.right - rc.left, H = rc.bottom - rc.top;
+    HDC mem=wb_begin_frame(hwnd,hdc,W,H);
+    if(!mem) { EndPaint(hwnd,&ps); return; }
+    FillRect(mem, &rc, g_fm_bg);
+    SetBkMode(mem, TRANSPARENT);
+
+    HFONT icons=wb_symbols(fsc(16));
+    FmTab *tab=&g_tabs[g_tab_cur];
+    RECT chrome={0,fsc(40),W,fsc(128)};
+    SetDCBrushColor(mem,wb.surface);
+    FillRect(mem,&chrome,GetStockObject(DC_BRUSH));
+    // 1. Tab Strip
+    g_tab_hit_cnt = 0;
+    int tx = fsc(10);
+    int tab_width=(W-fsc(64))/(g_tab_cnt?g_tab_cnt:1);
+    if(tab_width>fsc(222)) tab_width=fsc(222);
+    for (int i = 0; i < g_tab_cnt; ++i) {
+        RECT tr = { tx, fsc(6), tx + tab_width-fsc(4), fsc(39) };
+        int act = (i == g_tab_cur);
+        fm_draw_box(mem, tr, fsc(6), act ? wb.panel : wb.bg, act ? wb.border : wb.bg);
+        WCHAR wl[64]; MultiByteToWideChar(CP_UTF8, 0, g_tabs[i].label, -1, wl, 63);
+        DrawIconEx(mem,tr.left+fsc(10),tr.top+fsc(8),folder_icon,fsc(16),fsc(16),0,NULL,DI_NORMAL);
+        if(g_tab_cnt>1) wb_symbol(mem,icons,(RECT){tr.right-fsc(28),tr.top,tr.right,tr.bottom},0xe711,wb.muted);
+        RECT lr = { tr.left + fsc(34), tr.top, tr.right - fsc(30), tr.bottom };
+        SelectObject(mem, act ? g_fm_fb : g_fm_fn); SetTextColor(mem, act ? wb.text : wb.muted);
+        DrawTextW(mem, wl, -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        g_tab_hits[g_tab_hit_cnt++] = (FmHit){ tr, i };
+        tx += tab_width;
+    }
+    if (g_tab_cnt < MAX_FM_TABS) {
+        RECT nr = { tx, fsc(6), tx + fsc(28), fsc(32) };
+        fm_draw_box(mem, nr, fsc(6), wb.panel, wb.border);
+        SelectObject(mem, g_fm_fb); SetTextColor(mem, wb.accent);
+        DrawTextW(mem, L"+", -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        g_tab_hits[g_tab_hit_cnt++] = (FmHit){ nr, 100 };
+    }
+
+    // Address and navigation, then commands for the active folder.
+    back_rc=(RECT){fsc(8),fsc(48),fsc(42),fsc(80)};
+    forward_rc=back_rc; OffsetRect(&forward_rc,fsc(40),0);
+    g_rc_up=forward_rc; OffsetRect(&g_rc_up,fsc(40),0);
+    refresh_rc=g_rc_up; OffsetRect(&refresh_rc,fsc(40),0);
+    wb_symbol(mem,icons,back_rc,0xe72b,tab->current?wb.text:wb.border);
+    wb_symbol(mem,icons,forward_rc,0xe72a,tab->current+1<tab->count?wb.text:wb.border);
+    wb_symbol(mem,icons,g_rc_up,0xe74a,wb.text);
+    wb_symbol(mem,icons,refresh_rc,0xe72c,wb.text);
+    RECT address={fsc(174),fsc(47),W-fsc(238),fsc(81)};
+    RECT filter={W-fsc(228),fsc(47),W-fsc(12),fsc(81)};
+    fm_draw_box(mem,address,fsc(8),wb.panel,GetFocus()==g_fm_addr?wb.accent:wb.border);
+    fm_draw_box(mem,filter,fsc(8),wb.panel,GetFocus()==g_fm_find?wb.accent:wb.border);
+    wb_symbol(mem,icons,(RECT){filter.left,filter.top,filter.left+fsc(34),filter.bottom},0xe721,wb.muted);
+    g_rc_newdir=(RECT){fsc(10),fsc(90),fsc(144),fsc(122)};
+    g_rc_term=(RECT){fsc(150),fsc(90),fsc(322),fsc(122)};
+    hidden_rc=(RECT){fsc(330),fsc(90),fsc(484),fsc(122)};
+    RECT actions[]={g_rc_newdir,g_rc_term,hidden_rc};
+    const WCHAR glyphs[]={0xe710,0xe756,0xe7b3};
+    const WCHAR *labels[]={L"New folder",L"Open in Terminal",L"Hidden items"};
+    SelectObject(mem,g_fm_fn); SetTextColor(mem,wb.text);
+    for(int k=0;k<3;k++) {
+        RECT r=actions[k];
+        if(k==2&&g_show_hidden) fm_draw_box(mem,r,fsc(6),wb.selection,wb.accent);
+        wb_symbol(mem,icons,(RECT){r.left,r.top,r.left+fsc(34),r.bottom},glyphs[k],k==0?wb.accent:wb.text);
+        r.left+=fsc(36);
+        DrawTextW(mem,labels[k],-1,&r,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+    }
+
+    // 3. Left Quick Access & Drives Sidebar
+    int side_w = fsc(176);
+    RECT sbg = { 0, fsc(128), side_w, H - fsc(26) };
+    HBRUSH sbr = CreateSolidBrush(wb.bg); FillRect(mem, &sbg, sbr); DeleteObject(sbr);
+    g_nav_hit_cnt = 0;
+    int ny = fsc(138);
+    for (int i = 0; i < g_nav_total && ny + fsc(34) < H - fsc(30); ++i) {
+        if (i == 5) ny += fsc(8);
+        RECT nr = { fsc(8), ny, side_w - fsc(8), ny + fsc(32) };
+        int act = (_stricmp(g_nav_paths[i], g_tabs[g_tab_cur].path) == 0);
+        if (act) fm_draw_box(mem, nr, fsc(5), wb.selection, wb.accent);
+        WCHAR wl[64]; MultiByteToWideChar(CP_UTF8, 0, g_nav_labels[i], -1, wl, 63);
+        const WCHAR symbols[]={0xe80f,0xe7f4,0xe896,0xe8a5,0xe91b};
+        wb_symbol(mem,icons,(RECT){nr.left,nr.top,nr.left+fsc(34),nr.bottom},i<5?symbols[i]:0xeda2,act?wb.accent:wb.muted);
+        RECT tr = { nr.left + fsc(38), nr.top, nr.right - fsc(6), nr.bottom };
+        SelectObject(mem, g_fm_fn); SetTextColor(mem, act ? wb.text : wb.muted);
+        DrawTextW(mem, wl, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        g_nav_hits[g_nav_hit_cnt++] = (FmHit){ nr, i };
+        ny += fsc(35);
+    }
+
+    // 4. Virtualized File List (Paints ONLY visible rows!)
+    int lx0 = side_w + fsc(8), lx1 = W - fsc(10), ly0 = fsc(162), ly1 = H - fsc(28);
+    g_rc_list_area = (RECT){ lx0, ly0, lx1, ly1 };
+    RECT hdr = { lx0, fsc(130), lx1, fsc(161) };
+    HBRUSH hbr = CreateSolidBrush(wb.surface); FillRect(mem, &hdr, hbr); DeleteObject(hbr);
+    SelectObject(mem, g_fm_fb); SetTextColor(mem, wb.muted);
+    RECT h_nm = { lx0 + fsc(10), hdr.top, lx1 - fsc(220), hdr.bottom };
+    RECT h_ty = { lx1 - fsc(215), hdr.top, lx1 - fsc(115), hdr.bottom };
+    RECT h_sz = { lx1 - fsc(110), hdr.top, lx1 - fsc(10), hdr.bottom };
+    DrawTextW(mem, L"Name", -1, &h_nm, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"Type", -1, &h_ty, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"Size", -1, &h_sz, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    HRGN clip = CreateRectRgn(lx0, ly0, lx1, ly1);
+    SelectClipRgn(mem, clip);
+    int rh = fsc(31);
+    int max_scroll=g_vis_cnt*rh-(ly1-ly0);
+    if(max_scroll<0) max_scroll=0;
+    if(g_tabs[g_tab_cur].scroll_y>max_scroll) g_tabs[g_tab_cur].scroll_y=max_scroll;
+    int first = g_tabs[g_tab_cur].scroll_y / rh;
+    if (first < 0) first = 0;
+    for (int i = first; i < g_vis_cnt; ++i) {
+        int y = ly0 + i * rh - g_tabs[g_tab_cur].scroll_y;
+        if (y > ly1) break;
+        const FmRow* r = &g_rows[g_vis[i]];
+        RECT rr = { lx0, y, lx1, y + rh - 1 };
+        int sel = (i == g_tabs[g_tab_cur].sel_idx);
+        if (sel) {
+            HBRUSH sb = CreateSolidBrush(wb.selection); FillRect(mem, &rr, sb); DeleteObject(sb);
+        } else if (i & 1) {
+            HBRUSH ab = CreateSolidBrush(wb.bg); FillRect(mem, &rr, ab); DeleteObject(ab);
+        }
+        int icon=fsc(16);
+        DrawIconEx(mem,lx0+fsc(8),y+(rh-icon)/2,r->is_dir?folder_icon:file_icon,icon,icon,0,NULL,DI_NORMAL);
+        WCHAR wd[280]={0}; MultiByteToWideChar(CP_UTF8,0,r->name,-1,wd,280);
+        RECT cn = { lx0 + fsc(32), y, lx1 - fsc(220), y + rh };
+        SelectObject(mem,g_fm_fn);
+        SetTextColor(mem,wb.text);
+        if(sel && GetFocus()==hwnd) DrawFocusRect(mem,&rr);
+        DrawTextW(mem, wd, -1, &cn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        WCHAR wt[32]; MultiByteToWideChar(CP_UTF8, 0, r->is_dir ? "Folder" : (r->ext[0] ? r->ext : "File"), -1, wt, 31);
+        RECT ct = { lx1 - fsc(215), y, lx1 - fsc(115), y + rh };
+        SelectObject(mem, g_fm_fs); SetTextColor(mem, wb.muted);
+        DrawTextW(mem, wt, -1, &ct, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        if (!r->is_dir) {
+            char szs[32]; fm_fmt_sz(r->size_bytes, szs, sizeof(szs));
+            WCHAR ws[32]; MultiByteToWideChar(CP_UTF8, 0, szs, -1, ws, 31);
+            RECT cs = { lx1 - fsc(110), y, lx1 - fsc(10), y + rh };
+            DrawTextW(mem, ws, -1, &cs, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+    SelectClipRgn(mem, NULL); DeleteObject(clip);
+
+    // 5. Status Bar
+    RECT ft = { fsc(10), H - fsc(24), W - fsc(10), H - fsc(2) };
+    DeleteObject(icons);
+    char fl[320]; snprintf(fl,sizeof(fl),"%s",g_status);
+    if(!g_vis_cnt) { SetTextColor(mem,wb.muted); SelectObject(mem,g_fm_fn);
+        DrawTextW(mem,g_find_lo[0]?L"No matching items":L"No items to show",-1,&g_rc_list_area,DT_SINGLELINE|DT_CENTER|DT_VCENTER); }
+    if(g_find_lo[0]&&!creating_folder) snprintf(fl,sizeof(fl),"%d of %d items",g_vis_cnt,g_row_cnt);
+    WCHAR wf[320]; MultiByteToWideChar(CP_UTF8, 0, fl, -1, wf, 319);
+    SelectObject(mem, g_fm_fs); SetTextColor(mem, wb.muted);
+    DrawTextW(mem, wf, -1, &ft, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    wb_finish_frame(hwnd,hdc,mem,W,H);
+    EndPaint(hwnd, &ps);
+}
+
+static void fm_layout(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    int W = rc.right - rc.left;
+    if(g_fm_addr) MoveWindow(g_fm_addr,fsc(184),fsc(55),W-fsc(432),fsc(20),TRUE);
+    if(g_fm_find) MoveWindow(g_fm_find,W-fsc(192),fsc(55),fsc(172),fsc(20),TRUE);
+}
+
+static void fm_open_selected(void) {
+    if (g_vis_cnt <= 0 || g_tabs[g_tab_cur].sel_idx < 0 || g_tabs[g_tab_cur].sel_idx >= g_vis_cnt) return;
+    const FmRow* r = &g_rows[g_vis[g_tabs[g_tab_cur].sel_idx]];
+    char full[1280];
+    size_t pl = strlen(g_tabs[g_tab_cur].path);
+    snprintf(full, sizeof(full), "%s%s%s", g_tabs[g_tab_cur].path, (pl && g_tabs[g_tab_cur].path[pl - 1] == '\\') ? "" : "\\", r->name);
+    if (r->is_dir) {
+        fm_load_dir(full);
+    } else {
+        WCHAR wf[1280]; MultiByteToWideChar(CP_UTF8, 0, full, -1, wf, 1279);
+        ShellExecuteW(NULL, L"open", wf, NULL, NULL, SW_SHOWNORMAL);
+    }
+}
+
+static void fm_go_up(void) {
+    char p[1024]; snprintf(p, sizeof(p), "%s", g_tabs[g_tab_cur].path);
+    size_t L = strlen(p); while (L > 3 && p[L - 1] == '\\') p[--L] = '\0';
+    char* sl = strrchr(p, '\\');
+    if (!sl) return;
+    if (sl == p + 2 && p[1] == ':') sl[1] = '\0';
+    else *sl = '\0';
+    fm_load_dir(p);
+}
+
+static void fm_address(int create) {
+    creating_folder=create;
+    if(create) {
+        SetWindowTextW(g_fm_addr,L"New folder");
+        strcpy(g_status,"Name the new folder above. Enter creates it here. Esc cancels.");
+    }
+    SetFocus(g_fm_addr);
+    SendMessageW(g_fm_addr,EM_SETSEL,0,-1);
+    InvalidateRect(g_fm_hwnd,NULL,FALSE);
+}
+
+static void fm_submit(void) {
+    WCHAR value[1024]={0}, path[1060]={0};
+    char dir[1024]={0};
+    GetWindowTextW(g_fm_addr,value,1024);
+    if(creating_folder) {
+        size_t len=wcslen(value);
+        if(!len||wcspbrk(value,L"\\/:*?\"<>|")||value[len-1]==L'.'||value[len-1]==L' ') goto invalid;
+        utf8_to_wide_ext(g_tabs[g_tab_cur].path,path,1060);
+        if(wcslen(path)+len+2>=1060) goto invalid;
+        if(path[wcslen(path)-1]!=L'\\') wcscat(path,L"\\");
+        wcscat(path,value);
+        if(!CreateDirectoryW(path,NULL)) {
+            snprintf(g_status,sizeof(g_status),"Cannot create folder (Windows error %lu). Check the name and permissions.",GetLastError());
+            goto retry;
+        }
+        fm_load_dir(g_tabs[g_tab_cur].path);
+        strcpy(g_status,"Folder created.");
+    } else {
+        DWORD n=GetFullPathNameW(value,1060,path,NULL);
+        if(!n||n>=1060||!WideCharToMultiByte(CP_UTF8,0,path,-1,dir,sizeof(dir),NULL,NULL)) goto invalid;
+        utf8_to_wide_ext(dir,path,1060);
+        DWORD attr=GetFileAttributesW(path);
+        if(attr==INVALID_FILE_ATTRIBUTES||!(attr&FILE_ATTRIBUTE_DIRECTORY)) goto invalid;
+        fm_load_dir(dir);
+    }
+    SetFocus(g_fm_hwnd);
+    return;
+invalid:
+    strcpy(g_status,creating_folder?"Enter one valid folder name.":"Folder unavailable. Check the path and try again.");
+retry:
+    InvalidateRect(g_fm_hwnd,NULL,FALSE);
+    SendMessageW(g_fm_addr,EM_SETSEL,0,-1);
+}
+
+static WNDPROC edit_proc;
+static LRESULT CALLBACK fm_edit(HWND h,UINT msg,WPARAM w,LPARAM l) {
+    if(msg==WM_KEYDOWN) {
+        if(w==VK_RETURN) {
+            if(h==g_fm_addr) fm_submit(); else SetFocus(g_fm_hwnd);
+            return 0;
+        }
+        if(w==VK_ESCAPE) {
+            if(h==g_fm_addr) fm_load_dir(g_tabs[g_tab_cur].path); else SetWindowTextW(h,L"");
+            SetFocus(g_fm_hwnd);
+            return 0;
+        }
+        if(w==VK_TAB) {
+            SetFocus(h==g_fm_addr?g_fm_find:g_fm_hwnd);
+            return 0;
+        }
+    }
+    if(msg==WM_CHAR&&(w==VK_RETURN||w==VK_ESCAPE||w==VK_TAB)) return 0;
+    return CallWindowProcW(edit_proc,h,msg,w,l);
+}
+
+static void fm_fonts(void) {
+    HFONT old[]={g_fm_fb,g_fm_fn,g_fm_fs};
+    g_fm_fb  = CreateFontW(-fsc(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_fm_fn  = CreateFontW(-fsc(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_fm_fs  = CreateFontW(-fsc(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    SendMessageW(g_fm_addr,WM_SETFONT,(WPARAM)g_fm_fs,TRUE);
+    SendMessageW(g_fm_find,WM_SETFONT,(WPARAM)g_fm_fs,TRUE);
+    for(int i=0;i<3;i++) if(old[i]) DeleteObject(old[i]);
+}
+
+static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_GETMINMAXINFO:
+            ((MINMAXINFO*)lp)->ptMinTrackSize=(POINT){fsc(720),fsc(380)};
+            return 0;
+        case WM_DPICHANGED: {
+            g_fm_dpi=HIWORD(wp);
+            RECT *r=(RECT*)lp;
+            fm_fonts();
+            SetWindowPos(hwnd,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+            fm_layout(hwnd);
+            return 0;
+        }
+        case WM_CONTEXTMENU: {
+            if((HWND)wp!=hwnd) break;
+            POINT pt={(short)LOWORD(lp),(short)HIWORD(lp)};
+            int valid=g_vis_cnt>0;
+            if(lp==-1) { pt=(POINT){g_rc_list_area.left+32,g_rc_list_area.top+12}; ClientToScreen(hwnd,&pt); }
+            else {
+                POINT at=pt; ScreenToClient(hwnd,&at);
+                int i=(at.y-g_rc_list_area.top+g_tabs[g_tab_cur].scroll_y)/fsc(31);
+                valid=PtInRect(&g_rc_list_area,at)&&i>=0&&i<g_vis_cnt;
+                if(valid) g_tabs[g_tab_cur].sel_idx=i;
+            }
+            InvalidateRect(hwnd,NULL,FALSE);
+            HMENU menu=CreatePopupMenu();
+            if(valid) AppendMenuW(menu,MF_STRING,1,L"Open");
+            AppendMenuW(menu,MF_STRING,2,L"New folder\tCtrl+Shift+N");
+            AppendMenuW(menu,MF_STRING,3,L"Refresh\tF5");
+            AppendMenuW(menu,MF_STRING,4,L"Personalization");
+            int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL);
+            DestroyMenu(menu);
+            if(id==1) fm_open_selected();
+            if(id==2) fm_address(1);
+            if(id==3) fm_load_dir(g_tabs[g_tab_cur].path);
+            if(id==4) wb_personalize(hwnd);
+            return 0;
+        }
+        case WM_SIZE: fm_layout(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0;
+        case WM_CTLCOLOREDIT:
+            SetTextColor((HDC)wp, wb.text); SetBkColor((HDC)wp, wb.panel);
+            return (LRESULT)g_fm_inp;
+        case WM_COMMAND:
+            if(HIWORD(wp)==EN_SETFOCUS||HIWORD(wp)==EN_KILLFOCUS) InvalidateRect(hwnd,NULL,FALSE);
+            if (LOWORD(wp) == FM_FIND_ID && HIWORD(wp) == EN_CHANGE) {
+                WCHAR wb[128]; GetWindowTextW(g_fm_find, wb, 127);
+                char u8[512]={0}; WideCharToMultiByte(CP_UTF8, 0, wb, -1, u8, 512, NULL, NULL);
+                size_t i = 0; for (; u8[i] && i < 127; ++i) g_find_lo[i] = (char)tolower((unsigned char)u8[i]);
+                g_find_lo[i] = '\0';
+                fm_rebuild_vis(); InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            break;
+        case WM_MOUSEWHEEL: {
+            g_tabs[g_tab_cur].scroll_y -= (GET_WHEEL_DELTA_WPARAM(wp) / 120) * fsc(93);
+            if (g_tabs[g_tab_cur].scroll_y < 0) g_tabs[g_tab_cur].scroll_y = 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        case WM_SYSKEYDOWN:
+            if(wp==VK_LEFT||wp==VK_RIGHT) { fm_step(wp==VK_LEFT?-1:1); return 0; }
+            if(wp==VK_UP) { fm_go_up(); return 0; }
+            break;
+        case WM_KEYDOWN:
+            if(wp==VK_TAB) { fm_address(0); return 0; }
+            if(wp=='N'&&GetKeyState(VK_CONTROL)<0&&GetKeyState(VK_SHIFT)<0) { fm_address(1); return 0; }
+            if (wp == VK_RETURN) { fm_open_selected(); return 0; }
+            if (wp == VK_BACK) { fm_go_up(); return 0; }
+            if (wp == VK_F5) { fm_load_dir(g_tabs[g_tab_cur].path); return 0; }
+            if(wp==VK_UP || wp==VK_DOWN) {
+                FmTab *t=&g_tabs[g_tab_cur];
+                int i=t->sel_idx+(wp==VK_UP?-1:1);
+                if(i<0||i>=g_vis_cnt) return 0;
+                t->sel_idx=i;
+                int rh=fsc(31), visible=g_rc_list_area.bottom-g_rc_list_area.top;
+                if(i*rh<t->scroll_y) t->scroll_y=i*rh;
+                if((i+1)*rh>t->scroll_y+visible) t->scroll_y=(i+1)*rh-visible;
+                InvalidateRect(hwnd,NULL,FALSE);
+                return 0;
+            }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'T' && g_tab_cnt < MAX_FM_TABS) {
+                g_tabs[g_tab_cnt] = g_tabs[g_tab_cur]; g_tab_cur = g_tab_cnt++; fm_load_dir(g_tabs[g_tab_cur].path); return 0;
+            }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'W' && g_tab_cnt > 1) {
+                if (g_closed_cnt < 8) snprintf(g_closed_tabs[g_closed_cnt++], 1024, "%s", g_tabs[g_tab_cur].path);
+                for (int i = g_tab_cur; i + 1 < g_tab_cnt; ++i) g_tabs[i] = g_tabs[i + 1];
+                g_tab_cnt--; if (g_tab_cur >= g_tab_cnt) g_tab_cur = g_tab_cnt - 1;
+                fm_load_dir(g_tabs[g_tab_cur].path); return 0;
+            }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'H') { g_show_hidden = !g_show_hidden; fm_rebuild_vis(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'F' && g_fm_find) { SetFocus(g_fm_find); return 0; }
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'L' && g_fm_addr) { fm_address(0); return 0; }
+            break;
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (msg == WM_LBUTTONDOWN) {
+                for (int i = 0; i < g_tab_hit_cnt; ++i) {
+                    if (!PtInRect(&g_tab_hits[i].rc, pt)) continue;
+                    if (g_tab_hits[i].id == 100 && g_tab_cnt < MAX_FM_TABS) {
+                        g_tabs[g_tab_cnt] = g_tabs[g_tab_cur]; g_tab_cur = g_tab_cnt++;
+                        fm_load_dir(g_tabs[g_tab_cur].path);
+                    } else {
+                        if(g_tab_cnt>1&&pt.x>g_tab_hits[i].rc.right-fsc(28)) {
+                            for(int k=i;k+1<g_tab_cnt;k++) g_tabs[k]=g_tabs[k+1];
+                            g_tab_cnt--;
+                            if(g_tab_cur>i||g_tab_cur>=g_tab_cnt) g_tab_cur--;
+                        } else g_tab_cur = g_tab_hits[i].id;
+                        fm_load_dir(g_tabs[g_tab_cur].path);
+                    }
+                    return 0;
+                }
+                if(PtInRect(&g_rc_newdir,pt)) { fm_address(1); return 0; }
+                SetFocus(hwnd);
+                if(PtInRect(&back_rc,pt)) { fm_step(-1); return 0; }
+                if(PtInRect(&forward_rc,pt)) { fm_step(1); return 0; }
+                if(PtInRect(&refresh_rc,pt)) { fm_load_dir(g_tabs[g_tab_cur].path); return 0; }
+                if(PtInRect(&hidden_rc,pt)) { g_show_hidden=!g_show_hidden; fm_rebuild_vis(); InvalidateRect(hwnd,NULL,FALSE); return 0; }
+                if (PtInRect(&g_rc_up, pt)) { fm_go_up(); return 0; }
+                if (PtInRect(&g_rc_term, pt)) {
+                    WCHAR wd[1024]; MultiByteToWideChar(CP_UTF8, 0, g_tabs[g_tab_cur].path, -1, wd, 1023);
+                    ShellExecuteW(NULL, L"open", L"wt.exe", L"-d .", wd, SW_SHOWNORMAL);
+                    return 0;
+                }
+                for (int i = 0; i < g_nav_hit_cnt; ++i) {
+                    if (PtInRect(&g_nav_hits[i].rc, pt)) { fm_load_dir(g_nav_paths[g_nav_hits[i].id]); return 0; }
+                }
+            }
+            if (PtInRect(&g_rc_list_area, pt)) {
+                int rh = fsc(31);
+                int idx = (pt.y - g_rc_list_area.top + g_tabs[g_tab_cur].scroll_y) / rh;
+                if (idx >= 0 && idx < g_vis_cnt) {
+                    g_tabs[g_tab_cur].sel_idx = idx;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    if (msg == WM_LBUTTONDBLCLK) fm_open_selected();
+                }
+            }
+            return 0;
+        }
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: fm_paint(hwnd); return 0;
+        case WM_DESTROY: wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int32_t wb_files_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mode) {
+    (void)preview_mode;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    g_rows = (FmRow*)VirtualAlloc(NULL,MAX_FM_ROWS*sizeof(FmRow),MEM_RESERVE,PAGE_READWRITE);
+    g_vis  = (int*)calloc(MAX_FM_ROWS, sizeof(int));
+    if (!g_rows || !g_vis) return -1;
+
+    fm_init_nav();
+    char init_dir[1024]; copy_u8_z(init_u8, ilen, init_dir, sizeof(init_dir));
+    if (!init_dir[0]) snprintf(init_dir, sizeof(init_dir), "C:\\");
+    g_tab_cnt = 1; g_tab_cur = 0;
+
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc; memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc); wc.style = CS_DBLCLKS; wc.lpfnWndProc = fm_wnd_proc;
+    wc.hInstance = hi; wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
+    wc.lpszClassName = L"WinBloodFilesClass";
+    wb_class_icons(&wc);
+    RegisterClassExW(&wc);
+
+    g_fm_hwnd = CreateWindowExW(0, L"WinBloodFilesClass", L"WinBlood Files",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 720, NULL, NULL, hi, NULL);
+    if (!g_fm_hwnd) return -1;
+    g_fm_dpi = (int)GetDpiForWindow(g_fm_hwnd); if (g_fm_dpi < 96) g_fm_dpi = 96;
+
+    BOOL dark = wb.dark; DWORD corner = DWMWCP_ROUND;
+    DwmSetWindowAttribute(g_fm_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(g_fm_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+    SHSTOCKICONINFO stock={sizeof(stock)};
+    if(SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER,SHGSI_ICON|SHGSI_SMALLICON,&stock))) folder_icon=stock.hIcon;
+    if(SUCCEEDED(SHGetStockIconInfo(SIID_DOCNOASSOC,SHGSI_ICON|SHGSI_SMALLICON,&stock))) file_icon=stock.hIcon;
+    g_fm_bg  = CreateSolidBrush(wb.bg);
+    g_fm_inp = CreateSolidBrush(wb.panel);
+
+    g_fm_addr = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 400, 22, g_fm_hwnd, (HMENU)(intptr_t)FM_ADDR_ID, hi, NULL);
+    g_fm_find = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 180, 22, g_fm_hwnd, (HMENU)(intptr_t)FM_FIND_ID, hi, NULL);
+    edit_proc=(WNDPROC)SetWindowLongPtrW(g_fm_addr,GWLP_WNDPROC,(LONG_PTR)fm_edit);
+    SetWindowLongPtrW(g_fm_find,GWLP_WNDPROC,(LONG_PTR)fm_edit);
+    SendMessageW(g_fm_addr,EM_SETLIMITTEXT,1023,0);
+    SendMessageW(g_fm_find,EM_SETLIMITTEXT,126,0);
+    fm_fonts();
+    fm_layout(g_fm_hwnd);
+
+    fm_load_dir(init_dir);
+    ShowWindow(g_fm_hwnd, SW_SHOW);
+    UpdateWindow(g_fm_hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+    if(folder_icon) DestroyIcon(folder_icon);
+    if(file_icon) DestroyIcon(file_icon);
+    VirtualFree(g_rows,0,MEM_RELEASE); free(g_vis);
+    if (g_fm_fb) DeleteObject(g_fm_fb); if (g_fm_fn) DeleteObject(g_fm_fn); if (g_fm_fs) DeleteObject(g_fm_fs);
+    if (g_fm_bg) DeleteObject(g_fm_bg); if (g_fm_inp) DeleteObject(g_fm_inp);
+    return 0;
+}

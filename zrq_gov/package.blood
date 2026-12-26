@@ -1,0 +1,15 @@
+Package {
+    name: "zrq_gov"
+    version: "2.2.0"
+    entry: "zrq_gov.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["zrq_probe_*"]
+        windows: Link {
+            c_sources: ["c/etw_ionet.c", "c/probe_win32.c"]
+            c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            libs: ["kernel32", "user32", "psapi", "iphlpapi", "advapi32", "pdh", "ntdll", "version"]
+        }
+    }
+}

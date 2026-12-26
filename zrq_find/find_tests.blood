@@ -1,0 +1,88 @@
+namespace zrq_find
+
+test "encodes and queries ZRQF1 index with ranking and filters" {
+    let items: Vec<(bool, str)> = [
+        (false, "F:\\fastsh\\src\\git_pool.rs"),
+        (false, "F:\\fastsh\\src\\git_pool_extra_notes.txt"),
+        (false, "C:\\Users\\Example\\Documents\\git_pool.rs"),
+        (true, "F:\\fastsh\\src"),
+        (false, "D:\\Archive\\old_file.bin"),
+    ]
+    let blob = encode_index(items, 1700000000)
+    let hdr = parse_header(blob.view_of())?
+    assert hdr.entries == 5
+    assert hdr.timestamp_sec == 1700000000
+
+    // Exact basename match ranks highest; drive filter isolates F:
+    let res = query_index_bytes(
+        blob.view_of(),
+        QueryOpts { tokens: ["git_pool.rs"], drive: 'F', ext: "rs", files_only: true },
+    )?
+    assert res.matched_total == 1
+    assert res.hits.len() == 1
+    assert res.hits[0].path == "F:\\fastsh\\src\\git_pool.rs"
+
+    // Multi-token case-insensitive query across drives
+    let res2 = query_index_bytes(
+        blob.view_of(),
+        QueryOpts { tokens: ["GIT_POOL", "fastsh"], limit: 10 },
+    )?
+    assert res2.matched_total == 2
+    assert res2.hits[0].path == "F:\\fastsh\\src\\git_pool.rs"
+}
+
+test "in-memory MemFs round-trip of ZRQF1 binary index" {
+    provide { std.sys.MemFs } {
+        let blob = encode_index([(false, "F:\\ExampleProject\\Cargo.toml")], 42)
+        std.sys.Fs.write("idx.bin", blob)?
+        let loaded = std.sys.Fs.read("idx.bin")?
+        let res = query_index_bytes(loaded.view_of(), QueryOpts { tokens: ["cargo.toml"] })?
+        assert res.matched_total == 1
+        assert res.hits[0].path == "F:\\ExampleProject\\Cargo.toml"
+    }
+}
+
+test "rejects malformed index header cleanly" {
+    let bad = try parse_header([0u8, 1, 2, 3])
+    assert bad.is_err()
+}
+
+test "property: query returned count never exceeds limit or matched_total" (seed: u64, mut random: std.Tape) {
+    let lim = random.pick(10) + 1
+    let items: Vec<(bool, str)> = [
+        (false, "C:\\a\\foo.rs"),
+        (false, "C:\\b\\foobar.rs"),
+        (false, "F:\\c\\my_foo_test.rs"),
+        (false, "D:\\d\\bar.txt"),
+    ]
+    let blob = encode_index(items, 100)
+    let res = query_index_bytes(blob.view_of(), QueryOpts { tokens: ["foo"], limit: lim })?
+    assert res.returned <= lim
+    assert res.returned <= res.matched_total
+    assert res.hits.len() == res.returned
+}
+
+test "parse_size_bytes and format_bytes handle human size units accurately" {
+    assert parse_size_bytes("512") == 512
+    assert parse_size_bytes("64kb") == 65536
+    assert parse_size_bytes("100MB") == 104857600
+    assert parse_size_bytes("2gb") == 2147483648
+    assert format_bytes(500) == "500 B"
+    assert format_bytes(1536) == "1.5 KB"
+    assert format_bytes(1048576 * 42) == "42.0 MB"
+}
+
+test "parse_sort_mode and parse_modified_since cover v2 query filters" {
+    assert parse_sort_mode("relevance") == 0
+    assert parse_sort_mode("size") == 1
+    assert parse_sort_mode("date") == 2
+    assert parse_sort_mode("modified") == 2
+    assert parse_sort_mode("name") == 3
+    assert parse_sort_mode("path") == 4
+
+    let now: u64 = 1_800_000_000
+    assert parse_modified_since("today", now) == (now - 86400).to_u32()
+    assert parse_modified_since("7d", now) == (now - 7 * 86400).to_u32()
+    assert parse_modified_since("24h", now) == (now - 24 * 3600).to_u32()
+    assert parse_modified_since("", now) == 0
+}

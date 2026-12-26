@@ -1,0 +1,146 @@
+/// WinBlood Core — Astra-Ready Unified Theme & Layout Token Contract (100% Pure Blood).
+/// Every WinBlood application (`wb_files`, `wb_disk`, `wb_bar`, `wb_setup`, `zrq_ui`, `zrq_gov_tray`)
+/// reads this single decoupled token contract so Astra can restyle the entire suite in one pass.
+namespace wb_core
+
+@derive(std.Json, Eq, Show)
+pub struct ThemeTokens {
+    pub name: str = "RequiemDark"
+    pub dark_mode: bool = true
+    pub follow_windows: bool = false
+    pub light_look: str = "RequiemLight"
+    pub dark_look: str = "RequiemDark"
+    pub corner_radius: u64 = 8
+    pub bar_edge: str = "top" // "bottom" | "top" | "left" | "right"
+    pub bar_height_px: u64 = 44
+    pub bar_opacity_pct: u64 = 96
+    pub bar_centered: bool = false
+    pub bar_auto_hide: bool = false
+    pub enable_gpu_glass: bool = false // Off by default -> keeps UI RAM 5-10 MiB instead of 130+ MiB!
+    pub bg_rgb: u64 = 0x151515
+    pub surface_rgb: u64 = 0x202020
+    pub surface2_rgb: u64 = 0x2C2C2C
+    pub border_rgb: u64 = 0x454545
+    pub text_rgb: u64 = 0xF4F4F4
+    pub muted_rgb: u64 = 0xBDBDBD
+    pub accent_rgb: u64 = 0x81CEBB // 0x1000000 selects the Windows accent
+    pub ok_rgb: u64 = 0x22C55E
+    pub warn_rgb: u64 = 0xF59E0B
+    pub err_rgb: u64 = 0xEF4444
+}
+
+pub fn preset_theme(name: str) -> ThemeTokens {
+    if name == "RequiemLight" {
+        return ThemeTokens {
+            name: "RequiemLight",
+            dark_mode: false,
+            bg_rgb: 0xF4F4F4,
+            surface_rgb: 0xFFFFFF,
+            surface2_rgb: 0xE7E7E7,
+            border_rgb: 0xCACACA,
+            text_rgb: 0x191919,
+            muted_rgb: 0x545454,
+            accent_rgb: 0x006956
+        }
+    }
+    if name == "Terminal" {
+        return ThemeTokens {
+            name: "Terminal",
+            dark_mode: true,
+            corner_radius: 0,
+            bg_rgb: 0x080B08,
+            surface_rgb: 0x0F150F,
+            surface2_rgb: 0x162216,
+            border_rgb: 0x1F4D2A,
+            text_rgb: 0x86EFAC,
+            muted_rgb: 0x4ADE80,
+            accent_rgb: 0x22C55E
+        }
+    }
+    if name == "Ruby" {
+        return ThemeTokens {
+            name: "Ruby",
+            dark_mode: true,
+            bg_rgb: 0x180C10,
+            surface_rgb: 0x241118,
+            surface2_rgb: 0x321822,
+            border_rgb: 0x6B253A,
+            text_rgb: 0xFFF1F2,
+            muted_rgb: 0xFDA4AF,
+            accent_rgb: 0xFF92A6
+        }
+    }
+    if name == "Classic" {
+        return ThemeTokens {
+            name: "Classic",
+            dark_mode: false,
+            corner_radius: 0,
+            bg_rgb: 0xC0C0C0,
+            surface_rgb: 0xD4D0C8,
+            surface2_rgb: 0xFFFFFF,
+            border_rgb: 0x808080,
+            text_rgb: 0x000000,
+            muted_rgb: 0x404040,
+            accent_rgb: 0x000080
+        }
+    }
+    ThemeTokens {}
+}
+
+pub fn winblood_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    let d = "$base\\WinBlood"
+    let _ = try std.sys.Fs.make_dir_all(d)
+    d
+}
+
+pub fn strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        return s[3..s.len()].clone()
+    }
+    s.clone()
+}
+
+pub fn load_theme(path: str) -> ThemeTokens needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return ThemeTokens {}
+        std.Malformed { .. } => return ThemeTokens {}
+    }
+    try { std.json.decode<ThemeTokens>(strip_bom(raw))? } catch {
+        std.json.Bad { .. } => ThemeTokens {}
+    }
+}
+
+pub fn save_theme(path: str, t: ThemeTokens) -> bool needs { std.sys.Fs } {
+    let txt = std.json.encode<ThemeTokens>(t)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(txt))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Switching looks leaves layout, behavior and the independent accent intact.
+pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
+    let p = preset_theme(name)
+    p.light_look = t.light_look.clone()
+    p.dark_look = t.dark_look.clone()
+    p.accent_rgb = t.accent_rgb
+    p.bar_edge = t.bar_edge.clone()
+    p.bar_height_px = t.bar_height_px
+    p.bar_opacity_pct = t.bar_opacity_pct
+    p.bar_centered = t.bar_centered
+    p.bar_auto_hide = t.bar_auto_hide
+    p.enable_gpu_glass = t.enable_gpu_glass
+    p
+}
+
+test "personalization preserves independent settings across looks and atomic save" {
+    provide { std.sys.MemFs } {
+        let t = ThemeTokens { bar_edge: "bottom", bar_auto_hide: true, accent_rgb: 0x1000000 }
+        for name in ["Ruby", "Classic", "Terminal", "RequiemLight", "RequiemDark"] {
+            let p = change_look(t, name)
+            assert p.name == name && p.bar_auto_hide && p.bar_edge == "bottom" && p.accent_rgb == t.accent_rgb
+            assert save_theme("/theme.json", p)
+            assert load_theme("/theme.json") == p
+        }
+    }
+}

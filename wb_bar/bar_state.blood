@@ -1,0 +1,116 @@
+/// WinBlood Bar — Pure Blood Window Grouping, Pin Order, Win+V Clipboard History & Quick Settings!
+namespace wb_bar
+
+@derive(std.Json, Eq, Show)
+pub struct TaskWindow {
+    pub hwnd: u64 = 0
+    pub pid: u64 = 0
+    pub exe_key: str = ""
+    pub title: str = ""
+    pub active: bool = false
+    pub minimized: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppButton {
+    pub exe_key: str = ""
+    pub label: str = ""
+    pub primary_hwnd: u64 = 0
+    pub win_count: u64 = 0
+    pub active: bool = false
+    pub pinned: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClipboardEntry {
+    pub id: u64 = 0
+    pub text: str = ""
+    pub pinned: bool = false
+    pub protected_item: bool = false
+    pub copied_unix: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClipboardHistory {
+    pub next_id: u64 = 1
+    pub max_unpinned: u64 = 32
+    pub items: Vec<ClipboardEntry> = []
+}
+
+/// Groups open top-level windows into one clean taskbar button per app (preserving pin order!).
+pub fn group_windows_into_buttons(pins: [str], wins: [TaskWindow]) -> Vec<AppButton> {
+    let btns: Vec<AppButton> = []
+    let idx_by_key = Map.new<str, u64>()
+
+    // 1. Seed pinned apps first in exact user order
+    for p in pins {
+        if !idx_by_key.contains(p) {
+            idx_by_key.insert(p.clone(), btns.len())
+            btns.push(AppButton { exe_key: p.clone(), label: p.clone(), pinned: true })
+        }
+    }
+
+    // 2. Attach live windows to their app group
+    for w in wins {
+        if w.exe_key.is_empty() { continue }
+        if idx_by_key.lookup(w.exe_key) is .Some(bi) {
+            btns[bi].win_count += 1
+            if btns[bi].primary_hwnd == 0 || w.active {
+                btns[bi].primary_hwnd = w.hwnd
+                if !w.title.is_empty() { btns[bi].label = w.title.clone() }
+            }
+            if w.active { btns[bi].active = true }
+        } else {
+            idx_by_key.insert(w.exe_key.clone(), btns.len())
+            btns.push(AppButton {
+                exe_key: w.exe_key.clone(),
+                label: if w.title.is_empty() { w.exe_key.clone() } else { w.title.clone() },
+                primary_hwnd: w.hwnd,
+                win_count: 1,
+                active: w.active,
+                pinned: false
+            })
+        }
+    }
+    btns
+}
+
+/// Inserts a clipboard text entry with deduplication, preserving pinned & protected items
+/// separately from the rolling unpinned limit (matching WinRust v0.8.9 #1850/#2015!).
+pub fn clipboard_push(mut hist: ClipboardHistory, text: str, now_unix: u64) {
+    if text.is_empty() { return }
+    // Deduplicate identical existing entry by promoting it to top (preserving pin/protect flags)
+    let was_pin = false
+    let was_prot = false
+    let kept: Vec<ClipboardEntry> = []
+    for it in hist.items {
+        if it.text == text {
+            was_pin = it.pinned
+            was_prot = it.protected_item
+        } else {
+            kept.push(it.clone())
+        }
+    }
+    let id = hist.next_id
+    hist.next_id += 1
+
+    let next_items: Vec<ClipboardEntry> = [
+        ClipboardEntry {
+            id: id,
+            text: text.clone(),
+            pinned: was_pin,
+            protected_item: was_prot,
+            copied_unix: now_unix
+        }
+    ]
+    let unpinned_cnt: u64 = if was_pin { 0 } else { 1 }
+    for it in kept {
+        if it.pinned || it.protected_item {
+            next_items.push(it.clone())
+        } else if unpinned_cnt < hist.max_unpinned {
+            next_items.push(it.clone())
+            unpinned_cnt += 1
+        }
+    }
+    hist.items = next_items
+}

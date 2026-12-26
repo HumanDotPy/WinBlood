@@ -1,0 +1,86 @@
+/// WinBlood Core — Transactional Per-Component OS Snapshot & Rollback Journal (Pure Blood).
+/// Guarantees that EVERY registry key, scheduled task, IFEO redirect, or folder verb change
+/// records its exact prior state BEFORE applying, and restores cleanly in reverse order!
+namespace wb_core
+
+@derive(std.Json, Eq, Show)
+pub struct StateBackupEntry {
+    /// `"reg_sz"`, `"reg_dword"`, `"task"`, `"file_copy"`, `"service_start"`
+    pub kind: str = ""
+    pub target: str = ""
+    pub value_name: str = ""
+    pub existed_before: bool = false
+    pub prior_value: str = ""
+    pub new_value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComponentTransaction {
+    pub component_id: str = ""
+    pub version: str = ""
+    pub applied_unix: u64 = 0
+    pub mode: str = "standalone" // "standalone" | "overlay" | "replace"
+    pub changes: Vec<StateBackupEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RollbackStep {
+    pub action: str = "" // "restore_value" | "delete_value" | "delete_task" | "restore_file"
+    pub kind: str = ""
+    pub target: str = ""
+    pub value_name: str = ""
+    pub restore_value: str = ""
+}
+
+pub fn plan_rollback_steps(tx: ComponentTransaction) -> Vec<RollbackStep> {
+    let steps: Vec<RollbackStep> = []
+    let n = tx.changes.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = tx.changes[i].clone()
+        if c.kind == "task" {
+            steps.push(RollbackStep {
+                action: "delete_task",
+                kind: c.kind,
+                target: c.target,
+                value_name: c.value_name,
+                restore_value: ""
+            })
+        } else if c.existed_before {
+            steps.push(RollbackStep {
+                action: "restore_value",
+                kind: c.kind,
+                target: c.target,
+                value_name: c.value_name,
+                restore_value: c.prior_value
+            })
+        } else {
+            steps.push(RollbackStep {
+                action: "delete_value",
+                kind: c.kind,
+                target: c.target,
+                value_name: c.value_name,
+                restore_value: ""
+            })
+        }
+    }
+    steps
+}
+
+pub fn save_transaction(path: str, tx: ComponentTransaction) -> bool needs { std.sys.Fs } {
+    let txt = std.json.encode<ComponentTransaction>(tx)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(txt))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn load_transaction(path: str) -> Option<ComponentTransaction> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    try { .Some(std.json.decode<ComponentTransaction>(strip_bom(raw))?) } catch {
+        std.json.Bad { .. } => .None
+    }
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "zrq_find"
+    version: "2.0.0"
+    entry: "zrq_find.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["zrq_find_*"]
+        windows: Link {
+            c_sources: ["c/ntfs_win32.c"]
+            c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            libs: ["kernel32"]
+        }
+    }
+}

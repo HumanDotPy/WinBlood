@@ -1,0 +1,167 @@
+/// WinBlood Setup — Pure Blood Component Dependency Graph, 15-Minute Try Mode Planner,
+/// Pre-Change Backup/Rollback Transaction Engine & Signed Manifest Verifier!
+namespace wb_setup
+
+@derive(std.Json, Eq, Show)
+pub struct WbComponent {
+    pub id: str = ""
+    pub display_name: str = ""
+    pub binary_name: str = ""
+    pub tier: str = "standalone" // "standalone" | "overlay" | "lab"
+    pub description: str = ""
+    pub windows_changes: str = ""
+    pub depends_on: Vec<str> = []
+    pub default_selected: bool = true
+    pub reversible: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstallPlanStep {
+    pub order: u64 = 0
+    pub component_id: str = ""
+    pub binary_name: str = ""
+    pub mode: str = "standalone"
+    pub windows_changes: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ManifestVerifyReport {
+    pub ok: bool = false
+    pub release_version: str = ""
+    pub checked_files: u64 = 0
+    pub matched_files: u64 = 0
+    pub mismatches: Vec<str> = []
+}
+
+/// Canonical WinBlood component catalog (order-independent; topological sort resolves deps).
+/// Note: `Requiem Arcade` is intentionally a separate product and NOT bundled into OS shell changes.
+pub fn winblood_catalog() -> Vec<WbComponent> {
+    [
+        WbComponent {
+            id: "wb_search",
+            display_name: "WinBlood Search",
+            binary_name: "zrq-ui.exe",
+            tier: "standalone",
+            description: "Find apps, files and settings on this PC. Web search is never used.",
+            windows_changes: "None in standalone mode (Windows Search stays intact).",
+            depends_on: [],
+            default_selected: true
+        },
+        WbComponent {
+            id: "wb_taskmgr",
+            display_name: "WinBlood Task Manager",
+            binary_name: "zrq-gov-tray.exe",
+            tier: "standalone",
+            description: "See what’s running, check resource use and review recent warnings.",
+            windows_changes: "None in standalone mode (optional reversible IFEO taskmgr.exe redirect).",
+            depends_on: [],
+            default_selected: true
+        },
+        WbComponent {
+            id: "wb_files",
+            display_name: "WinBlood Files",
+            binary_name: "wb-files.exe",
+            tier: "standalone",
+            description: "Browse folders in tabs, filter files and open a terminal here.",
+            windows_changes: "None in standalone mode (optional reversible HKCU folder handler).",
+            depends_on: [],
+            default_selected: true
+        },
+        WbComponent {
+            id: "wb_disk",
+            display_name: "WinBlood Disk",
+            binary_name: "wb-disk.exe",
+            tier: "standalone",
+            description: "See what takes up space and check for old temporary files.",
+            windows_changes: "None — reads disk metadata and keeps quarantined files recoverable for 30 days.",
+            depends_on: [],
+            default_selected: true
+        },
+        WbComponent {
+            id: "wb_bar",
+            display_name: "WinBlood Bar & Watchdog",
+            binary_name: "wb-bar.exe",
+            tier: "overlay",
+            description: "Keep apps and recent clipboard text within reach above the Windows desktop.",
+            windows_changes: "Overlay mode keeps explorer.exe alive (zero IME/MO2/Virtual Desktop regressions).",
+            depends_on: ["wb_search", "wb_files"],
+            default_selected: false
+        }
+    ]
+}
+
+/// Resolves selected component IDs + transitive dependencies in strict dependency order!
+pub fn resolve_install_order(selected: [str]) -> Vec<InstallPlanStep> {
+    let cat = winblood_catalog()
+    let want = Set.new<str>()
+    for s in selected { let _ = want.insert(s.clone()) }
+
+    // Transitively close dependencies
+    let changed = true
+    while changed {
+        changed = false
+        for c in cat {
+            if want.contains(c.id) {
+                for dep in c.depends_on {
+                    if !want.contains(dep) {
+                        let _ = want.insert(dep.clone())
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit in dependency-satisfied order
+    let emitted = Set.new<str>()
+    let steps: Vec<InstallPlanStep> = []
+    for _ in 0..cat.len() {
+        for c in cat {
+            if !want.contains(c.id) || emitted.contains(c.id) { continue }
+            let deps_ok = true
+            for dep in c.depends_on {
+                if !emitted.contains(dep) { deps_ok = false; break }
+            }
+            if deps_ok {
+                let _ = emitted.insert(c.id.clone())
+                steps.push(InstallPlanStep {
+                    order: steps.len() + 1,
+                    component_id: c.id.clone(),
+                    binary_name: c.binary_name.clone(),
+                    mode: c.tier.clone(),
+                    windows_changes: c.windows_changes.clone()
+                })
+            }
+        }
+    }
+    steps
+}
+
+/// Verifies every file listed in a `winblood-manifest 1` directory using pure Blood SHA-256!
+pub fn verify_staged_release_dir(dir: str) -> Result<ManifestVerifyReport, str> needs { std.sys.Fs } {
+    let mpath = "$dir\\manifest.txt"
+    let raw = try { std.sys.Fs.read_text(mpath)? } catch {
+        std.sys.IoError { .. } => return .Err("Missing manifest.txt in $dir")
+        std.Malformed { .. } => return .Err("Malformed UTF-8 in manifest.txt")
+    }
+    let m = wb_core.parse_release_manifest(raw)?
+    let matched: u64 = 0
+    let mismatches: Vec<str> = []
+    for ent in m.entries {
+        let fp = "$dir\\${ent.filename}"
+        match wb_core.sha256_file_hex(fp) {
+            .Ok(actual) => {
+                if actual == ent.sha256 { matched += 1 }
+                else { mismatches.push("${ent.filename}: hash mismatch") }
+            }
+            .Err(_) => { mismatches.push("${ent.filename}: missing") }
+        }
+    }
+    .Ok(ManifestVerifyReport {
+        ok: mismatches.is_empty() && matched == m.entries.len(),
+        release_version: m.release_version,
+        checked_files: m.entries.len(),
+        matched_files: matched,
+        mismatches: mismatches
+    })
+}

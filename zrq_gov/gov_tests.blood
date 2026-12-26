@@ -1,0 +1,196 @@
+namespace zrq_gov
+
+priv fn healthy_snapshot() -> Snapshot {
+    Snapshot {
+        ram_total_mb: 32593,
+        ram_avail_mb: 16000,
+        commit_used_mb: 19740,
+        commit_limit_mb: 70942,
+        nonpaged_pool_mb: 1100,
+        paged_pool_mb: 950,
+        proc_count: 340,
+        thread_count: 5800,
+        handle_count: 180000,
+        tcp_out_segs: 50000,
+        tcp_retrans_segs: 5,
+        tcp_attempt_fails: 12,
+        tcp_curr_estab: 45,
+        gpu_ok: true,
+        gpu_vram_used_mb: 2664,
+        gpu_vram_total_mb: 8192,
+        gpu_temp_c: 65,
+        gpu_power_w: 64,
+        gpu_util_pct: 12,
+        gpu_thermal_throttle: false,
+        pagefile_on_c: true,
+        pagefile_on_d: false,
+        search_read_kb: 10240,
+        search_write_kb: 4096,
+        top_handle_pid: 4100,
+        top_handle_count: 2100,
+        top_handle_name: "Antigravity.exe",
+        top_commit_pid: 4100,
+        top_commit_mb: 1400,
+        top_commit_name: "Antigravity.exe",
+        uptime_sec: 1200,
+    }
+}
+
+priv layer MockHealthyProbe: SysProbe {
+    fn capture() -> Snapshot { healthy_snapshot() }
+    fn pause_ms(_ms: u32) -> () {}
+}
+
+test "healthy post-reboot ZeroRequiem snapshot reports zero findings" {
+    let r = evaluate(move healthy_snapshot(), .None, Thresholds {})
+    assert r.status == "HEALTHY"
+    assert r.warnings == 0
+    assert r.criticals == 0
+    assert r.findings.is_empty()
+}
+
+test "detects D: HDD pagefile regression as critical" {
+    let s = Snapshot { pagefile_on_c: false, pagefile_on_d: true, ..healthy_snapshot() }
+    let r = evaluate(move s, .None, Thresholds {})
+    assert r.status == "CRITICAL"
+    assert r.criticals == 1
+    assert r.findings[0].subsystem == "storage.pagefile"
+}
+
+test "detects idle GPU VRAM leak and process handle leak" {
+    let s = Snapshot {
+        gpu_vram_used_mb: 5800,
+        gpu_util_pct: 10,
+        top_handle_count: 11200,
+        top_handle_name: "ServiceShell.exe",
+        ..healthy_snapshot()
+    }
+    let r = evaluate(move s, .None, Thresholds {})
+    assert r.status == "WARN"
+    assert r.warnings == 2
+    assert r.criticals == 0
+}
+
+test "detects SearchIndexer runaway churn and TCP retransmission spike over window" {
+    let p0 = healthy_snapshot()
+    let p1 = Snapshot {
+        search_read_kb: p0.search_read_kb + 40000,
+        search_write_kb: p0.search_write_kb + 10000,
+        tcp_out_segs: p0.tcp_out_segs + 1000,
+        tcp_retrans_segs: p0.tcp_retrans_segs + 150,
+        ..healthy_snapshot()
+    }
+    let d = compute_delta(p0, p1, 2000)
+    assert d.search_write_kbs == 5000
+    assert d.tcp_retrans_permille == 150
+    let r = evaluate(move p1, .Some(d), Thresholds {})
+    assert r.status == "CRITICAL"
+    assert r.warnings == 1
+    assert r.criticals == 1
+}
+
+test "run_once renders valid JSON through swapped SysProbe and Stdio.Capture layers" {
+    provide { MockHealthyProbe, std.sys.Stdio.Capture } {
+        let rc = run_once(RunOpts { window_sec: 0, json_mode: true, check_mode: true })?
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let decoded = std.json.decode<Report>(out.trim())?
+        assert decoded.status == "HEALTHY"
+        assert decoded.snapshot.gpu_vram_used_mb == 2664
+    }
+}
+
+test "property: healthy counts never disagree with status" (seed: u64, mut random: std.Tape) {
+    let on_d = random.pick(2) == 1
+    let vram = random.pick(8192)
+    let handles = random.pick(12000)
+    let s = Snapshot {
+        pagefile_on_d: on_d,
+        gpu_vram_used_mb: vram,
+        top_handle_count: handles,
+        ..healthy_snapshot()
+    }
+    let r = evaluate(move s, .None, Thresholds {})
+    assert r.findings.len() == r.warnings + r.criticals
+    if on_d {
+        assert r.status == "CRITICAL"
+    }
+}
+
+test "flight recorder detects freeze gap, disk stall, paging storm, and attributes culprit ancestry" {
+    let procs: Vec<FlightProc> = [
+        FlightProc { pid: 100, ppid: 4, name: "explorer.exe" },
+        FlightProc { pid: 200, ppid: 100, name: "codex.exe" },
+        FlightProc { pid: 300, ppid: 200, name: "cc1plus.exe", cpu_pm: 920, priv_mb: 6100, io_kbs: 85000, faults_ps: 300 },
+    ]
+    let anc = build_proc_ancestry(300, procs.view_of())
+    assert anc == "cc1plus.exe(300) <- codex.exe(200) <- explorer.exe(100)"
+
+    let f_bad = FlightFrame {
+        ts_ms: 10000,
+        uptime_sec: 500,
+        tick_gap_ms: 6200,
+        cpu_pm: 940,
+        ram_avail_mb: 1400,
+        ram_total_mb: 32593,
+        commit_used_mb: 62000,
+        commit_limit_mb: 70000,
+        hard_faults_ps: 240,
+        max_disk_ms_x10: 480,
+        max_disk_queue_x10: 42,
+        busy_disk: "0 D:",
+        top_procs: [FlightProc { pid: 300, ppid: 200, name: "cc1plus.exe", ancestry: anc.clone(), cpu_pm: 920, priv_mb: 6100, io_kbs: 85000, faults_ps: 300 }],
+    }
+    let tr = classify_flight_triggers(f_bad.clone(), 2000)
+    assert tr.contains("SCHEDULER_FREEZE_GAP")
+    assert tr.contains("DISK_STALL")
+    assert tr.contains("PAGING_STORM")
+    assert tr.contains("MEMORY_COMMIT_PRESSURE")
+    assert tr.contains("CPU_SATURATION")
+
+    let f_flagged = FlightFrame { severity: "CRIT", triggers: tr, ..f_bad }
+    let frames: Vec<FlightFrame> = [FlightFrame { ts_ms: 8000, tick_gap_ms: 2000 }, f_flagged.clone()]
+    let rep = analyze_flight_culprits(frames.view_of())
+    assert rep.frames_analyzed == 2
+    assert rep.anomaly_frames == 1
+    assert rep.max_freeze_gap_ms == 6200
+    assert rep.worst_disk == "0 D:"
+    assert rep.culprits.len() == 1
+    assert rep.culprits[0].name == "cc1plus.exe"
+    assert rep.culprits[0].ancestry == anc
+
+    // Persistence round-trip in MemFs
+    provide { std.sys.MemFs } {
+        assert append_flight_frame("flight.jsonl", "flight.old.jsonl", f_flagged)
+        let loaded = read_flight_frames("flight.jsonl", 10)
+        assert loaded.len() == 1
+        assert loaded[0].busy_disk == "0 D:"
+    }
+}
+
+test "compute_resource_hint adapts concurrency and IO/GPU gates to host pressure" {
+    let green = FlightFrame {
+        cpu_pm: 180, ram_avail_mb: 14000, ram_total_mb: 32593,
+        commit_used_mb: 25000, commit_limit_mb: 70000,
+        max_disk_ms_x10: 15, gpu_temp_c: 55, gpu_util_pct: 10,
+        gpu_vram_used_mb: 2000, gpu_vram_total_mb: 8192,
+    }
+    let h_green = compute_resource_hint(green, 8)
+    assert h_green.pressure == "GREEN"
+    assert h_green.recommended_jobs == 8
+    assert h_green.allow_heavy_io
+    assert h_green.allow_heavy_gpu
+
+    let red = FlightFrame {
+        cpu_pm: 910, ram_avail_mb: 1800, ram_total_mb: 32593,
+        commit_used_mb: 64000, commit_limit_mb: 70000,
+        max_disk_ms_x10: 320, busy_disk: "0 D:",
+        gpu_temp_c: 86, gpu_util_pct: 95,
+        gpu_vram_used_mb: 7600, gpu_vram_total_mb: 8192,
+    }
+    let h_red = compute_resource_hint(red, 8)
+    assert h_red.pressure == "RED"
+    assert h_red.recommended_jobs == 2
+    assert !h_red.allow_heavy_io
+    assert !h_red.allow_heavy_gpu
+}

@@ -1,0 +1,73 @@
+namespace wb_setup
+
+@derive(std.Json)
+priv struct ReleaseInfo {
+    tag_name: str
+    prerelease: bool
+    draft: bool
+}
+
+// Match MSI's three numeric fields. Never put an arbitrary remote tag in a URL.
+priv fn valid_version(v: str) -> bool {
+    let parts = v.split(".")
+    if parts.len() != 3 { return false }
+    for i in 0..3u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 5 || (p.len() > 1 && p.byte(0) == 48) { return false }
+        for j in 0..p.len() { if p.byte(j) < 48 || p.byte(j) > 57 { return false } }
+        let n = std.num.parse_u64(p) ?? 65536
+        if n > 65535 || (i < 2 && n > 255) { return false }
+    }
+    true
+}
+
+priv fn newest_release(raw: str, nightly: bool) -> str {
+    let json = if nightly { raw.clone() } else { "[$raw]" }
+    let releases = std.json.decode<Vec<ReleaseInfo>>(json) ?? []
+    let prefix = if nightly { "nightly-v" } else { "v" }
+    let best = ""
+    for r in releases {
+        if r.draft || r.prerelease != nightly || !r.tag_name.starts_with(prefix) { continue }
+        let v = r.tag_name[prefix.len()..r.tag_name.len()].clone()
+        if valid_version(v) && (best.is_empty() || wb_core.cmp_semver(wb_core.parse_semver(v), wb_core.parse_semver(best)) > 0) {
+            best = v.clone()
+        }
+    }
+    best
+}
+
+test "GitHub release checks isolate channels and reject draft or malformed tags" {
+    assert newest_release("{\"id\":12,\"tag_name\":\"v1.2.3\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"installer\"}]}", false) == "1.2.3"
+    assert newest_release("[{\"tag_name\":\"nightly-v1.2.10\",\"draft\":false,\"prerelease\":true},{\"tag_name\":\"nightly-v1.2.9\",\"draft\":false,\"prerelease\":true},{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":false},{\"tag_name\":\"nightly-v3.0.0\",\"draft\":true,\"prerelease\":true}]", true) == "1.2.10"
+    assert newest_release("{\"tag_name\":\"v1.2.3\",\"draft\":false,\"prerelease\":true}", false) == ""
+    assert newest_release("oops", false) == ""
+    assert !valid_version("1.2.65536") && !valid_version("1.2.3/other") && !valid_version("1.2.03")
+}
+
+priv fn check_updates(scheduled: bool) -> u8 needs { WbSetupWin } {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for _ in 0..32u64 { buf.push_byte(0) }
+    let result = WbSetupWin.update_config(if scheduled { 1 } else { 0 }, mut buf.slice_mut(0,32))
+    if result == 0 { return 0 }
+    if result == -1 {
+        if !scheduled { let _ = WbSetupWin.update_notice(0, "") }
+        return 1
+    }
+    let nightly = result < 0
+    let len = if nightly { -result - 1 } else { result }
+    let current = std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? ""
+    if !valid_version(current) { return 1 }
+    let cap = 1048576u64
+    let data = std.bytes.Bytes.with_capacity(cap)
+    for _ in 0..cap { data.push_byte(0) }
+    let n = WbSetupWin.fetch_releases(mut data.slice_mut(0,cap))
+    let raw = std.text.from_utf8_slice(data.view_of()[0..n.to_u64()]) ?? ""
+    let next = newest_release(raw, nightly)
+    if next.is_empty() {
+        if !scheduled { let _ = WbSetupWin.update_notice(3, "") }
+        return 1
+    }
+    let newer = wb_core.cmp_semver(wb_core.parse_semver(next), wb_core.parse_semver(current)) > 0
+    if newer || !scheduled { let _ = WbSetupWin.update_notice(if newer { 2 } else { 1 }, next) }
+    0
+}

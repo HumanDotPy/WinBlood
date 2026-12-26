@@ -1,0 +1,69 @@
+/// WinBlood Watchdog — Pure Blood Crash vs. User-Stop Classifier & 3-Strike Circuit Breaker!
+/// Guarantees the user is NEVER stranded without a taskbar:
+///   - Explicit user stop (`taskkill`, Task Manager, `Stop-Process`) -> restores stock taskbar and stays stopped.
+///   - NTSTATUS crash (`>= 0x80000000` and `!= 0xFFFFFFFF`) -> restores stock taskbar first, then restarts bar up to 3 times.
+///   - Running stably for 12 checks (~60s) resets the consecutive crash counter.
+namespace wb_bar
+
+@derive(Copy, Eq, Show)
+pub enum BarExitKind {
+    UserStopped,
+    Crashed(u32),
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchdogDecision {
+    RestoreAndStop,
+    RestoreAndRestart,
+    GiveUpKeepStock
+}
+
+@derive(Copy, Eq, Show)
+pub struct WatchdogState {
+    pub consec_crashes: u32 = 0
+    pub stable_ticks: u32 = 0
+    pub max_restarts: u32 = 3
+    pub stable_threshold: u32 = 12
+}
+
+pub fn classify_exit_code(code_opt: Option<u32>) -> BarExitKind {
+    match code_opt {
+        .None => BarExitKind.Unknown
+        .Some(c) => {
+            if c == 259 { BarExitKind.Unknown } // STILL_ACTIVE
+            else if c >= 0x80000000 && c != 0xFFFFFFFF { BarExitKind.Crashed(c) }
+            else { BarExitKind.UserStopped }
+        }
+    }
+}
+
+pub fn watchdog_on_stable_tick(mut st: WatchdogState) {
+    st.stable_ticks += 1
+    if st.stable_ticks >= st.stable_threshold {
+        st.consec_crashes = 0
+    }
+}
+
+pub fn watchdog_on_exit(mut st: WatchdogState, kind: BarExitKind) -> WatchdogDecision {
+    st.stable_ticks = 0
+    match kind {
+        BarExitKind.UserStopped => WatchdogDecision.RestoreAndStop
+        BarExitKind.Crashed(_) => {
+            st.consec_crashes += 1
+            if st.consec_crashes <= st.max_restarts {
+                WatchdogDecision.RestoreAndRestart
+            } else {
+                WatchdogDecision.GiveUpKeepStock
+            }
+        }
+        BarExitKind.Unknown => {
+            st.consec_crashes += 1
+            if st.consec_crashes <= st.max_restarts {
+                WatchdogDecision.RestoreAndRestart
+            } else {
+                WatchdogDecision.GiveUpKeepStock
+            }
+        }
+    }
+}

@@ -1,0 +1,148 @@
+/// WinBlood Disk — Entrypoint (Treemap Analyzer + Safe 30-Day Quarantine Cleaner + Unit Tests).
+namespace wb_disk
+
+extern service WbDiskWin {
+    fn scan_children_tsv(root: [u8], mut out_buf: [u8]) -> i32 = "wb_disk_scan_children_tsv"
+    fn show_clean(count: u64, bytes: u64) -> i32 = "wb_disk_show_clean"
+    fn ui_run(init_dir: [u8], preview_mode: u8) -> i32 = "wb_disk_ui_run"
+}
+
+priv fn read_disk_str(cap: u64, f: (mut [u8]) -> i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for _ in 0..cap { b.push_byte(0) }
+    let n = f(mut b.slice_mut(0, cap))
+    if n <= 0 { return "" }
+    let len = n.to_u64()
+    let clamped = if len > cap { cap } else { len }
+    std.text.from_utf8_slice(b.view_of()[0..clamped]) catch { std.Malformed { .. } => "" }
+}
+
+pub fn scan_disk_report(root: str, w: i64, h: i64) -> DiskScanReport needs { WbDiskWin, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let tsv = read_disk_str(262144) { buf => WbDiskWin.scan_children_tsv(root, mut buf) }
+    let nodes: Vec<DiskNode> = []
+    let tot_b: u64 = 0
+    let tot_f: u64 = 0
+    for ln in tsv.lines() {
+        if ln.is_empty() { continue }
+        let c = ln.split("\t")
+        if c.len() < 4 { continue }
+        let b = std.num.parse_u64(c[2]) ?? 0
+        let fc = std.num.parse_u64(c[3]) ?? 0
+        tot_b += b
+        tot_f += fc
+        nodes.push(DiskNode {
+            name: c[0].clone(),
+            path: c[1].clone(),
+            bytes: b,
+            file_count: fc,
+            is_dir: if c.len() >= 5 { c[4] == "1" } else { true }
+        })
+    }
+    let rects = layout_treemap(nodes, w, h)
+    let t1 = std.sys.Clock.now()
+    DiskScanReport {
+        root: root.clone(),
+        total_bytes: tot_b,
+        total_files: tot_f,
+        elapsed_ms: if t1 > t0 { (t1 - t0) / 1000000 } else { 0 },
+        children: nodes,
+        rects: rects
+    }
+}
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+}
+
+priv fn now_sec() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1000000000).to_u64() }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { WbDiskWin } {
+        if args.len() > 1 && args[0] == "scan" {
+            let rep = scan_disk_report(args[1], 1200, 700)
+            out_ln(std.json.encode<DiskScanReport>(rep))
+            return 0
+        }
+        if args.len() > 0 && args[0] == "clean-scan" {
+            let cands = temp_candidates()
+            out_ln(std.json.encode<Vec<CleanCandidate>>(cands))
+            return 0
+        }
+        if args.len() > 0 && args[0] == "quarantine-list" {
+            let d = wb_core.winblood_data_dir()
+            let led = load_ledger("$d\\quarantine-ledger.json")
+            out_ln(std.json.encode<QuarantineLedger>(led))
+            return 0
+        }
+        let preview: u8 = 0
+        let init_dir = ""
+        for a in args {
+            if a == "--preview" { preview = 1 }
+            else if !a.starts_with("-") && init_dir.is_empty() { init_dir = a.clone() }
+        }
+        if init_dir.is_empty() { init_dir = "C:\\" }
+        provide { wb_native.Appearance } { wb_native.apply_theme() }
+        let rc = WbDiskWin.ui_run(init_dir, preview)
+        while rc == 2 {
+            let files = temp_candidates()
+            let bytes: u64 = 0
+            for file in files { bytes += file.bytes }
+            rc = WbDiskWin.show_clean(files.len(), bytes)
+        }
+        if rc == 0 { 0 } else { 1 }
+    }
+}
+
+test "pure Blood squarified treemap preserves bounds and zero overlap" {
+    let nodes: Vec<DiskNode> = [
+        DiskNode { name: "Games", path: "E:\\Games", bytes: 600 },
+        DiskNode { name: "Dev", path: "E:\\Dev", bytes: 300 },
+        DiskNode { name: "Docs", path: "E:\\Docs", bytes: 100 }
+    ]
+    let rects = layout_treemap(nodes, 1000, 500)
+    assert rects.len() == 3
+    let area: i64 = 0
+    for r in rects {
+        assert r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0
+        assert r.x + r.w <= 1000 && r.y + r.h <= 500
+        area += r.w * r.h
+    }
+    assert area == 500000
+}
+
+test "pure Blood 30-day quarantine cleaner protects fresh files, verifies SHA-256 restore, and purges expired" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/tmp_clean")
+        let _ = try std.sys.Fs.make_dir_all("/wb_q")
+        let _ = try std.sys.write_text("/tmp_clean/old.tmp", "STALE_CACHE_DATA")
+        let lp = "/wb_q/ledger.json"
+
+        let q = quarantine_file("/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 1)
+        assert q is .Ok(ent) && ent.bytes == 16 && ent.expires_unix == 100000 + (30 * 86400)
+        assert !(try { std.sys.Fs.exists("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => true })
+
+        let r = restore_quarantined_file(lp, "q_100000_1")
+        assert r is .Ok(_)
+        let restored_txt = try { std.sys.Fs.read_text("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        assert restored_txt == "STALE_CACHE_DATA"
+
+        let q2 = quarantine_file("/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 2)
+        assert q2.is_ok()
+        assert purge_expired_quarantine(lp, 100000 + (10 * 86400)) == 0
+        assert purge_expired_quarantine(lp, 100000 + (31 * 86400)) == 1
+    }
+}
+
+priv fn temp_candidates() -> Vec<CleanCandidate> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cands: Vec<CleanCandidate> = []
+    let now = now_sec()
+    if std.sys.Env.var("TEMP") is .Some(td) {
+        scan_clean_dir(td, "User Temp (>24h)", now, 86400, mut cands)
+    }
+    cands
+}

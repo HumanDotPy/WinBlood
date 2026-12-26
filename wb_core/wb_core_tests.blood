@@ -1,0 +1,50 @@
+/// WinBlood Core Unit Tests (`blood test wb_core` — 100% deterministic in-memory!)
+namespace wb_core
+
+test "pure Blood SHA-256 matches official NIST FIPS 180-4 test vectors" {
+    assert sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "release manifest parser and anti-downgrade version_action prevent rollbacks and recover partial updates" {
+    let mtxt = "winblood-manifest 1\nversion v0.2.0\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 wb-files.exe wb_files\n"
+    assert parse_release_manifest(mtxt) is .Ok(m) && m.release_version == "v0.2.0" && m.entries.len() == 1
+    assert parse_release_manifest("bad header\n").is_err()
+
+    assert decide_version_action("v0.2.0", .Some("v0.1.0"), .Some("v0.1.0")) == VersionAction.Proceed
+    assert decide_version_action("v0.1.0", .Some("v0.1.0"), .Some("v0.1.0")) == VersionAction.UpToDate
+    assert decide_version_action("v0.1.0", .Some("v0.2.0"), .Some("v0.1.0")) == VersionAction.RollbackBlocked
+    // Interrupted partial update (running_ver updated, recorded_ver not yet written) must retry!
+    assert decide_version_action("v0.2.0", .None, .Some("v0.2.0")) == VersionAction.Proceed
+}
+
+test "transactional rollback reverses operations and preserves exact prior vs absent registry state" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/mem")
+        let tx = ComponentTransaction {
+            component_id: "wb_files",
+            version: "0.1.0",
+            applied_unix: 1000,
+            mode: "overlay",
+            changes: [
+                StateBackupEntry { kind: "reg_sz", target: "HKCU\\Software\\Classes\\Directory\\shell\\open\\command", value_name: "", existed_before: false, new_value: "wb-files.exe \"%1\"" },
+                StateBackupEntry { kind: "reg_dword", target: "HKCU\\Software\\WinBlood", value_name: "Enabled", existed_before: true, prior_value: "0", new_value: "1" },
+                StateBackupEntry { kind: "task", target: "WinBlood-Update", existed_before: false }
+            ]
+        }
+        assert save_transaction("/mem/tx.json", tx.clone())
+        assert load_transaction("/mem/tx.json") is .Some(loaded) && loaded.changes.len() == 3
+
+        let steps = plan_rollback_steps(tx)
+        assert steps.len() == 3
+        assert steps[0].action == "delete_task"
+        assert steps[1].action == "restore_value" && steps[1].restore_value == "0"
+        assert steps[2].action == "delete_value"
+
+        let t = preset_theme("Ruby")
+        assert save_theme("/mem/theme.json", t.clone())
+        let loaded_t = load_theme("/mem/theme.json")
+        assert loaded_t.name == "Ruby" && !loaded_t.enable_gpu_glass
+    }
+}

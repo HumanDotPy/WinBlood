@@ -1,0 +1,13 @@
+Package {
+    name: "wb_native"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs]
+    deps: [Dep { name: "wb_core", source: .Path { path: "../wb_core" }, caps: [.Clock, .Env, .Fs] }]
+    ffi: Ffi {
+        symbols: ["wb_native_*"]
+        windows: Link {
+            c_sources: ["c/theme.c"]
+            libs: ["advapi32", "user32", "gdi32", "shell32"]
+        }
+    }
+}

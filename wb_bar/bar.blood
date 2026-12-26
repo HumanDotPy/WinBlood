@@ -1,0 +1,106 @@
+/// WinBlood Bar — Entrypoint (Event-Driven Taskbar, Watchdog, Clipboard & Pure Blood Unit Tests).
+namespace wb_bar
+
+extern service WbBarWin {
+    fn run_overlay(preview_top: u8) -> i32 = "wb_bar_run_overlay"
+    fn restore_stock_taskbar() -> i32 = "wb_bar_restore_stock_taskbar"
+    fn spawn_and_wait_child(preview_top: u8, mut out_exit: [u32], mut out_ran_ms: [u64]) -> i32 = "wb_bar_spawn_and_wait_child"
+}
+
+/// Pure Blood Watchdog Loop — supervises `wb-bar.exe` using `classify_exit_code` & 3-strike circuit breaker!
+pub fn run_watchdog_loop(preview_top: u8) -> u8 needs { WbBarWin, std.sys.Stdio } {
+    let st = WatchdogState {}
+    let exit_buf: Vec<u32> = [0]
+    let ms_buf: Vec<u64> = [0]
+    loop {
+        let rc = WbBarWin.spawn_and_wait_child(preview_top, mut exit_buf, mut ms_buf)
+        let kind = if rc == 0 { classify_exit_code(.Some(exit_buf[0])) } else { BarExitKind.Unknown }
+        if ms_buf[0] >= 60000 {
+            for _ in 0..12u64 { watchdog_on_stable_tick(mut st) }
+        }
+        let _ = WbBarWin.restore_stock_taskbar()
+        match watchdog_on_exit(mut st, kind) {
+            .RestoreAndStop => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"watchdog\":\"stopped\",\"stock_taskbar_restored\":true}\n"))
+                return 0
+            }
+            .RestoreAndRestart => {
+                // Bounded crash recovery (<= 3 consecutive crashes)
+                continue
+            }
+            .GiveUpKeepStock => {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"watchdog\":\"circuit_breaker_tripped\",\"stock_taskbar_restored\":true}\n"))
+                return 2
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { WbBarWin } {
+        if args.len() > 0 && args[0] == "--restore" {
+            let _ = WbBarWin.restore_stock_taskbar()
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"restored\":true}\n"))
+            return 0
+        }
+        if args.len() > 0 && args[0] == "--watchdog" {
+            let preview_top: u8 = 1
+            for a in args { if a == "--bottom" { preview_top = 0 } }
+            return run_watchdog_loop(preview_top)
+        }
+        if args.len() > 0 && args[0] == "status" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"mode\":\"overlay\",\"event_driven\":true,\"gpu_glass\":false,\"watchdog_policy\":\"3-strike-pure-blood\"}\n"))
+            return 0
+        }
+        let preview_top: u8 = 1
+        for a in args {
+            if a == "--bottom" { preview_top = 0 }
+        }
+        provide { wb_native.Appearance } { wb_native.apply_theme() }
+        let rc = WbBarWin.run_overlay(preview_top)
+        if rc == 0 { 0 } else { 1 }
+    }
+}
+
+test "watchdog classifies NTSTATUS crashes vs user stops and trips 3-strike circuit breaker" {
+    assert classify_exit_code(.Some(0)) == BarExitKind.UserStopped
+    assert classify_exit_code(.Some(1)) == BarExitKind.UserStopped
+    assert classify_exit_code(.Some(0xFFFFFFFF)) == BarExitKind.UserStopped
+    assert classify_exit_code(.Some(0xC0000005)) == BarExitKind.Crashed(0xC0000005)
+    assert classify_exit_code(.None) == BarExitKind.Unknown
+
+    let st = WatchdogState {}
+    assert watchdog_on_exit(mut st, BarExitKind.UserStopped) == WatchdogDecision.RestoreAndStop
+    assert watchdog_on_exit(mut st, BarExitKind.Crashed(0xC0000005)) == WatchdogDecision.RestoreAndRestart
+    assert watchdog_on_exit(mut st, BarExitKind.Crashed(0xC0000005)) == WatchdogDecision.RestoreAndRestart
+    assert watchdog_on_exit(mut st, BarExitKind.Crashed(0xC0000005)) == WatchdogDecision.RestoreAndRestart
+    // 4th consecutive crash must give up and leave stock Windows taskbar visible!
+    assert watchdog_on_exit(mut st, BarExitKind.Crashed(0xC0000005)) == WatchdogDecision.GiveUpKeepStock
+
+    // After 12 stable ticks (~60s), crash budget resets cleanly
+    for _ in 0..12u64 { watchdog_on_stable_tick(mut st) }
+    assert st.consec_crashes == 0
+}
+
+test "bar groups windows per app preserving pins and clipboard separates pinned from rolling cap" {
+    let wins: Vec<TaskWindow> = [
+        TaskWindow { hwnd: 101, exe_key: "chrome", title: "Tab 1", active: false },
+        TaskWindow { hwnd: 102, exe_key: "chrome", title: "Tab 2", active: true },
+        TaskWindow { hwnd: 201, exe_key: "code", title: "WinBlood", active: false }
+    ]
+    let btns = group_windows_into_buttons(["files", "chrome"], wins)
+    assert btns.len() == 3
+    assert btns[0].exe_key == "files" && btns[0].pinned && btns[0].win_count == 0
+    assert btns[1].exe_key == "chrome" && btns[1].win_count == 2 && btns[1].active && btns[1].primary_hwnd == 102
+    assert btns[2].exe_key == "code" && !btns[2].pinned
+
+    let hist = ClipboardHistory { max_unpinned: 2 }
+    clipboard_push(mut hist, "pinned_secret", 10)
+    hist.items[0].pinned = true
+    clipboard_push(mut hist, "a", 11)
+    clipboard_push(mut hist, "b", 12)
+    clipboard_push(mut hist, "c", 13)
+    // Pinned entry does not count toward max_unpinned=2 -> total 3 entries (c, b, pinned_secret)!
+    assert hist.items.len() == 3
+}

@@ -1,0 +1,28 @@
+Package {
+    name: "wb_files"
+    version: "0.1.0"
+    entry: "wb_files.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep {
+            name: "wb_native"
+            source: .Path { path: "../wb_native" }
+            caps: [.Clock, .Env, .Fs]
+            allow_ffi: true
+        },
+        Dep {
+            name: "wb_core"
+            source: .Path { path: "../wb_core" }
+            caps: [.Clock, .Env, .Fs]
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["wb_files_*"]
+        windows: Link {
+            c_sources: ["c/files_win32.c"]
+            c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            libs: ["kernel32", "user32", "gdi32", "dwmapi", "shell32", "ole32", "advapi32"]
+        }
+    }
+}

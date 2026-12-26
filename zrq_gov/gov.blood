@@ -1,0 +1,774 @@
+/// ZeroRequiem Governor (`zrq-gov`): native Blood workstation health, leak & regression watchdog.
+/// Uses Blood's effect system (`service SysProbe`) so every regression detector is deterministically
+/// tested in-memory without touching live Windows kernel state, while production binds directly to
+/// Win32 PSAPI/IPHelper/Advapi32 + dynamic NVML (`c/probe_win32.c`).
+namespace zrq_gov
+
+@repr(C)
+@derive(Eq)
+pub struct RawSample {
+    pub ram_total_mb: u64 = 0
+    pub ram_avail_mb: u64 = 0
+    pub commit_used_mb: u64 = 0
+    pub commit_limit_mb: u64 = 0
+    pub nonpaged_pool_mb: u64 = 0
+    pub paged_pool_mb: u64 = 0
+    pub proc_count: u64 = 0
+    pub thread_count: u64 = 0
+    pub handle_count: u64 = 0
+    pub tcp_out_segs: u64 = 0
+    pub tcp_retrans_segs: u64 = 0
+    pub tcp_attempt_fails: u64 = 0
+    pub tcp_curr_estab: u64 = 0
+    pub gpu_ok: u64 = 0
+    pub gpu_vram_used_mb: u64 = 0
+    pub gpu_vram_total_mb: u64 = 0
+    pub gpu_temp_c: u64 = 0
+    pub gpu_power_mw: u64 = 0
+    pub gpu_util_pct: u64 = 0
+    pub gpu_throttle_mask: u64 = 0
+    pub pagefile_on_c: u64 = 0
+    pub pagefile_on_d: u64 = 0
+    pub search_read_kb: u64 = 0
+    pub search_write_kb: u64 = 0
+    pub top_handle_pid: u64 = 0
+    pub top_handle_count: u64 = 0
+    pub top_commit_pid: u64 = 0
+    pub top_commit_mb: u64 = 0
+    pub uptime_sec: u64 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq, std.Json, Show)
+pub struct BoundedResult {
+    pub exit_code: i32 = 0
+    pub hit_timeout: i32 = 0
+    pub hit_mem_limit: i32 = 0
+    pub pad: i32 = 0
+    pub peak_mem_bytes: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub cpu_ms: u64 = 0
+}
+
+pub extern service WinProbe {
+    fn sample(mut out: RawSample) -> i32 = "zrq_probe_system"
+    fn top_handle_name(mut buf: [u8]) -> u64 = "zrq_probe_top_handle_name"
+    fn top_commit_name(mut buf: [u8]) -> u64 = "zrq_probe_top_commit_name"
+    fn sleep_ms(ms: u32) -> () = "zrq_probe_sleep_ms"
+    fn full_json(mut buf: [u8], max_procs: u32) -> u64 = "zrq_probe_full_json"
+    fn services_json(mut buf: [u8]) -> u64 = "zrq_probe_services_json"
+    fn startup_json(mut buf: [u8]) -> u64 = "zrq_probe_startup_json"
+    fn storage_json(mut buf: [u8]) -> u64 = "zrq_probe_storage_json"
+    fn run_bounded(cmdline: [u8], max_ram_mb: u64, cpu_pct: u32, timeout_sec: u32, mut res: BoundedResult) -> i32 = "zrq_probe_run_bounded"
+    fn etw_helper_run(parent_pid: u32, pipe: [u8], sid: [u8]) -> i32 = "zrq_probe_etw_helper_run"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Snapshot {
+    pub ram_total_mb: u64 = 0
+    pub ram_avail_mb: u64 = 0
+    pub commit_used_mb: u64 = 0
+    pub commit_limit_mb: u64 = 0
+    pub nonpaged_pool_mb: u64 = 0
+    pub paged_pool_mb: u64 = 0
+    pub proc_count: u64 = 0
+    pub thread_count: u64 = 0
+    pub handle_count: u64 = 0
+    pub tcp_out_segs: u64 = 0
+    pub tcp_retrans_segs: u64 = 0
+    pub tcp_attempt_fails: u64 = 0
+    pub tcp_curr_estab: u64 = 0
+    pub gpu_ok: bool = false
+    pub gpu_vram_used_mb: u64 = 0
+    pub gpu_vram_total_mb: u64 = 0
+    pub gpu_temp_c: u64 = 0
+    pub gpu_power_w: u64 = 0
+    pub gpu_util_pct: u64 = 0
+    pub gpu_thermal_throttle: bool = false
+    pub pagefile_on_c: bool = true
+    pub pagefile_on_d: bool = false
+    pub search_read_kb: u64 = 0
+    pub search_write_kb: u64 = 0
+    pub top_handle_pid: u64 = 0
+    pub top_handle_count: u64 = 0
+    pub top_handle_name: str = ""
+    pub top_commit_pid: u64 = 0
+    pub top_commit_mb: u64 = 0
+    pub top_commit_name: str = ""
+    pub uptime_sec: u64 = 0
+    pub gaming_active: bool = false
+    pub gaming_title: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GamingHintRead {
+    pub active: bool = false
+    pub game_title: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Thresholds {
+    pub max_commit_pct: u64 = 80
+    pub max_vram_idle_pct: u64 = 65
+    pub max_gpu_temp_c: u64 = 85
+    pub max_proc_handles: u64 = 10000
+    pub max_nonpaged_mb: u64 = 2500
+    pub max_search_write_kbs: u64 = 2048
+    pub max_tcp_retrans_permille: u64 = 20
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Finding {
+    pub severity: str
+    pub subsystem: str
+    pub message: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct DeltaMetrics {
+    pub window_ms: u64 = 0
+    pub search_read_kbs: u64 = 0
+    pub search_write_kbs: u64 = 0
+    pub tcp_out_delta: u64 = 0
+    pub tcp_retrans_delta: u64 = 0
+    pub tcp_retrans_permille: u64 = 0
+    pub tcp_fails_delta: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub status: str
+    pub warnings: u64
+    pub criticals: u64
+    pub snapshot: Snapshot
+    pub delta: Option<DeltaMetrics>
+    pub findings: Vec<Finding>
+}
+
+pub service SysProbe {
+    fn capture() -> Snapshot
+    fn pause_ms(ms: u32) -> ()
+}
+
+priv fn read_c_name(is_handle: bool) -> str needs { WinProbe } {
+    let b = std.bytes.Bytes.with_capacity(128)
+    for _ in 0..128u64 { b.push_byte(0) }
+    let n = if is_handle {
+        WinProbe.top_handle_name(mut b.slice_mut(0, 128))
+    } else {
+        WinProbe.top_commit_name(mut b.slice_mut(0, 128))
+    }
+    let clamped = if n > 128 { 128 } else { n }
+    b.truncate(clamped)
+    b.to_str() ?? "unknown"
+}
+
+priv fn read_gaming_active_hint() -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if base.is_empty() { return (false, "") }
+    let p = "$base\\ZeroRequiem\\gaming_active.json"
+    let raw = try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { .. } => return (false, "")
+        std.Malformed { .. } => return (false, "")
+    }
+    let dec = try { std.json.decode<GamingHintRead>(raw)? } catch {
+        std.json.Bad { .. } => return (false, "")
+    }
+    (dec.active, dec.game_title)
+}
+
+pub layer LiveProbe: SysProbe needs { WinProbe, std.sys.Env, std.sys.Fs } {
+    fn capture() -> Snapshot {
+        let raw = RawSample {}
+        let _ = WinProbe.sample(mut raw)
+        let hname = read_c_name(true)
+        let cname = read_c_name(false)
+        let (gm_act, gm_title) = read_gaming_active_hint()
+        // NVML thermal slowdown bits: SW Thermal (0x20) | HW Thermal (0x40)
+        let thermal = (raw.gpu_throttle_mask & 0x60) != 0
+        Snapshot {
+            ram_total_mb: raw.ram_total_mb,
+            ram_avail_mb: raw.ram_avail_mb,
+            commit_used_mb: raw.commit_used_mb,
+            commit_limit_mb: raw.commit_limit_mb,
+            nonpaged_pool_mb: raw.nonpaged_pool_mb,
+            paged_pool_mb: raw.paged_pool_mb,
+            proc_count: raw.proc_count,
+            thread_count: raw.thread_count,
+            handle_count: raw.handle_count,
+            tcp_out_segs: raw.tcp_out_segs,
+            tcp_retrans_segs: raw.tcp_retrans_segs,
+            tcp_attempt_fails: raw.tcp_attempt_fails,
+            tcp_curr_estab: raw.tcp_curr_estab,
+            gpu_ok: raw.gpu_ok != 0,
+            gpu_vram_used_mb: raw.gpu_vram_used_mb,
+            gpu_vram_total_mb: raw.gpu_vram_total_mb,
+            gpu_temp_c: raw.gpu_temp_c,
+            gpu_power_w: raw.gpu_power_mw / 1000,
+            gpu_util_pct: raw.gpu_util_pct,
+            gpu_thermal_throttle: thermal,
+            pagefile_on_c: raw.pagefile_on_c != 0,
+            pagefile_on_d: raw.pagefile_on_d != 0,
+            search_read_kb: raw.search_read_kb,
+            search_write_kb: raw.search_write_kb,
+            top_handle_pid: raw.top_handle_pid,
+            top_handle_count: raw.top_handle_count,
+            top_handle_name: hname,
+            top_commit_pid: raw.top_commit_pid,
+            top_commit_mb: raw.top_commit_mb,
+            top_commit_name: cname,
+            uptime_sec: raw.uptime_sec,
+            gaming_active: gm_act,
+            gaming_title: gm_title,
+        }
+    }
+
+    fn pause_ms(ms: u32) -> () {
+        WinProbe.sleep_ms(ms)
+    }
+}
+
+/// Captures one live workstation snapshot through Win32 + dynamic NVML.
+pub fn capture_live() -> Snapshot needs { WinProbe, std.sys.Env, std.sys.Fs } {
+    provide { LiveProbe } {
+        SysProbe.capture()
+    }
+}
+
+pub fn pct_of(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    (part * 100) / whole
+}
+
+pub fn sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+pub fn compute_delta(prev: Snapshot, cur: Snapshot, window_ms: u64) -> DeltaMetrics {
+    let ms = if window_ms == 0 { 1 } else { window_ms }
+    let r_kb = sat_sub(cur.search_read_kb, prev.search_read_kb)
+    let w_kb = sat_sub(cur.search_write_kb, prev.search_write_kb)
+    let out_d = sat_sub(cur.tcp_out_segs, prev.tcp_out_segs)
+    let ret_d = sat_sub(cur.tcp_retrans_segs, prev.tcp_retrans_segs)
+    let fail_d = sat_sub(cur.tcp_attempt_fails, prev.tcp_attempt_fails)
+    let permille = if out_d >= 200 && ret_d >= 5 { (ret_d * 1000) / out_d } else { 0 }
+    DeltaMetrics {
+        window_ms: ms,
+        search_read_kbs: (r_kb * 1000) / ms,
+        search_write_kbs: (w_kb * 1000) / ms,
+        tcp_out_delta: out_d,
+        tcp_retrans_delta: ret_d,
+        tcp_retrans_permille: permille,
+        tcp_fails_delta: fail_d,
+    }
+}
+
+/// Pure, deterministic workstation health evaluator.
+pub fn evaluate(move cur: Snapshot, delta: Option<DeltaMetrics>, cfg: Thresholds) -> Report {
+    let findings: Vec<Finding> = []
+    let warnings: u64 = 0
+    let criticals: u64 = 0
+
+    // 1. Pagefile placement (forbid D: spinning HDD fallback!)
+    if cur.pagefile_on_d {
+        criticals += 1
+        findings.push(Finding {
+            severity: "CRIT",
+            subsystem: "storage.pagefile",
+            message: "D:\\pagefile.sys is ACTIVE on spinning HDD! Expected C:\\pagefile.sys on NVMe.",
+        })
+    } else if !cur.pagefile_on_c {
+        warnings += 1
+        findings.push(Finding {
+            severity: "WARN",
+            subsystem: "storage.pagefile",
+            message: "C:\\pagefile.sys not detected in ExistingPageFiles.",
+        })
+    }
+
+    // 2. Commit & kernel pool health
+    let commit_pct = pct_of(cur.commit_used_mb, cur.commit_limit_mb)
+    if commit_pct >= cfg.max_commit_pct {
+        warnings += 1
+        findings.push(Finding {
+            severity: "WARN",
+            subsystem: "memory.commit",
+            message: "High commit charge: ${cur.commit_used_mb}/${cur.commit_limit_mb} MB ($commit_pct%)",
+        })
+    }
+    if cur.nonpaged_pool_mb >= cfg.max_nonpaged_mb {
+        warnings += 1
+        findings.push(Finding {
+            severity: "WARN",
+            subsystem: "kernel.pool",
+            message: "Elevated Nonpaged Pool: ${cur.nonpaged_pool_mb} MB (possible driver leak)",
+        })
+    }
+
+    // 3. Process handle leak watchdog (catches DellClientManagementService-style leaks)
+    if cur.top_handle_count >= cfg.max_proc_handles {
+        warnings += 1
+        findings.push(Finding {
+            severity: "WARN",
+            subsystem: "process.handles",
+            message: "Handle leak candidate: ${cur.top_handle_name} (PID ${cur.top_handle_pid}) holds ${cur.top_handle_count} handles",
+        })
+    }
+
+    // 4. GPU VRAM leak & thermal slowdown watchdog
+    if cur.gpu_ok {
+        let vram_pct = pct_of(cur.gpu_vram_used_mb, cur.gpu_vram_total_mb)
+        if cur.gpu_util_pct <= 25 && vram_pct >= cfg.max_vram_idle_pct {
+            warnings += 1
+            findings.push(Finding {
+                severity: "WARN",
+                subsystem: "gpu.vram",
+                message: "High idle VRAM: ${cur.gpu_vram_used_mb}/${cur.gpu_vram_total_mb} MB ($vram_pct%) at ${cur.gpu_util_pct}% GPU util (check WindowsTerminal/Electron leak)",
+            })
+        }
+        if cur.gpu_temp_c >= cfg.max_gpu_temp_c || cur.gpu_thermal_throttle {
+            criticals += 1
+            findings.push(Finding {
+                severity: "CRIT",
+                subsystem: "gpu.thermal",
+                message: "GPU thermal warning: ${cur.gpu_temp_c}C (throttle=${cur.gpu_thermal_throttle})",
+            })
+        }
+    }
+
+    // 5. Windowed live rate checks (SearchIndexer churn + TCP retransmission spike)
+    if delta is .Some(d) {
+        if d.search_write_kbs >= cfg.max_search_write_kbs {
+            warnings += 1
+            findings.push(Finding {
+                severity: "WARN",
+                subsystem: "search.io",
+                message: "SearchIndexer runaway churn: write=${d.search_write_kbs} KB/s read=${d.search_read_kbs} KB/s",
+            })
+        }
+        if d.tcp_retrans_permille >= cfg.max_tcp_retrans_permille {
+            criticals += 1
+            findings.push(Finding {
+                severity: "CRIT",
+                subsystem: "network.tcp",
+                message: "TCP retransmission spike: ${d.tcp_retrans_delta}/${d.tcp_out_delta} segs (${d.tcp_retrans_permille} permille)",
+            })
+        }
+    }
+
+    let status = if criticals > 0 {
+        "CRITICAL"
+    } else if warnings > 0 {
+        "WARN"
+    } else {
+        "HEALTHY"
+    }
+
+    Report {
+        status,
+        warnings,
+        criticals,
+        snapshot: cur,
+        delta,
+        findings,
+    }
+}
+
+pub fn format_human(r: Report) -> str {
+    let s = r.snapshot
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let commit_pct = pct_of(s.commit_used_mb, s.commit_limit_mb)
+    let ram_used = sat_sub(s.ram_total_mb, s.ram_avail_mb)
+    let ram_pct = pct_of(ram_used, s.ram_total_mb)
+    let pf = if s.pagefile_on_d {
+        "D: HDD (REGRESSION!)"
+    } else if s.pagefile_on_c {
+        "C: NVMe (OK)"
+    } else {
+        "unknown"
+    }
+    let up_min = s.uptime_sec / 60
+
+    out.push_str("=== ZeroRequiem Governor [")
+    out.push_str(r.status)
+    out.push_str("] (uptime ")
+    out.push_u64(up_min)
+    out.push_str("m) ===\n")
+
+    out.push_str("Memory   : RAM ")
+    out.push_u64(ram_used)
+    out.push_str("/")
+    out.push_u64(s.ram_total_mb)
+    out.push_str(" MB (")
+    out.push_u64(ram_pct)
+    out.push_str("%) | Commit ")
+    out.push_u64(s.commit_used_mb)
+    out.push_str("/")
+    out.push_u64(s.commit_limit_mb)
+    out.push_str(" MB (")
+    out.push_u64(commit_pct)
+    out.push_str("%)\n")
+
+    out.push_str("Kernel   : Nonpaged ")
+    out.push_u64(s.nonpaged_pool_mb)
+    out.push_str(" MB | Paged ")
+    out.push_u64(s.paged_pool_mb)
+    out.push_str(" MB | Procs ")
+    out.push_u64(s.proc_count)
+    out.push_str(" | Threads ")
+    out.push_u64(s.thread_count)
+    out.push_str(" | Handles ")
+    out.push_u64(s.handle_count)
+    out.push_str("\n")
+
+    out.push_str("Pagefile : ")
+    out.push_str(pf)
+    out.push_str("\n")
+
+    if s.gpu_ok {
+        let vpct = pct_of(s.gpu_vram_used_mb, s.gpu_vram_total_mb)
+        out.push_str("GPU      : VRAM ")
+        out.push_u64(s.gpu_vram_used_mb)
+        out.push_str("/")
+        out.push_u64(s.gpu_vram_total_mb)
+        out.push_str(" MB (")
+        out.push_u64(vpct)
+        out.push_str("%) | ")
+        out.push_u64(s.gpu_temp_c)
+        out.push_str("C | ")
+        out.push_u64(s.gpu_power_w)
+        out.push_str("W | Util ")
+        out.push_u64(s.gpu_util_pct)
+        out.push_str("%\n")
+    }
+
+    out.push_str("Top Hogs : Handles=")
+    out.push_str(s.top_handle_name)
+    out.push_str("(")
+    out.push_u64(s.top_handle_count)
+    out.push_str(") | Commit=")
+    out.push_str(s.top_commit_name)
+    out.push_str("(")
+    out.push_u64(s.top_commit_mb)
+    out.push_str(" MB)\n")
+
+    out.push_str("WSearch  : Cumulative Read=")
+    out.push_u64(s.search_read_kb / 1024)
+    out.push_str(" MB | Write=")
+    out.push_u64(s.search_write_kb / 1024)
+    out.push_str(" MB\n")
+
+    out.push_str("TCPv4    : Estab=")
+    out.push_u64(s.tcp_curr_estab)
+    out.push_str(" | OutSegs=")
+    out.push_u64(s.tcp_out_segs)
+    out.push_str(" | Retrans=")
+    out.push_u64(s.tcp_retrans_segs)
+    out.push_str(" | ConnFails=")
+    out.push_u64(s.tcp_attempt_fails)
+    out.push_str("\n")
+
+    if r.delta is .Some(d) {
+        out.push_str("Delta    : (")
+        out.push_u64(d.window_ms)
+        out.push_str(" ms) WSearch R=")
+        out.push_u64(d.search_read_kbs)
+        out.push_str(" KB/s W=")
+        out.push_u64(d.search_write_kbs)
+        out.push_str(" KB/s | TCP Retrans=")
+        out.push_u64(d.tcp_retrans_delta)
+        out.push_str("/")
+        out.push_u64(d.tcp_out_delta)
+        out.push_str(" (")
+        out.push_u64(d.tcp_retrans_permille)
+        out.push_str(" permille) Fails=+")
+        out.push_u64(d.tcp_fails_delta)
+        out.push_str("\n")
+    }
+
+    if r.findings.is_empty() {
+        out.push_str("Alerts   : None (all ZeroRequiem invariants green)\n")
+    } else {
+        out.push_str("Alerts   :\n")
+        for f in r.findings {
+            out.push_str("  [")
+            out.push_str(f.severity)
+            out.push_str("] ")
+            out.push_str(f.subsystem)
+            out.push_str(": ")
+            out.push_str(f.message)
+            out.push_str("\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct RunOpts {
+    window_sec: u64 = 0
+    json_mode: bool = false
+    check_mode: bool = false
+}
+
+priv fn run_once(opts: RunOpts) -> u8 needs { SysProbe, std.sys.Stdio } fails { std.sys.IoError } {
+    let first = SysProbe.capture()
+    let rep = if opts.window_sec > 0 {
+        let clamped_sec = if opts.window_sec > 60 { 60 } else { opts.window_sec }
+        let ms = clamped_sec * 1000
+        SysProbe.pause_ms(ms.to_u32())
+        let second = SysProbe.capture()
+        let d = compute_delta(first, second, ms)
+        evaluate(move second, .Some(d), Thresholds {})
+    } else {
+        evaluate(move first, .None, Thresholds {})
+    }
+
+    if opts.json_mode {
+        let encoded = std.json.encode(rep)
+        std.sys.Stdio.write_out("$encoded\n")?
+    } else {
+        std.sys.Stdio.write_out(format_human(rep))?
+    }
+
+    if !opts.check_mode {
+        0
+    } else if rep.criticals > 0 {
+        2
+    } else if rep.warnings > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn read_json_buf(cap: u64, kind: u32, max_procs: u32) -> str needs { WinProbe } {
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for _ in 0..cap { b.push_byte(0) }
+    let n = if kind == 0 {
+        WinProbe.full_json(mut b.slice_mut(0, cap), max_procs)
+    } else if kind == 1 {
+        WinProbe.services_json(mut b.slice_mut(0, cap))
+    } else if kind == 2 {
+        WinProbe.startup_json(mut b.slice_mut(0, cap))
+    } else {
+        WinProbe.storage_json(mut b.slice_mut(0, cap))
+    }
+    let clamped = if n > cap { cap } else { n }
+    b.truncate(clamped)
+    b.to_str() ?? "{}"
+}
+
+pub fn capture_full_json_live(max_procs: u32) -> str needs { WinProbe } {
+    read_json_buf(262144, 0, max_procs)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+        return try {
+            std.sys.Stdio.write_out(
+                "zrq-gov v2.0.0 — ZeroRequiem Workstation Governor, Task Inspector & Flight Recorder\nUsage:\n  zrq-gov [--json] [--check] [--window SEC]\n  zrq-gov top [--limit 20] [--window-ms 500] [--json]\n  zrq-gov hint [--window-ms 400] [--json]               (typed agent-mesh resource hints)\n  zrq-gov flight [--last 120] [--file PATH] [--json]    (freeze & spike culprit analyzer)\n  zrq-gov services [--json]                             (read-only Windows services inventory)\n  zrq-gov startup [--json]                              (read-only Startup apps inventory)\n  zrq-gov storage [--json]                              (storage topology + live disk latency)\n  zrq-gov run-bounded --max-ram-mb MB [--cpu-pct PCT] [--timeout-sec SEC] -- <cmd...>\n"
+            )?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    if args.len() > 0 && args[0] == "top" {
+        let limit: u32 = 25
+        let win_ms: u32 = 500
+        let json_mode = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1 < args.len() { i += 1; limit = (std.num.parse_u64(args[i]) ?? 25).to_u32() }
+            else if args[i] == "--window-ms" && i + 1 < args.len() { i += 1; win_ms = (std.num.parse_u64(args[i]) ?? 500).to_u32() }
+            else if args[i] == "--json" { json_mode = true }
+            i += 1
+        }
+        return provide { WinProbe } {
+            let _ = read_json_buf(262144, 0, 0)
+            if win_ms > 0 { WinProbe.sleep_ms(win_ms) }
+            let raw = read_json_buf(262144, 0, limit)
+            try {
+                if json_mode {
+                    std.sys.Stdio.write_out("$raw\n")?
+                } else if decode_live_flight_frame(raw, win_ms.to_u64()) is .Some(fr) {
+                    std.sys.Stdio.write_out("=== ZeroRequiem Live Processes (CPU ${fr.cpu_pm / 10}.${fr.cpu_pm % 10}% | Commit ${fr.commit_used_mb}/${fr.commit_limit_mb} MB | HardFaults ${fr.hard_faults_ps}/s | MaxDisk ${fr.max_disk_ms_x10 / 10}.${fr.max_disk_ms_x10 % 10}ms ${fr.busy_disk}) ===\n")?
+                    for p in fr.top_procs {
+                        std.sys.Stdio.write_out("  PID=${p.pid} CPU=${p.cpu_pm / 10}.${p.cpu_pm % 10}% Priv=${p.priv_mb}MB WS=${p.ws_mb}MB IO=${p.io_kbs}KB/s Hnd=${p.handles} GPU=${p.gpu_mb}MB | ${p.ancestry}\n")?
+                    }
+                } else {
+                    std.sys.Stdio.write_out("$raw\n")?
+                }
+                0
+            } catch { std.sys.IoError { .. } => 1 }
+        }
+    }
+
+    if args.len() > 0 && args[0] == "hint" {
+        let win_ms: u32 = 400
+        let json_mode = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--window-ms" && i + 1 < args.len() { i += 1; win_ms = (std.num.parse_u64(args[i]) ?? 400).to_u32() }
+            else if args[i] == "--json" { json_mode = true }
+            i += 1
+        }
+        return provide { WinProbe } {
+            let _ = read_json_buf(262144, 0, 10)
+            if win_ms > 0 { WinProbe.sleep_ms(win_ms) }
+            let raw = read_json_buf(262144, 0, 10)
+            let cores: u64 = match try std.json.Value.parse(raw) {
+                .Ok(v) => match v.get_view("core_count") { .Some(c) => c.as_u64() ?? 8, .None => 8 }
+                .Err(_) => 8
+            }
+            let .Some(fr) = decode_live_flight_frame(raw, win_ms.to_u64()) else { return 1 }
+            let hint = compute_resource_hint(fr, cores)
+            try {
+                if json_mode {
+                    let enc = std.json.encode(hint)
+                    std.sys.Stdio.write_out("$enc\n")?
+                } else {
+                    std.sys.Stdio.write_out("Pressure=${hint.pressure} | RecommendedJobs=${hint.recommended_jobs} | HeavyIO=${hint.allow_heavy_io} | HeavyGPU=${hint.allow_heavy_gpu} | AvailRAM=${hint.avail_ram_mb}MB | CPU=${hint.cpu_pct}% | MaxDisk=${hint.max_disk_ms_x10 / 10}.${hint.max_disk_ms_x10 % 10}ms\n")?
+                }
+                0
+            } catch { std.sys.IoError { .. } => 1 }
+        }
+    }
+
+    if args.len() > 0 && args[0] == "flight" {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? "."
+        let path = "$local\\ZeroRequiem\\flight-recorder.jsonl"
+        let max_n: u64 = 180
+        let json_mode = false
+        let i: u64 = 1
+        while i < args.len() {
+            if (args[i] == "--file" || args[i] == "--path") && i + 1 < args.len() { i += 1; path = args[i].clone() }
+            else if args[i] == "--last" && i + 1 < args.len() { i += 1; max_n = std.num.parse_u64(args[i]) ?? 180 }
+            else if args[i] == "--json" { json_mode = true }
+            i += 1
+        }
+        let frames = read_flight_frames(path, max_n)
+        let rep = analyze_flight_culprits(frames.view_of())
+        return try {
+            if json_mode {
+                let enc = std.json.encode(rep)
+                std.sys.Stdio.write_out("$enc\n")?
+            } else {
+                std.sys.Stdio.write_out("=== Flight Recorder Forensics ($path) ===\nFrames=${rep.frames_analyzed} | Anomalies=${rep.anomaly_frames} | MaxGap=${rep.max_freeze_gap_ms}ms | MaxDisk=${rep.max_disk_ms_x10 / 10}.${rep.max_disk_ms_x10 % 10}ms (${rep.worst_disk}) | PeakCommit=${rep.peak_commit_pct}%\n")?
+                for c in rep.culprits {
+                    let trs = std.text.join(c.triggers, ",")
+                    std.sys.Stdio.write_out("  [${c.spike_frames} spikes] ${c.name} | peakCPU=${c.peak_cpu_pm / 10}% Priv=${c.peak_priv_mb}MB IO=${c.peak_io_kbs}KB/s | $trs | ${c.ancestry}\n")?
+                }
+            }
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+
+    if args.len() > 0 && (args[0] == "services" || args[0] == "startup" || args[0] == "storage") {
+        let kind: u32 = if args[0] == "services" { 1 } else if args[0] == "startup" { 2 } else { 3 }
+        return provide { WinProbe } {
+            if kind == 3 {
+                let _ = read_json_buf(65536, 3, 0)
+                WinProbe.sleep_ms(300)
+            }
+            let raw = read_json_buf(262144, kind, 0)
+            try { std.sys.Stdio.write_out("$raw\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        }
+    }
+
+    if args.len() > 0 && args[0] == "etw-helper" {
+        let parent_pid: u32 = 0
+        let pipe_name = ""
+        let owner_sid = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--parent-pid" && i + 1 < args.len() {
+                i += 1; parent_pid = (std.num.parse_u64(args[i]) ?? 0).to_u32()
+            } else if args[i] == "--pipe" && i + 1 < args.len() {
+                i += 1; pipe_name = args[i].clone()
+            } else if args[i] == "--owner-sid" && i + 1 < args.len() {
+                i += 1; owner_sid = args[i].clone()
+            }
+            i += 1
+        }
+        if pipe_name.is_empty() || owner_sid.is_empty() {
+            std.sys.Stdio.eprintln("Usage: zrq-gov etw-helper --parent-pid <pid> --pipe <\\\\.\\pipe\\...> --owner-sid <S-1-...>")
+            return 2
+        }
+        let rc = provide { WinProbe } {
+            WinProbe.etw_helper_run(parent_pid, pipe_name, owner_sid)
+        }
+        return if rc == 0 { 0 } else { 1 }
+    }
+
+    if args.len() > 0 && args[0] == "run-bounded" {
+        let max_ram: u64 = 512
+        let cpu_pct: u32 = 50
+        let timeout_sec: u32 = 30
+        let cmd_parts: Vec<str> = []
+        let after_dd = false
+        let i: u64 = 1
+        while i < args.len() {
+            if after_dd {
+                cmd_parts.push(args[i].clone())
+            } else if args[i] == "--" {
+                after_dd = true
+            } else if args[i] == "--max-ram-mb" && i + 1 < args.len() {
+                i += 1; max_ram = std.num.parse_u64(args[i]) ?? 512
+            } else if args[i] == "--cpu-pct" && i + 1 < args.len() {
+                i += 1; cpu_pct = (std.num.parse_u64(args[i]) ?? 50).to_u32()
+            } else if args[i] == "--timeout-sec" && i + 1 < args.len() {
+                i += 1; timeout_sec = (std.num.parse_u64(args[i]) ?? 30).to_u32()
+            } else {
+                cmd_parts.push(args[i].clone())
+            }
+            i += 1
+        }
+        if cmd_parts.is_empty() {
+            std.sys.Stdio.eprintln("Usage: zrq-gov run-bounded --max-ram-mb 256 --cpu-pct 50 --timeout-sec 15 -- <cmd...>")
+            return 2
+        }
+        let cmdline = std.text.join(cmd_parts, " ")
+        let res = BoundedResult {}
+        let rc = provide { WinProbe } {
+            WinProbe.run_bounded(cmdline, max_ram, cpu_pct, timeout_sec, mut res)
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("run-bounded failed to launch child (rc=$rc)")
+            return 1
+        }
+        return try {
+            let enc = std.json.encode(res)
+            std.sys.Stdio.write_out("$enc\n")?
+            if res.exit_code == 0 && res.hit_timeout == 0 && res.hit_mem_limit == 0 { 0 } else { 1 }
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+
+    let json_mode = false
+    let check_mode = false
+    let window_sec: u64 = 0
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json_mode = true
+        } else if a == "--check" {
+            check_mode = true
+        } else if a == "--window" && i + 1 < args.len() {
+            i += 1
+            window_sec = std.num.parse_u64(args[i]) ?? 2
+        }
+        i += 1
+    }
+
+    provide { WinProbe, LiveProbe } {
+        try {
+            run_once(RunOpts { window_sec, json_mode, check_mode })?
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

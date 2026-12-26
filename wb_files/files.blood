@@ -1,0 +1,165 @@
+/// WinBlood Files — Entrypoint, Pure Blood Directory/ZIP/Checksum/Batch-Rename Commands & Unit Tests.
+namespace wb_files
+
+extern service WbFilesWin {
+    fn list_dir_tsv(dir: [u8], mut out_buf: [u8]) -> i32 = "wb_files_list_dir_tsv"
+    fn parallel_copy(src: [u8], dst: [u8], workers: u32, mut out_json: [u8]) -> i32 = "wb_files_parallel_copy"
+    fn pack_zip(src_dir: [u8], out_zip: [u8], mut out_json: [u8]) -> i32 = "wb_files_pack_zip"
+    fn ui_run(init_dir: [u8], preview_mode: u8) -> i32 = "wb_files_ui_run"
+}
+
+priv fn read_win_str(cap: u64, f: (mut [u8]) -> i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for _ in 0..cap { b.push_byte(0) }
+    let n = f(mut b.slice_mut(0, cap))
+    if n <= 0 { return "" }
+    let len = n.to_u64()
+    let clamped = if len > cap { cap } else { len }
+    std.text.from_utf8_slice(b.view_of()[0..clamped]) catch { std.Malformed { .. } => "" }
+}
+
+pub fn list_directory_fast(dir: str) -> DirListing needs { WbFilesWin, std.sys.Clock, std.sys.Fs } {
+    let t0 = std.sys.Clock.now()
+    let tsv = read_win_str(524288) { buf => WbFilesWin.list_dir_tsv(dir, mut buf) }
+    let entries: Vec<FileEntry> = []
+    let n_files: u64 = 0
+    let n_dirs: u64 = 0
+    let tot_b: u64 = 0
+
+    let lines = tsv.lines()
+    for ln in lines {
+        if ln.is_empty() { continue }
+        let cols = ln.split("\t")
+        if cols.len() < 5 { continue }
+        let nm = cols[0].clone()
+        let is_d = cols[1] == "1"
+        let is_h = cols[2] == "1"
+        let sz = std.num.parse_u64(cols[3]) ?? 0
+        let mt = std.num.parse_u64(cols[4]) ?? 0
+        let fp = if dir.ends_with("\\") { "$dir$nm" } else { "$dir\\$nm" }
+        if is_d { n_dirs += 1 } else { n_files += 1; tot_b += sz }
+        entries.push(FileEntry {
+            name: nm.clone(),
+            full_path: fp,
+            ext: if is_d { "" } else { ext_lower(nm) },
+            is_dir: is_d,
+            is_hidden: is_h,
+            size_bytes: sz,
+            mtime_unix: mt
+        })
+    }
+    sort_entries(mut entries, 0, false)
+    let git = detect_git_repo_info(dir)
+    let t1 = std.sys.Clock.now()
+    let ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
+    DirListing {
+        path: dir.clone(),
+        git: git,
+        entries: entries,
+        total_files: n_files,
+        total_dirs: n_dirs,
+        total_bytes: tot_b,
+        elapsed_ms: ms
+    }
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { WbFilesWin } {
+        if args.len() > 1 && args[0] == "ls" {
+            let res = list_directory_fast(args[1])
+            out_line(std.json.encode<DirListing>(res))
+            return 0
+        }
+        if args.len() > 2 && args[0] == "copy" {
+            let j = read_win_str(2048) { buf => WbFilesWin.parallel_copy(args[1], args[2], 8, mut buf) }
+            out_line(j)
+            return 0
+        }
+        if args.len() > 2 && args[0] == "zip" {
+            let j = read_win_str(2048) { buf => WbFilesWin.pack_zip(args[1], args[2], mut buf) }
+            out_line(j)
+            return 0
+        }
+        if args.len() > 1 && args[0] == "sha256" {
+            let exp = if args.len() > 2 { args[2] } else { "" }
+            match verify_file_sha256(args[1], exp) {
+                .Ok((h, matched)) => {
+                    out_line("{\"sha256\":\"$h\",\"matched\":$matched}")
+                    return 0
+                }
+                .Err(e) => {
+                    out_line("{\"error\":\"$e\"}")
+                    return 2
+                }
+            }
+        }
+        if args.len() > 1 && args[0] == "zip-ls" {
+            let raw = try { std.sys.Fs.read(args[1])? } catch {
+                std.sys.IoError { .. } => { out_line("{\"error\":\"read_failed\"}"); return 2 }
+            }
+            match parse_zip_central_dir(raw) {
+                .Ok(ms) => { out_line(std.json.encode<Vec<ZipMember>>(ms)); return 0 }
+                .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
+            }
+        }
+        let preview: u8 = 0
+        let init_dir = ""
+        for a in args {
+            if a == "--preview" { preview = 1 }
+            else if !a.starts_with("-") && init_dir.is_empty() { init_dir = a.clone() }
+        }
+        if init_dir.is_empty() {
+            init_dir = std.sys.Env.var("USERPROFILE") ?? "C:\\"
+        }
+        provide { wb_native.Appearance } { wb_native.apply_theme() }
+        let rc = WbFilesWin.ui_run(init_dir, preview)
+        if rc == 0 { 0 } else { 1 }
+    }
+}
+
+// ============================================================================
+// Pure Blood Unit Tests (`blood test wb_files` — In-Memory MemFs!)
+// ============================================================================
+
+test "natural_cmp, long path normalization, and folder-first sorting work accurately" {
+    assert natural_cmp("file2.txt", "file10.txt") == Ordering.Less
+    assert natural_cmp("IMG_001.png", "img_2.png") == Ordering.Less
+    assert natural_cmp("Alpha", "beta") == Ordering.Less
+
+    let long_seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let p = "C:\\$long_seg\\$long_seg\\$long_seg\\$long_seg\\deep.txt"
+    assert to_extended_win_path(p).starts_with("\\\\?\\C:\\")
+    assert to_extended_win_path("\\\\server\\share\\$long_seg\\$long_seg\\$long_seg\\$long_seg\\x.txt").starts_with("\\\\?\\UNC\\server\\share")
+    assert to_extended_win_path("C:\\Short\\a.txt") == "C:\\Short\\a.txt"
+
+    let xs: Vec<FileEntry> = [
+        FileEntry { name: "file10.txt", is_dir: false },
+        FileEntry { name: "ZFolder", is_dir: true },
+        FileEntry { name: "file2.txt", is_dir: false }
+    ]
+    sort_entries(mut xs, 0, false)
+    assert xs[0].name == "ZFolder" && xs[1].name == "file2.txt" && xs[2].name == "file10.txt"
+}
+
+test "pure Blood Git repo detector, batch rename conflict detector, and SHA-256 verifier" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/repo/.git")
+        let _ = try std.sys.Fs.make_dir_all("/repo/src/sub")
+        let _ = try std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/winblood-main\n")
+        let gi = detect_git_repo_info("/repo/src/sub")
+        assert gi.is_repo && gi.branch == "winblood-main"
+
+        let _ = try std.sys.write_text("/repo/hello.txt", "abc")
+        assert verify_file_sha256("/repo/hello.txt", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") is .Ok((_, matched)) && matched
+    }
+
+    let plan = plan_batch_rename("C:\\Pics", ["a.png", "b.png"], "shot_{n}_", "", "")
+    assert plan.len() == 2 && !plan[0].conflict && plan[0].new_path.ends_with("shot_1_a.png") && plan[1].new_path.ends_with("shot_2_b.png")
+    let dup = plan_batch_rename("C:\\Pics", ["a.png", "b.png"], "", "a", "b")
+    assert !dup[0].conflict && dup[1].conflict
+}

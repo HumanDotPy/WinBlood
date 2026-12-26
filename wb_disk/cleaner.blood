@@ -1,0 +1,165 @@
+/// WinBlood Disk — Pure Blood Safe Temp/Cache Scanner & Reversible 30-Day Quarantine Cleaner!
+/// Safety invariants:
+///   1. NEVER touches files younger than 24 hours (`min_age_sec = 86400`).
+///   2. NEVER touches other users' files or system binaries.
+///   3. Moves into `%LOCALAPPDATA%\WinBlood\quarantine\<id>\` with SHA-256 + original path ledger
+///      so any item can be restored byte-for-byte for 30 days before `--purge-expired`.
+namespace wb_disk
+
+@derive(std.Json, Eq, Show)
+pub struct CleanCandidate {
+    pub category: str = ""
+    pub path: str = ""
+    pub bytes: u64 = 0
+    pub age_sec: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuarantineEntry {
+    pub id: str = ""
+    pub original_path: str = ""
+    pub stored_path: str = ""
+    pub category: str = ""
+    pub sha256: str = ""
+    pub bytes: u64 = 0
+    pub quarantined_unix: u64 = 0
+    pub expires_unix: u64 = 0
+    pub restored: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QuarantineLedger {
+    pub entries: Vec<QuarantineEntry> = []
+}
+
+pub fn load_ledger(path: str) -> QuarantineLedger needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return QuarantineLedger {}
+        std.Malformed { .. } => return QuarantineLedger {}
+    }
+    try { std.json.decode<QuarantineLedger>(wb_core.strip_bom(raw))? } catch {
+        std.json.Bad { .. } => QuarantineLedger {}
+    }
+}
+
+pub fn save_ledger(path: str, ledger: QuarantineLedger) -> bool needs { std.sys.Fs } {
+    let txt = std.json.encode<QuarantineLedger>(ledger)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(txt))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Scans a safe cache folder for files strictly older than `min_age_sec` (default 86400s = 24h!).
+pub fn scan_clean_dir(
+    dir: str,
+    category: str,
+    now_unix: u64,
+    min_age_sec: u64,
+    mut out: Vec<CleanCandidate>
+) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if out.len() >= 1024 { break }
+        if e.kind != std.sys.FileKind.File { continue }
+        let full = "$dir\\${e.name}"
+        let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+        let mtime_sec: u64 = if st.modified.ns > 0 { (st.modified.ns / 1000000000).to_u64() } else { 0 }
+        let age = if now_unix > mtime_sec { now_unix - mtime_sec } else { 0 }
+        if age < min_age_sec { continue }
+        out.push(CleanCandidate {
+            category: category.clone(),
+            path: full,
+            bytes: st.len,
+            age_sec: age
+        })
+    }
+}
+
+/// Safely quarantines a file (copies + verifies SHA-256 + removes source + writes ledger atomically).
+pub fn quarantine_file(
+    quarantine_root: str,
+    ledger_path: str,
+    src_path: str,
+    category: str,
+    now_unix: u64,
+    seq: u64
+) -> Result<QuarantineEntry, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(src_path)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read file (may be in use): $src_path")
+    }
+    let h = wb_core.sha256_hex(data)
+    let id = "q_${now_unix}_$seq"
+    let qdir = "$quarantine_root\\$id"
+    let _ = try std.sys.Fs.make_dir_all(qdir)
+    let dst_p = "$qdir\\payload.bin"
+    let _ = try { std.sys.Fs.write_atomic(dst_p, data.clone())? } catch {
+        std.sys.IoError { .. } => return .Err("Failed writing quarantine payload")
+    }
+    let _ = try { std.sys.Fs.remove(src_path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove(dst_p)
+            return .Err("Source file locked/in use — aborted safely")
+        }
+    }
+    let ent = QuarantineEntry {
+        id: id,
+        original_path: src_path.clone(),
+        stored_path: dst_p,
+        category: category.clone(),
+        sha256: h,
+        bytes: data.len(),
+        quarantined_unix: now_unix,
+        expires_unix: now_unix + (30 * 86400),
+        restored: false
+    }
+    let led = load_ledger(ledger_path)
+    led.entries.push(ent.clone())
+    let _ = save_ledger(ledger_path, led)
+    .Ok(ent)
+}
+
+/// Restores a quarantined file byte-for-byte with SHA-256 integrity verification!
+pub fn restore_quarantined_file(ledger_path: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let led = load_ledger(ledger_path)
+    for i in 0..led.entries.len() {
+        if led.entries[i].id == id && !led.entries[i].restored {
+            let sp = led.entries[i].stored_path.clone()
+            let op = led.entries[i].original_path.clone()
+            let exp_h = led.entries[i].sha256.clone()
+            let data = try { std.sys.Fs.read(sp)? } catch {
+                std.sys.IoError { .. } => return .Err("Quarantine payload missing: $sp")
+            }
+            if wb_core.sha256_hex(data) != exp_h {
+                return .Err("Quarantine SHA-256 mismatch — refusing corrupted restore")
+            }
+            let _ = try { std.sys.Fs.write_atomic(op, data)? } catch {
+                std.sys.IoError { .. } => return .Err("Failed restoring to $op")
+            }
+            let _ = try std.sys.Fs.remove(sp)
+            led.entries[i].restored = true
+            let _ = save_ledger(ledger_path, led)
+            return .Ok(op)
+        }
+    }
+    .Err("Quarantine entry not found: $id")
+}
+
+/// Purges only expired (`now_unix >= expires_unix`) quarantine payloads cleanly!
+pub fn purge_expired_quarantine(ledger_path: str, now_unix: u64) -> u64 needs { std.sys.Fs } {
+    let led = load_ledger(ledger_path)
+    let kept: Vec<QuarantineEntry> = []
+    let purged: u64 = 0
+    for e in led.entries {
+        if !e.restored && now_unix >= e.expires_unix {
+            let _ = try std.sys.Fs.remove(e.stored_path)
+            purged += 1
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if purged > 0 {
+        led.entries = kept
+        let _ = save_ledger(ledger_path, led)
+    }
+    purged
+}

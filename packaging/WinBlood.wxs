@@ -1,0 +1,72 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="WinBlood $(Channel)" Manufacturer="HumanDotPy" Version="$(Version)"
+           UpgradeCode="FCED17E9-B1F0-4446-A032-E2D83F19DB6A" Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="This PC already has an equal or newer WinBlood build." />
+    <MediaTemplate EmbedCab="yes" />
+    <?if $(HasIcon) = 1 ?>
+    <Icon Id="WinBlood.exe" SourceFile="$(Payload)\wb-setup.exe"/>
+    <Property Id="ARPPRODUCTICON" Value="WinBlood.exe"/>
+    <?endif?>
+    <Property Id="EXISTINGSEARCH" Secure="yes">
+      <RegistrySearch Id="SearchService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ZrqFindSvc" Name="ImagePath" Type="raw" Bitness="always64"/>
+    </Property>
+    <Property Id="OWNER" Secure="yes">
+      <RegistrySearch Id="OwnerSearch" Root="HKLM" Key="Software\HumanDotPy\WinBlood" Name="Owner" Type="raw" Bitness="always64"/>
+    </Property>
+    <Launch Condition="Installed OR NOT EXISTINGSEARCH OR (WIX_UPGRADE_DETECTED AND OWNER = UserSID)"
+            Message="An existing Requiem Search service is present. Use its original installer to remove it, or upgrade WinBlood from its original account. No changes were made."/>
+    <Launch Condition="Installed OR (UserSID AND NOT (UserSID = &quot;S-1-5-18&quot;))" Message="Run Setup as the Windows user who will use Search."/>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="WinBlood"/>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenu" Name="WinBlood"/>
+    </StandardDirectory>
+    <ComponentGroup Id="Apps" Directory="INSTALLFOLDER">
+      <Component>
+        <File Id="Setup" Source="$(Payload)\wb-setup.exe" KeyPath="yes"/>
+      </Component>
+      <Component><File Id="Ui" Source="$(Payload)\zrq-ui.exe"/></Component>
+      <Component><File Id="Gov" Source="$(Payload)\zrq-gov.exe"/></Component>
+      <Component><File Id="Find" Source="$(Payload)\zrq-find.exe"/></Component>
+      <Component><File Id="TaskManager" Source="$(Payload)\zrq-gov-tray.exe"/></Component>
+      <Component><File Id="Files" Source="$(Payload)\wb-files.exe"/></Component>
+      <Component><File Id="Disk" Source="$(Payload)\wb-disk.exe"/></Component>
+      <Component><File Id="Bar" Source="$(Payload)\wb-bar.exe"/></Component>
+      <Component><File Id="Config" Source="$(Payload)\updates.ini"/></Component>
+      <Component Id="Index">
+        <File Id="Service" Source="$(Payload)\zrq-find-svc.exe" KeyPath="yes"/>
+        <ServiceInstall Id="SearchInstall" Name="ZrqFindSvc" DisplayName="WinBlood Search"
+            Description="Maintains the local file index for WinBlood Search."
+            Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes"
+            Arguments="--service --drives AUTO --user-sid [UserSID]"/>
+        <ServiceControl Id="SearchControl" Name="ZrqFindSvc" Start="install" Stop="both" Remove="uninstall" Wait="yes"/>
+      </Component>
+    </ComponentGroup>
+    <DirectoryRef Id="AppMenu">
+        <Component Id="Shortcuts" Guid="AA4083B5-B06B-4283-83F7-A94DD82B2637">
+          <RegistryValue Root="HKLM" Key="Software\HumanDotPy\WinBlood" Name="Owner" Value="[UserSID]" Type="string" KeyPath="yes"/>
+          <Shortcut Id="SearchLink" Name="WinBlood Search" Target="[#Ui]" Arguments="--show" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="FilesLink" Name="WinBlood Files" Target="[#Files]" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="DiskLink" Name="WinBlood Disk" Target="[#Disk]" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="TaskLink" Name="WinBlood Task Manager" Target="[#TaskManager]" Arguments="--show" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="BarLink" Name="WinBlood Bar" Target="[#Bar]" Arguments="--watchdog" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="Preferences" Name="WinBlood Personalization" Target="[#Setup]" Arguments="--personalize" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="CheckUpdates" Name="Check for WinBlood updates" Target="[#Setup]" Arguments="--check-updates" WorkingDirectory="INSTALLFOLDER"/>
+          <RemoveFolder Id="CleanMenu" On="uninstall"/>
+        </Component>
+    </DirectoryRef>
+    <Component Id="Scheduled" Directory="INSTALLFOLDER">
+      <File Id="Automatic" Source="$(Payload)\automatic.ini" KeyPath="yes"/>
+    </Component>
+    <Feature Id="Suite" Title="WinBlood desktop tools" Description="Includes local Search and its indexing service, Files, Disk, Task Manager, Bar and Personalization." AllowAbsent="no" Level="1">
+      <ComponentGroupRef Id="Apps"/>
+      <ComponentRef Id="Shortcuts"/>
+    </Feature>
+    <Feature Id="Updates" Title="Scheduled update checks" Description="Check GitHub Releases while WinBlood is in use. You decide when to install." Level="$(AutoLevel)">
+      <ComponentRef Id="Scheduled"/>
+    </Feature>
+    <ui:WixUI Id="WixUI_FeatureTree"/>
+    <WixVariable Id="WixUILicenseRtf" Value="packaging\notice.rtf"/>
+  </Package>
+</Wix>

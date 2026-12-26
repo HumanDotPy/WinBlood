@@ -1,0 +1,124 @@
+/// ZeroRequiem Live Search & Disk-Usage Service v2 (`zrq-find-svc`).
+/// Unified ZRQS2 compact interned mmap index + bounded private delta overlay:
+///   - Raw NTFS $MFT + live USN_JOURNAL (with instant snapshot reload & rollover recovery)
+///   - ReFS / FAT / removable / unprivileged Directory-Walk + ReadDirectoryChangesW fallback
+///   - Kernel-enforced NTFS ACL permission filtering via ImpersonateNamedPipeClient
+///   - Backward-compatible binary protocol + typed JSON Extension API (`zrq.search/v2`)
+namespace zrq_find_svc
+
+extern service SvcWin {
+    fn run_service(drives: [u8], user_sid: [u8], pipe_name: [u8], cache_dir: [u8], watch_dir: [u8], flags: u32, io_timeout_ms: u32) -> i32 = "zrq_svc_run_service_v2"
+    fn run_console(drives: [u8], user_sid: [u8], pipe_name: [u8], cache_dir: [u8], watch_dir: [u8], flags: u32, io_timeout_ms: u32) -> i32 = "zrq_svc_run_console_v2"
+}
+
+pub fn parse_drives_arg(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed == "auto" || trimmed == "AUTO" {
+        return "AUTO"
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+            let up = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+            if out.len() > 0 { out.push_byte(',') }
+            out.push_byte(up)
+        }
+    }
+    let s = out.to_str() ?? "AUTO"
+    if s.is_empty() { "AUTO" } else { s }
+}
+
+pub fn validate_pipe_arg(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("\\\\.\\pipe\\") && t.len() > 9 && t.len() < 120 {
+        t.clone()
+    } else {
+        "\\\\.\\pipe\\zrq-find"
+    }
+}
+
+pub fn clamp_io_timeout_ms(ms: u64) -> u32 {
+    if ms < 250 { 250 } else if ms > 10000 { 10000 } else { ms.to_u32() }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let mode_service = false
+    let standalone_unpriv = false
+    let io_timeout_ms: u32 = 2000
+    let drives = "AUTO"
+    let user_sid = ""
+    let pipe_name = "\\\\.\\pipe\\zrq-find"
+    let cache_dir = ""
+    let watch_dir = ""
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--service" {
+            mode_service = true
+        } else if a == "--console" {
+            mode_service = false
+        } else if a == "--standalone-unprivileged" {
+            standalone_unpriv = true
+        } else if a == "--io-timeout-ms" && i + 1 < args.len() {
+            i += 1
+            let raw_ms = std.num.parse_u64(args[i]) ?? 2000
+            io_timeout_ms = clamp_io_timeout_ms(raw_ms)
+        } else if a == "--drives" && i + 1 < args.len() {
+            i += 1
+            drives = parse_drives_arg(args[i])
+        } else if a == "--user-sid" && i + 1 < args.len() {
+            i += 1
+            user_sid = args[i].clone()
+        } else if a == "--pipe" && i + 1 < args.len() {
+            i += 1
+            pipe_name = validate_pipe_arg(args[i])
+        } else if a == "--cache-dir" && i + 1 < args.len() {
+            i += 1
+            cache_dir = args[i].clone()
+        } else if a == "--watch-dir" && i + 1 < args.len() {
+            i += 1
+            watch_dir = args[i].clone()
+        } else if a == "--help" || a == "-h" {
+            return try {
+                std.sys.Stdio.write_out(
+                    "zrq-find-svc v2.0.1 — ZeroRequiem Unified Search Index Service (ZRQS2 Mmap + Fail-Closed ACLs)\nUsage: zrq-find-svc [--service | --console] [--standalone-unprivileged] [--io-timeout-ms 2000] [--drives AUTO|C,D,E,F,V,Z] [--user-sid SID] [--pipe NAME] [--cache-dir DIR] [--watch-dir DIR]\n"
+                )?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1,
+            }
+        }
+        i += 1
+    }
+
+    // Refuse invalid combination at CLI layer too (also enforced natively in C against TokenElevation/SYSTEM)
+    if mode_service && standalone_unpriv {
+        std.sys.Stdio.eprintln("error: --standalone-unprivileged cannot be combined with --service")
+        return 2
+    }
+
+    let flags: u32 = if standalone_unpriv { 1 } else { 0 }
+    let rc = provide { SvcWin } {
+        if mode_service {
+            SvcWin.run_service(drives, user_sid, pipe_name, cache_dir, watch_dir, flags, io_timeout_ms)
+        } else {
+            SvcWin.run_console(drives, user_sid, pipe_name, cache_dir, watch_dir, flags, io_timeout_ms)
+        }
+    }
+    if rc == 0 { 0 } else { 1 }
+}
+
+test "parse_drives_arg normalizes volume list and AUTO mode cleanly" {
+    assert parse_drives_arg("c,d, e: f v z") == "C,D,E,F,V,Z"
+    assert parse_drives_arg("auto") == "AUTO"
+    assert parse_drives_arg("") == "AUTO"
+    assert parse_drives_arg("f") == "F"
+    assert validate_pipe_arg("\\\\.\\pipe\\zrq-find-test") == "\\\\.\\pipe\\zrq-find-test"
+    assert validate_pipe_arg("bad-pipe") == "\\\\.\\pipe\\zrq-find"
+    assert clamp_io_timeout_ms(50) == 250
+    assert clamp_io_timeout_ms(2000) == 2000
+    assert clamp_io_timeout_ms(99999) == 10000
+}

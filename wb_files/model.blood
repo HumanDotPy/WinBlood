@@ -1,0 +1,174 @@
+/// WinBlood Files — Pure Blood Data Model, Long-Path Normalizer, Natural Sorter & Tab/Undo State.
+namespace wb_files
+
+@derive(std.Json, Eq, Show)
+pub struct FileEntry {
+    pub name: str = ""
+    pub full_path: str = ""
+    pub ext: str = ""
+    pub is_dir: bool = false
+    pub is_hidden: bool = false
+    pub size_bytes: u64 = 0
+    pub mtime_unix: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ZipMember {
+    pub name: str = ""
+    pub comp_size: u64 = 0
+    pub uncomp_size: u64 = 0
+    pub method: u64 = 0
+    pub is_dir: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GitRepoInfo {
+    pub is_repo: bool = false
+    pub repo_root: str = ""
+    pub branch: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DirListing {
+    pub path: str = ""
+    pub git: GitRepoInfo = GitRepoInfo {}
+    pub entries: Vec<FileEntry> = []
+    pub total_files: u64 = 0
+    pub total_dirs: u64 = 0
+    pub total_bytes: u64 = 0
+    pub elapsed_ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RenamePlanItem {
+    pub old_path: str = ""
+    pub new_path: str = ""
+    pub conflict: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CopyBenchResult {
+    pub files_copied: u64 = 0
+    pub total_bytes: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub workers: u64 = 0
+    pub failed: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UndoAction {
+    pub kind: str = "" // "rename" | "mkdir" | "copy"
+    pub src: str = ""
+    pub dst: str = ""
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ext_lower(name: str) -> str {
+    let last_dot: i64 = -1
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '.' { last_dot = i.to_i64() }
+        else if c == '\\' || c == '/' { last_dot = -1 }
+    }
+    if last_dot <= 0 { return "" }
+    to_lower_ascii(name[last_dot.to_u64()..name.len()].clone())
+}
+
+pub fn parent_path(p: str) -> str {
+    let n = p.len()
+    while n > 3 && (p.byte(n - 1) == '\\' || p.byte(n - 1) == '/') { n -= 1 }
+    let last_sl: i64 = -1
+    for i in 0..n {
+        if p.byte(i) == '\\' || p.byte(i) == '/' { last_sl = i.to_i64() }
+    }
+    if last_sl <= 0 { return "" }
+    if last_sl == 2 && p.byte(1) == ':' { return p[0..3].clone() }
+    p[0..last_sl.to_u64()].clone()
+}
+
+/// Converts Windows paths > 240 chars to extended-length `\\?\` form safely (handles UNC `\\server\share`).
+pub fn to_extended_win_path(path: str) -> str {
+    let norm = path.replace("/", "\\")
+    if norm.len() < 240 || norm.starts_with("\\\\?\\") { return norm }
+    if norm.starts_with("\\\\") {
+        let tail = norm[2..norm.len()].clone()
+        return "\\\\?\\UNC\\$tail"
+    }
+    "\\\\?\\$norm"
+}
+
+/// Case-insensitive natural filename comparator (`file2.txt` < `file10.txt`).
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a.len() && ib < b.len() {
+        let ca = a.byte(ia)
+        let cb = b.byte(ib)
+        let da = ca >= '0' && ca <= '9'
+        let db = cb >= '0' && cb <= '9'
+        if da && db {
+            let va: u64 = 0
+            while ia < a.len() && a.byte(ia) >= '0' && a.byte(ia) <= '9' {
+                va = va * 10 + (a.byte(ia) - '0').to_u64()
+                ia += 1
+            }
+            let vb: u64 = 0
+            while ib < b.len() && b.byte(ib) >= '0' && b.byte(ib) <= '9' {
+                vb = vb * 10 + (b.byte(ib) - '0').to_u64()
+                ib += 1
+            }
+            if va < vb { return Ordering.Less }
+            if va > vb { return Ordering.Greater }
+            continue
+        }
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la < lb { return Ordering.Less }
+        if la > lb { return Ordering.Greater }
+        ia += 1
+        ib += 1
+    }
+    if ia < a.len() { Ordering.Greater }
+    else if ib < b.len() { Ordering.Less }
+    else { Ordering.Equal }
+}
+
+pub fn sort_entries(mut xs: Vec<FileEntry>, sort_col: u64, desc: bool) {
+    xs.sort_by { a, b =>
+        // Folders always grouped first like Windows Explorer
+        if a.is_dir != b.is_dir {
+            return if a.is_dir { Ordering.Less } else { Ordering.Greater }
+        }
+        let ord = if sort_col == 1 {
+            if a.size_bytes < b.size_bytes { Ordering.Less }
+            else if a.size_bytes > b.size_bytes { Ordering.Greater }
+            else { natural_cmp(a.name, b.name) }
+        } else if sort_col == 2 {
+            if a.mtime_unix < b.mtime_unix { Ordering.Less }
+            else if a.mtime_unix > b.mtime_unix { Ordering.Greater }
+            else { natural_cmp(a.name, b.name) }
+        } else if sort_col == 3 {
+            let ec = natural_cmp(a.ext, b.ext)
+            if ec == Ordering.Equal { natural_cmp(a.name, b.name) } else { ec }
+        } else {
+            natural_cmp(a.name, b.name)
+        }
+        if desc {
+            match ord {
+                Ordering.Less => Ordering.Greater
+                Ordering.Greater => Ordering.Less
+                Ordering.Equal => Ordering.Equal
+            }
+        } else {
+            ord
+        }
+    }
+}

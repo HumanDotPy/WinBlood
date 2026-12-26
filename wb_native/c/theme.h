@@ -1,0 +1,35 @@
+#pragma once
+#include <stdint.h>
+#include <windows.h>
+typedef struct {
+    COLORREF bg,surface,panel,border,text,muted,accent,on_accent,selection,ok,warn,error;
+    int dark,radius,height,centered,bottom,opacity,hide,glass,system_accent;
+} WBPalette;
+extern WBPalette wb;
+
+// The MSI build embeds each application's icon group as resource 1.
+// Shared handles belong to Windows. Unpackaged builds use class defaults.
+static inline void wb_class_icons(WNDCLASSEXW *wc) {
+    wc->hIcon = LoadIconW(wc->hInstance, MAKEINTRESOURCEW(1));
+    if (wc->hIcon)
+        wc->hIconSm = (HICON)LoadImageW(wc->hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+}
+void wb_personalize(HWND owner);
+
+// Use the Windows symbol font at the host window's scale. Call once per paint.
+static inline HFONT wb_symbols(int size) {
+    return CreateFontW(-size,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe Fluent Icons");
+}
+static inline void wb_symbol(HDC dc,HFONT font,RECT box,WCHAR glyph,COLORREF color) {
+    HGDIOBJ previous=SelectObject(dc,font);
+    COLORREF old=SetTextColor(dc,color);
+    DrawTextW(dc,&glyph,1,&box,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
+    SetTextColor(dc,old);
+    SelectObject(dc,previous);
+}
+
+// One buffered main window per preview process. Storage expires after the last paint.
+HDC wb_begin_frame(HWND hwnd,HDC target,int width,int height);
+void wb_finish_frame(HWND hwnd,HDC target,HDC frame,int width,int height);
+void wb_drop_frame(HWND hwnd);

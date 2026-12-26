@@ -1,0 +1,1111 @@
+/// ZeroRequiem Instant Search (`zrq-find`): native Blood NTFS $MFT / USN-journal client,
+/// WizTree-style instant `du`, live service status, and offline ZRQF1 index fallback.
+namespace zrq_find
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct ScanStats {
+    pub volumes_scanned: u64 = 0
+    pub total_entries: u64 = 0
+    pub files_count: u64 = 0
+    pub dirs_count: u64 = 0
+    pub bytes_written: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub last_error: u64 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct QueryMeta {
+    pub index_entries: u64 = 0
+    pub matched_total: u64 = 0
+    pub returned: u64 = 0
+    pub out_bytes: u64 = 0
+    pub elapsed_us: u64 = 0
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct PipeLen {
+    pub len: u64 = 0
+}
+
+extern service NtfsWin {
+    fn scan_mft(drives: [u8], out_path: [u8], mut stats: ScanStats) -> i32 = "zrq_find_scan_mft"
+    fn scan_dirs(dirs: [u8], out_path: [u8], mut stats: ScanStats) -> i32 = "zrq_find_scan_dirs"
+    fn query_mmap(
+        idx_path: [u8],
+        toks_tab: [u8],
+        ext: [u8],
+        drive: u8,
+        files_only: u8,
+        dirs_only: u8,
+        limit: u64,
+        mut out_buf: [u8],
+        mut meta: QueryMeta
+    ) -> i32 = "zrq_find_query_mmap"
+    fn pipe_query(
+        scope: [u8],
+        toks_tab: [u8],
+        ext: [u8],
+        drive: u8,
+        flags: u8,
+        min_size: u64,
+        limit: u64,
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_query"
+    fn pipe_du(
+        path: [u8],
+        limit: u64,
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_du"
+    fn pipe_status(
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_status"
+    fn pipe_query_v2(
+        scope: [u8],
+        toks_tab: [u8],
+        ext: [u8],
+        content: [u8],
+        drive: u8,
+        flags: u8,
+        sort_mode: u8,
+        min_size: u64,
+        max_size: u64,
+        min_mtime: u32,
+        max_mtime: u32,
+        limit: u32,
+        offset: u32,
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_query_v2"
+    fn pipe_preview(
+        path: [u8],
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_preview"
+    fn pipe_status_v2(
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_status_v2"
+    fn pipe_json_api(
+        json_req: [u8],
+        mut resp_buf: [u8],
+        mut resp_len: PipeLen
+    ) -> i32 = "zrq_find_pipe_json_api"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MatchRow {
+    pub score: u64
+    pub size: u64 = 0
+    pub mtime: u64 = 0
+    pub is_dir: bool
+    pub path: str
+    pub snippet: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PreviewResult {
+    pub path: str
+    pub size: u64
+    pub mtime: u64
+    pub attrs: u64
+    pub is_binary: bool
+    pub snippet: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct IndexHeader {
+    pub entries: u64
+    pub timestamp_sec: u64
+    pub bytes: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueryResult {
+    pub source: str = "disk"
+    pub index_entries: u64
+    pub matched_total: u64
+    pub denied_count: u64 = 0
+    pub returned: u64
+    pub elapsed_us: u64 = 0
+    pub hits: Vec<MatchRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuRow {
+    pub bytes: u64
+    pub files: u64
+    pub dirs: u64
+    pub is_dir: bool
+    pub path: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuResult {
+    pub scope: str
+    pub total_bytes: u64
+    pub total_files: u64
+    pub total_dirs: u64
+    pub elapsed_us: u64
+    pub items: Vec<DuRow>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VolumeStatus {
+    pub drive: str
+    pub raw_mft: bool
+    pub entries: u64
+    pub bytes: u64
+    pub usn_updates: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ServiceStatus {
+    pub ready: bool
+    pub uptime_sec: u64
+    pub total_entries: u64
+    pub total_files: u64
+    pub total_dirs: u64
+    pub total_bytes: u64
+    pub ram_bytes: u64
+    pub usn_events: u64
+    pub scan_ms: u64
+    pub volumes: Vec<VolumeStatus>
+}
+
+pub struct QueryOpts {
+    pub tokens: Vec<str>
+    pub ext: str = ""
+    pub drive: u8 = 0
+    pub files_only: bool = false
+    pub dirs_only: bool = false
+    pub limit: u64 = 25
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+pub fn format_bytes(b: u64) -> str {
+    let kb: u64 = 1024
+    let mb: u64 = 1024 * 1024
+    let gb: u64 = 1024 * 1024 * 1024
+    let tb: u64 = gb * 1024
+    if b >= tb {
+        let x10 = (b * 10) / tb
+        "${x10 / 10}.${x10 % 10} TB"
+    } else if b >= gb {
+        let x10 = (b * 10) / gb
+        "${x10 / 10}.${x10 % 10} GB"
+    } else if b >= mb {
+        let x10 = (b * 10) / mb
+        "${x10 / 10}.${x10 % 10} MB"
+    } else if b >= kb {
+        let x10 = (b * 10) / kb
+        "${x10 / 10}.${x10 % 10} KB"
+    } else {
+        "$b B"
+    }
+}
+
+/// Parses human size literals like `100mb`, `1gb`, `512kb`, `4096`.
+pub fn parse_size_bytes(raw: str) -> u64 {
+    let n = raw.len()
+    if n == 0 { return 0 }
+    let digits_end: u64 = 0
+    while digits_end < n {
+        let c = raw.byte(digits_end)
+        if c >= '0' && c <= '9' { digits_end += 1 } else { break }
+    }
+    if digits_end == 0 { return 0 }
+    let base = std.num.parse_u64(raw[0..digits_end]) ?? 0
+    if digits_end >= n { return base }
+    let u0 = ascii_lower(raw.byte(digits_end))
+    if u0 == 'k' {
+        base * 1024
+    } else if u0 == 'm' {
+        base * 1024 * 1024
+    } else if u0 == 'g' {
+        base * 1024 * 1024 * 1024
+    } else if u0 == 't' {
+        base * 1024 * 1024 * 1024 * 1024
+    } else {
+        base
+    }
+}
+
+pub fn parse_sort_mode(raw: str) -> u8 {
+    let t = raw.trim()
+    if t == "size" || t == "SIZE" { 1 }
+    else if t == "date" || t == "modified" || t == "mtime" { 2 }
+    else if t == "name" || t == "NAME" { 3 }
+    else if t == "path" || t == "PATH" { 4 }
+    else { 0 }
+}
+
+/// Parses human relative modified filters like `today`, `1h`, `24h`, `7d`, `30d`, `365d` into min_mtime unix sec.
+pub fn parse_modified_since(raw: str, now_sec: u64) -> u32 {
+    let t = raw.trim()
+    if t.is_empty() || now_sec == 0 { return 0 }
+    if t == "today" || t == "TODAY" {
+        return if now_sec > 86400 { (now_sec - 86400).to_u32() } else { 1 }
+    }
+    if t == "week" || t == "7d" {
+        return if now_sec > 7 * 86400 { (now_sec - 7 * 86400).to_u32() } else { 1 }
+    }
+    if t == "month" || t == "30d" {
+        return if now_sec > 30 * 86400 { (now_sec - 30 * 86400).to_u32() } else { 1 }
+    }
+    let n = t.len()
+    let end: u64 = 0
+    while end < n {
+        let c = t.byte(end)
+        if c >= '0' && c <= '9' { end += 1 } else { break }
+    }
+    if end == 0 { return 0 }
+    let val = std.num.parse_u64(t[0..end]) ?? 0
+    if val == 0 { return 0 }
+    let unit = if end < n { ascii_lower(t.byte(end)) } else { 'd' }
+    let span = if unit == 'm' { val * 60 }
+        else if unit == 'h' { val * 3600 }
+        else if unit == 'w' { val * 7 * 86400 }
+        else { val * 86400 }
+    if now_sec > span { (now_sec - span).to_u32() } else { 1 }
+}
+
+/// Zero-allocation case-insensitive ASCII substring search over raw byte slices.
+priv fn contains_ci(hay: [u8], needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 { return true }
+    let hlen = hay.len()
+    if nlen > hlen { return false }
+    let last = hlen - nlen
+    let first = ascii_lower(needle[0])
+    let i: u64 = 0
+    while i <= last {
+        if ascii_lower(hay[i]) == first {
+            let ok = true
+            let j: u64 = 1
+            while j < nlen {
+                if ascii_lower(hay[i + j]) != ascii_lower(needle[j]) {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+priv fn starts_with_ci(hay: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > hay.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower(hay[i]) != ascii_lower(prefix[i]) { return false }
+    }
+    true
+}
+
+priv fn ends_with_ext_ci(path: [u8], ext: [u8]) -> bool {
+    let elen = ext.len()
+    if elen == 0 { return true }
+    if path.len() <= elen { return false }
+    let dot_pos = path.len() - elen - 1
+    if path[dot_pos] != '.' { return false }
+    for i in 0..elen {
+        if ascii_lower(path[dot_pos + 1 + i]) != ascii_lower(ext[i]) { return false }
+    }
+    true
+}
+
+priv fn basename_start(path: [u8]) -> u64 {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path[i]
+        if c == '\\' || c == '/' { return i + 1 }
+    }
+    0
+}
+
+priv fn score_entry(path: [u8], is_dir: bool, opts: QueryOpts) -> u64 {
+    if opts.files_only && is_dir { return 0 }
+    if opts.dirs_only && !is_dir { return 0 }
+    if opts.drive != 0 {
+        if path.len() < 2 || ascii_lower(path[0]) != ascii_lower(opts.drive) || path[1] != ':' {
+            return 0
+        }
+    }
+    if opts.ext.len() > 0 && !ends_with_ext_ci(path, opts.ext) {
+        return 0
+    }
+
+    let bstart = basename_start(path)
+    let base = path[bstart..path.len()]
+    let score: u64 = 100
+
+    for tok in opts.tokens {
+        if tok.len() == 0 { continue }
+        if eq_ci(base, tok) {
+            score += 1000
+        } else if starts_with_ci(base, tok) {
+            score += 450
+        } else if contains_ci(base, tok) {
+            score += 220
+        } else if contains_ci(path, tok) {
+            score += 60
+        } else {
+            return 0
+        }
+    }
+
+    let pen = if path.len() > 95 { 95 } else { path.len() }
+    score - pen
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1].to_u64() << 8)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+        | (b[off + 4].to_u64() << 32)
+        | (b[off + 5].to_u64() << 40)
+        | (b[off + 6].to_u64() << 48)
+        | (b[off + 7].to_u64() << 56)
+}
+
+pub struct BadIndex { pub reason: str }
+
+pub fn parse_header(data: [u8]) -> IndexHeader fails { BadIndex } {
+    if data.len() < 22 { fail BadIndex { reason: "index too short" } }
+    if data[0] != 'Z' || data[1] != 'R' || data[2] != 'Q' || data[3] != 'F' || data[4] != '1' {
+        fail BadIndex { reason: "bad ZRQF1 magic" }
+    }
+    if data[5] != 1 { fail BadIndex { reason: "unsupported index version" } }
+    IndexHeader {
+        entries: read_u64_le(data, 6),
+        timestamp_sec: read_u64_le(data, 14),
+        bytes: data.len(),
+    }
+}
+
+priv fn encode_index(entries: Vec<(bool, str)>, ts_sec: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(entries.len() * 48 + 32)
+    b.push_str("ZRQF1")
+    b.push_byte(1)
+    b.push_u64_le(entries.len())
+    b.push_u64_le(ts_sec)
+    for e in entries {
+        let plen = e.1.len()
+        if plen > 0 && plen <= 32760 {
+            b.push_byte(if e.0 { 1 } else { 0 })
+            b.push_u16_le(plen.to_u16())
+            b.push_str(e.1)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn query_index_bytes(data: [u8], opts: QueryOpts) -> QueryResult fails { BadIndex } {
+    let hdr = parse_header(data)?
+    let limit = if opts.limit == 0 { 25 } else { opts.limit }
+    let hits: Vec<MatchRow> = Vec.with_capacity(limit + 1)
+    let matched_total: u64 = 0
+
+    let pos: u64 = 22
+    let len = data.len()
+    while pos + 3 <= len {
+        let flags = data[pos]
+        let plen = read_u16_le(data, pos + 1)
+        pos += 3
+        if plen == 0 || pos + plen > len { break }
+        let pslice = data[pos..pos + plen]
+        pos += plen
+
+        let is_dir = (flags & 1) != 0
+        let sc = score_entry(pslice, is_dir, opts)
+        if sc > 0 {
+            matched_total += 1
+            let take = if hits.len() < limit {
+                true
+            } else {
+                sc > hits[hits.len() - 1].score
+            }
+            if take {
+                let pstr = std.text.from_utf8_slice(pslice) ?? ""
+                let row = MatchRow { score: sc, size: 0, is_dir, path: pstr }
+                hits.push(move row)
+                let k = hits.len() - 1
+                while k > 0 {
+                    if hits[k].score > hits[k - 1].score {
+                        let tmp = std.mem.replace(mut hits[k], MatchRow { score: 0, size: 0, is_dir: false, path: "" })
+                        let prev = std.mem.replace(mut hits[k - 1], move tmp)
+                        let _ = std.mem.replace(mut hits[k], move prev)
+                        k -= 1
+                    } else {
+                        break
+                    }
+                }
+                if hits.len() > limit {
+                    hits.truncate(limit)
+                }
+            }
+        }
+    }
+
+    let ret_len = hits.len()
+    QueryResult {
+        source: "disk",
+        index_entries: hdr.entries,
+        matched_total,
+        returned: ret_len,
+        elapsed_us: 0,
+        hits,
+    }
+}
+
+priv fn decode_mmap_hits(buf: [u8], used: u64, index_entries: u64, matched_total: u64, elapsed_us: u64) -> QueryResult {
+    let hits: Vec<MatchRow> = []
+    let pos: u64 = 0
+    let cap = if used > buf.len() { buf.len() } else { used }
+    while pos + 11 <= cap {
+        let sc = read_u64_le(buf, pos)
+        let is_dir = buf[pos + 8] != 0
+        let plen = read_u16_le(buf, pos + 9)
+        pos += 11
+        if pos + plen > cap { break }
+        let pstr = std.text.from_utf8_slice(buf[pos..pos + plen]) ?? ""
+        pos += plen
+        hits.push(MatchRow { score: sc, size: 0, is_dir, path: pstr })
+    }
+    let ret = hits.len()
+    QueryResult { source: "disk", index_entries, matched_total, returned: ret, elapsed_us, hits }
+}
+
+priv fn decode_pipe_query(buf: [u8], used: u64) -> Option<QueryResult> {
+    if used < 29 || used > buf.len() { return .None }
+    if buf[0] != 0 { return .None }
+    let index_entries = read_u64_le(buf, 1)
+    let matched_total = read_u64_le(buf, 9)
+    let elapsed_us = read_u64_le(buf, 17)
+    let count = read_u32_le(buf, 25)
+    let hits: Vec<MatchRow> = Vec.with_capacity(count)
+    let pos: u64 = 29
+    for _ in 0..count {
+        if pos + 19 > used { break }
+        let sc = read_u64_le(buf, pos)
+        let sz = read_u64_le(buf, pos + 8)
+        let is_dir = buf[pos + 16] != 0
+        let plen = read_u16_le(buf, pos + 17)
+        pos += 19
+        if pos + plen > used { break }
+        let pstr = std.text.from_utf8_slice(buf[pos..pos + plen]) ?? ""
+        pos += plen
+        hits.push(MatchRow { score: sc, size: sz, is_dir, path: pstr })
+    }
+    let ret = hits.len()
+    .Some(QueryResult { source: "live-service", index_entries, matched_total, denied_count: 0, returned: ret, elapsed_us, hits })
+}
+
+priv fn decode_pipe_query_v2(buf: [u8], used: u64) -> Option<QueryResult> {
+    if used < 37 || used > buf.len() { return .None }
+    if buf[0] != 0 { return .None }
+    let index_entries = read_u64_le(buf, 1)
+    let matched_total = read_u64_le(buf, 9)
+    let elapsed_us = read_u64_le(buf, 17)
+    let denied_count = read_u64_le(buf, 25)
+    let count = read_u32_le(buf, 33)
+    let hits: Vec<MatchRow> = Vec.with_capacity(count)
+    let pos: u64 = 37
+    for _ in 0..count {
+        if pos + 25 > used { break }
+        let sc = read_u64_le(buf, pos)
+        let sz = read_u64_le(buf, pos + 8)
+        let mt = read_u32_le(buf, pos + 16)
+        let is_dir = buf[pos + 20] != 0
+        let plen = read_u16_le(buf, pos + 21)
+        let slen = read_u16_le(buf, pos + 23)
+        pos += 25
+        if pos + plen + slen > used { break }
+        let pstr = std.text.from_utf8_slice(buf[pos..pos + plen]) ?? ""
+        pos += plen
+        let sstr = if slen > 0 { std.text.from_utf8_slice(buf[pos..pos + slen]) ?? "" } else { "" }
+        pos += slen
+        hits.push(MatchRow { score: sc, size: sz, mtime: mt, is_dir, path: pstr, snippet: sstr })
+    }
+    let ret = hits.len()
+    .Some(QueryResult { source: "live-service-v2", index_entries, matched_total, denied_count, returned: ret, elapsed_us, hits })
+}
+
+priv fn decode_pipe_preview(buf: [u8], used: u64, path: str) -> Option<PreviewResult> {
+    if used < 20 || used > buf.len() || buf[0] != 0 { return .None }
+    let is_binary = buf[1] != 0
+    let size = read_u64_le(buf, 2)
+    let mtime = read_u32_le(buf, 10)
+    let attrs = read_u32_le(buf, 14)
+    let slen = read_u16_le(buf, 18)
+    if 20 + slen > used { return .None }
+    let snippet = if slen > 0 { std.text.from_utf8_slice(buf[20..20 + slen]) ?? "" } else { "" }
+    .Some(PreviewResult { path: path.clone(), size, mtime, attrs, is_binary, snippet })
+}
+
+priv fn decode_pipe_du(buf: [u8], used: u64, scope: str) -> Option<DuResult> {
+    if used < 37 || used > buf.len() { return .None }
+    if buf[0] != 0 { return .None }
+    let total_bytes = read_u64_le(buf, 1)
+    let total_files = read_u64_le(buf, 9)
+    let total_dirs = read_u64_le(buf, 17)
+    let elapsed_us = read_u64_le(buf, 25)
+    let count = read_u32_le(buf, 33)
+    let items: Vec<DuRow> = Vec.with_capacity(count)
+    let pos: u64 = 37
+    for _ in 0..count {
+        if pos + 27 > used { break }
+        let bytes = read_u64_le(buf, pos)
+        let files = read_u64_le(buf, pos + 8)
+        let dirs = read_u64_le(buf, pos + 16)
+        let is_dir = buf[pos + 24] != 0
+        let plen = read_u16_le(buf, pos + 25)
+        pos += 27
+        if pos + plen > used { break }
+        let pstr = std.text.from_utf8_slice(buf[pos..pos + plen]) ?? ""
+        pos += plen
+        items.push(DuRow { bytes, files, dirs, is_dir, path: pstr })
+    }
+    .Some(DuResult { scope: scope.clone(), total_bytes, total_files, total_dirs, elapsed_us, items })
+}
+
+priv fn decode_pipe_status(buf: [u8], used: u64) -> Option<ServiceStatus> {
+    if used < 67 || used > buf.len() { return .None }
+    let uptime_sec = read_u64_le(buf, 1)
+    let total_entries = read_u64_le(buf, 9)
+    let total_files = read_u64_le(buf, 17)
+    let total_dirs = read_u64_le(buf, 25)
+    let total_bytes = read_u64_le(buf, 33)
+    let ram_bytes = read_u64_le(buf, 41)
+    let usn_events = read_u64_le(buf, 49)
+    let scan_ms = read_u64_le(buf, 57)
+    let ready = buf[65] != 0
+    let vcnt = buf[66].to_u64()
+    let volumes: Vec<VolumeStatus> = Vec.with_capacity(vcnt)
+    let pos: u64 = 67
+    for _ in 0..vcnt {
+        if pos + 26 > used { break }
+        let d_bytes = std.bytes.Bytes.with_capacity(2)
+        d_bytes.push_byte(buf[pos])
+        d_bytes.push_byte(':')
+        let dstr = d_bytes.to_str() ?? "?:"
+        let raw_mft = buf[pos + 1] != 0
+        let entries = read_u64_le(buf, pos + 2)
+        let bytes = read_u64_le(buf, pos + 10)
+        let usn_updates = read_u64_le(buf, pos + 18)
+        pos += 26
+        volumes.push(VolumeStatus { drive: dstr, raw_mft, entries, bytes, usn_updates })
+    }
+    .Some(ServiceStatus {
+        ready,
+        uptime_sec,
+        total_entries,
+        total_files,
+        total_dirs,
+        total_bytes,
+        ram_bytes,
+        usn_events,
+        scan_ms,
+        volumes,
+    })
+}
+
+priv fn default_index_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    let dir = "$local\\ZeroRequiem"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => { return "$dir\\zrq-find.idx" }
+    }
+    "$dir\\zrq-find.idx"
+}
+
+priv fn zeroed_buf(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { b.push_byte(0) }
+    b
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+        return try {
+            std.sys.Stdio.write_out(
+                "zrq-find v2.0.0 — ZeroRequiem Instant Search & Extension API Client\nUsage:\n  zrq-find q|query <tokens...> [--ext rs;blood] [--drive F] [--scope PATH] [--min-size 100MB] [--max-size 10MB] [--modified today|7d|30d] [--content NEEDLE] [--sort relevance|size|date|name|path] [--offset N] [--limit 25] [--files] [--dirs] [--json] [--idx PATH]\n  zrq-find preview <PATH> [--json]\n  zrq-find api '<JSON>'        (shared zrq.search/v2 Extension API: capabilities|status|query|preview)\n  zrq-find du [PATH] [--limit 25] [--json]\n  zrq-find status [--json]\n  zrq-find index --mft C,D,E,F [--idx PATH] | --dirs \"dir1;dir2\"\n  zrq-find stats [--idx PATH]\n"
+            )?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    let sub = args[0].clone()
+    let idx_path = default_index_path()
+
+    if sub == "api" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: zrq-find api '{\"op\":\"capabilities\"}'")
+            return 2
+        }
+        let resp_b = zeroed_buf(262144)
+        let rlen = PipeLen {}
+        let rc = provide { NtfsWin } {
+            NtfsWin.pipe_json_api(args[1], mut resp_b.slice_mut(0, 262144), mut rlen)
+        }
+        if rc != 0 || rlen.len < 2 {
+            std.sys.Stdio.eprintln("zrq-find api: ZrqFindSvc v2 not reachable or unsupported (rc=$rc)")
+            return 1
+        }
+        let body = std.text.from_utf8_slice(resp_b.view_of()[1..rlen.len]) ?? ""
+        return try {
+            std.sys.Stdio.write_out("$body\n")?
+            if resp_b.view_of()[0] == 0 { 0 } else { 1 }
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    if sub == "preview" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: zrq-find preview <PATH> [--json]")
+            return 2
+        }
+        let target = args[1].clone()
+        let json_mode = args.len() > 2 && args[2] == "--json"
+        let resp_b = zeroed_buf(16384)
+        let rlen = PipeLen {}
+        let rc = provide { NtfsWin } {
+            NtfsWin.pipe_preview(target, mut resp_b.slice_mut(0, 16384), mut rlen)
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("zrq-find preview: service not reachable (rc=$rc)")
+            return 1
+        }
+        let .Some(pr) = decode_pipe_preview(resp_b.view_of(), rlen.len, target) else {
+            std.sys.Stdio.eprintln("zrq-find preview: access denied or file not found")
+            return 1
+        }
+        return try {
+            if json_mode {
+                let enc = std.json.encode(pr)
+                std.sys.Stdio.write_out("$enc\n")?
+            } else {
+                let sz = format_bytes(pr.size)
+                let kind = if pr.is_binary { "binary" } else { "text" }
+                std.sys.Stdio.write_out("${pr.path} ($sz, $kind, mtime=${pr.mtime})\n---\n${pr.snippet}\n")?
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    if sub == "status" {
+        let json_mode = args.len() > 1 && args[1] == "--json"
+        // Prefer v2 JSON status (reports private commit vs mmap bytes, ReFS/NTFS mode, permission_enforced)
+        if json_mode {
+            let v2_b = zeroed_buf(32768)
+            let v2_len = PipeLen {}
+            let v2_rc = provide { NtfsWin } {
+                NtfsWin.pipe_status_v2(mut v2_b.slice_mut(0, 32768), mut v2_len)
+            }
+            if v2_rc == 0 && v2_len.len > 2 && v2_b.view_of()[0] == 0 {
+                let body = std.text.from_utf8_slice(v2_b.view_of()[1..v2_len.len]) ?? ""
+                return try {
+                    std.sys.Stdio.write_out("$body\n")?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 1,
+                }
+            }
+        }
+        let resp_b = zeroed_buf(4096)
+        let rlen = PipeLen {}
+        let rc = provide { NtfsWin } {
+            NtfsWin.pipe_status(mut resp_b.slice_mut(0, 4096), mut rlen)
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("zrq-find status: ZrqFindSvc service not reachable (rc=$rc)")
+            return 1
+        }
+        let .Some(st) = decode_pipe_status(resp_b.view_of(), rlen.len) else {
+            std.sys.Stdio.eprintln("zrq-find status: bad service response")
+            return 1
+        }
+        return try {
+            if json_mode {
+                let enc = std.json.encode(st)
+                std.sys.Stdio.write_out("$enc\n")?
+            } else {
+                let state_str = if st.ready { "READY" } else { "INDEXING" }
+                let tb = format_bytes(st.total_bytes)
+                let rb = format_bytes(st.ram_bytes)
+                std.sys.Stdio.write_out(
+                    "ZrqFindSvc [$state_str] | uptime=${st.uptime_sec}s | scan=${st.scan_ms}ms | entries=${st.total_entries} (${st.total_files} files, ${st.total_dirs} dirs) | data=$tb | RAM=$rb | live_usn_updates=${st.usn_events}\n"
+                )?
+                for v in st.volumes {
+                    let mode = if v.raw_mft { "raw-MFT" } else { "USN-enum" }
+                    let vb = format_bytes(v.bytes)
+                    std.sys.Stdio.write_out(
+                        "  ${v.drive}\\ [$mode] entries=${v.entries} | size=$vb | usn=${v.usn_updates}\n"
+                    )?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    if sub == "du" {
+        let target = ""
+        let limit: u64 = 25
+        let json_mode = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1 < args.len() {
+                i += 1
+                limit = std.num.parse_u64(args[i]) ?? 25
+            } else if args[i] == "--json" {
+                json_mode = true
+            } else {
+                target = args[i].clone()
+            }
+            i += 1
+        }
+        let resp_b = zeroed_buf(65536)
+        let rlen = PipeLen {}
+        let rc = provide { NtfsWin } {
+            NtfsWin.pipe_du(target, limit, mut resp_b.slice_mut(0, 65536), mut rlen)
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("zrq-find du: ZrqFindSvc service not reachable (rc=$rc)")
+            return 1
+        }
+        let scope_label = if target.is_empty() { "ALL VOLUMES" } else { target }
+        let .Some(du) = decode_pipe_du(resp_b.view_of(), rlen.len, scope_label) else {
+            std.sys.Stdio.eprintln("zrq-find du: path not found or service still indexing")
+            return 1
+        }
+        return try {
+            if json_mode {
+                let enc = std.json.encode(du)
+                std.sys.Stdio.write_out("$enc\n")?
+            } else {
+                let tot_s = format_bytes(du.total_bytes)
+                let ms_x10 = du.elapsed_us / 100
+                std.sys.Stdio.write_out(
+                    "=== Disk Usage: ${du.scope} ($tot_s | ${du.total_files} files | ${du.total_dirs} dirs | ${ms_x10 / 10}.${ms_x10 % 10} ms) ===\n"
+                )?
+                for it in du.items {
+                    let sz_s = format_bytes(it.bytes)
+                    let pct = if du.total_bytes > 0 { (it.bytes * 100) / du.total_bytes } else { 0 }
+                    let tag = if it.is_dir { "[D]" } else { "   " }
+                    std.sys.Stdio.write_out("  $sz_s ($pct%) $tag ${it.path} (${it.files} files)\n")?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    if sub == "index" {
+        let mode_mft = false
+        let spec = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--mft" && i + 1 < args.len() {
+                mode_mft = true
+                i += 1
+                spec = args[i].clone()
+            } else if args[i] == "--dirs" && i + 1 < args.len() {
+                mode_mft = false
+                i += 1
+                spec = args[i].clone()
+            } else if args[i] == "--idx" && i + 1 < args.len() {
+                i += 1
+                idx_path = args[i].clone()
+            }
+            i += 1
+        }
+        if spec.is_empty() {
+            std.sys.Stdio.eprintln("zrq-find index: specify --mft C,D,E,F or --dirs \"dir1;dir2\"")
+            return 2
+        }
+        let stats = ScanStats {}
+        let rc = provide { NtfsWin } {
+            if mode_mft {
+                NtfsWin.scan_mft(spec, idx_path, mut stats)
+            } else {
+                NtfsWin.scan_dirs(spec, idx_path, mut stats)
+            }
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("zrq-find index failed (rc=$rc, win32_err=${stats.last_error}; --mft requires Admin)")
+            return 1
+        }
+        let mb_x10 = (stats.bytes_written * 10) / (1024 * 1024)
+        return try {
+            std.sys.Stdio.write_out(
+                "Indexed ${stats.total_entries} entries (${stats.files_count} files, ${stats.dirs_count} dirs) across ${stats.volumes_scanned} root(s) in ${stats.elapsed_ms} ms -> $idx_path (${mb_x10 / 10}.${mb_x10 % 10} MB)\n"
+            )?
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    if sub == "stats" {
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--idx" && i + 1 < args.len() {
+                i += 1
+                idx_path = args[i].clone()
+            }
+            i += 1
+        }
+        return try {
+            let raw = std.sys.Fs.read(idx_path)?
+            let hdr = parse_header(raw.view_of())?
+            let _ = std.sys.Stdio.write_out(
+                "Index: $idx_path | entries=${hdr.entries} | size=${hdr.bytes} B | unix_ts=${hdr.timestamp_sec}\n"
+            )?
+            0
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("zrq-find stats: cannot read $idx_path"); 1 }
+            BadIndex { reason } => { std.sys.Stdio.eprintln("zrq-find stats: $reason"); 1 }
+        }
+    }
+
+    if sub == "query" || sub == "q" {
+        let tokens: Vec<str> = []
+        let ext = ""
+        let scope = ""
+        let content = ""
+        let drive: u8 = 0
+        let sort_mode: u8 = 0
+        let files_only = false
+        let dirs_only = false
+        let min_size: u64 = 0
+        let max_size: u64 = 0
+        let modified_raw = ""
+        let limit: u64 = 25
+        let offset: u64 = 0
+        let json_mode = false
+        let explicit_idx = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--ext" && i + 1 < args.len() {
+                i += 1
+                let raw_ext = args[i].clone()
+                if raw_ext.starts_with(".") {
+                    ext = raw_ext[1..raw_ext.len()].clone()
+                } else {
+                    ext = move raw_ext
+                }
+            } else if args[i] == "--drive" && i + 1 < args.len() {
+                i += 1
+                if args[i].len() > 0 { drive = args[i].byte(0) }
+            } else if args[i] == "--scope" && i + 1 < args.len() {
+                i += 1
+                scope = args[i].clone()
+            } else if args[i] == "--content" && i + 1 < args.len() {
+                i += 1
+                content = args[i].clone()
+            } else if args[i] == "--sort" && i + 1 < args.len() {
+                i += 1
+                sort_mode = parse_sort_mode(args[i])
+            } else if args[i] == "--min-size" && i + 1 < args.len() {
+                i += 1
+                min_size = parse_size_bytes(args[i])
+            } else if args[i] == "--max-size" && i + 1 < args.len() {
+                i += 1
+                max_size = parse_size_bytes(args[i])
+            } else if (args[i] == "--modified" || args[i] == "--dm") && i + 1 < args.len() {
+                i += 1
+                modified_raw = args[i].clone()
+            } else if args[i] == "--offset" && i + 1 < args.len() {
+                i += 1
+                offset = std.num.parse_u64(args[i]) ?? 0
+            } else if args[i] == "--limit" && i + 1 < args.len() {
+                i += 1
+                limit = std.num.parse_u64(args[i]) ?? 25
+            } else if args[i] == "--idx" && i + 1 < args.len() {
+                i += 1
+                idx_path = args[i].clone()
+                explicit_idx = true
+            } else if args[i] == "--files" {
+                files_only = true
+            } else if args[i] == "--dirs" {
+                dirs_only = true
+            } else if args[i] == "--json" {
+                json_mode = true
+            } else {
+                tokens.push(args[i].clone())
+            }
+            i += 1
+        }
+        let toks_joined = std.text.join(tokens, "\t")
+        let now_ns = std.sys.Clock.wall().ns
+        let now_sec: u64 = if now_ns > 0 { (now_ns / 1_000_000_000).to_u64() } else { 0 }
+        let min_mtime = parse_modified_since(modified_raw, now_sec)
+
+        // Prefer live ZrqFindSvc v2 query (falling back seamlessly to v1 query if talking to v1 service)
+        if !explicit_idx {
+            let resp_b = zeroed_buf(262144)
+            let rlen = PipeLen {}
+            let qflags: u8 = (if files_only { 1 } else { 0 }) | (if dirs_only { 2 } else { 0 })
+            let v2rc = provide { NtfsWin } {
+                NtfsWin.pipe_query_v2(
+                    scope,
+                    toks_joined,
+                    ext,
+                    content,
+                    drive,
+                    qflags,
+                    sort_mode,
+                    min_size,
+                    max_size,
+                    min_mtime,
+                    0,
+                    limit.to_u32(),
+                    offset.to_u32(),
+                    mut resp_b.slice_mut(0, 262144),
+                    mut rlen,
+                )
+            }
+            let live_res: Option<QueryResult> = if v2rc == 0 {
+                decode_pipe_query_v2(resp_b.view_of(), rlen.len)
+            } else {
+                .None
+            }
+            let final_live: Option<QueryResult> = match live_res {
+                .Some(r) => .Some(r)
+                .None => {
+                    let prc = provide { NtfsWin } {
+                        NtfsWin.pipe_query(
+                            scope,
+                            toks_joined,
+                            ext,
+                            drive,
+                            qflags,
+                            min_size,
+                            limit,
+                            mut resp_b.slice_mut(0, 131072),
+                            mut rlen,
+                        )
+                    }
+                    if prc == 0 { decode_pipe_query(resp_b.view_of(), rlen.len) } else { .None }
+                }
+            }
+            if final_live is .Some(res) {
+                let ms_x10 = res.elapsed_us / 100
+                return try {
+                    if json_mode {
+                        let enc = std.json.encode(res)
+                        std.sys.Stdio.write_out("$enc\n")?
+                    } else {
+                        for h in res.hits {
+                            if h.is_dir {
+                                std.sys.Stdio.write_out("[D] ${h.path}\n")?
+                            } else if h.size > 0 {
+                                let sz = format_bytes(h.size)
+                                std.sys.Stdio.write_out("    ${h.path}  ($sz)\n")?
+                            } else {
+                                std.sys.Stdio.write_out("    ${h.path}\n")?
+                            }
+                            if !h.snippet.is_empty() {
+                                std.sys.Stdio.write_out("        ${h.snippet}\n")?
+                            }
+                        }
+                        std.sys.Stdio.write_out(
+                            "--- ${res.returned}/${res.matched_total} live matches (scanned ${res.index_entries} entries in ${ms_x10 / 10}.${ms_x10 % 10} ms) ---\n"
+                        )?
+                    }
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 1,
+                }
+            }
+        }
+
+        // Automatic fallback to disk ZRQF1 index if ZrqFindSvc is stopped or --idx was specified
+        let out_b = zeroed_buf(65536)
+        let meta = QueryMeta {}
+        let fo: u8 = if files_only { 1 } else { 0 }
+        let do_flag: u8 = if dirs_only { 1 } else { 0 }
+        let rc = provide { NtfsWin } {
+            NtfsWin.query_mmap(
+                idx_path,
+                toks_joined,
+                ext,
+                drive,
+                fo,
+                do_flag,
+                limit,
+                mut out_b.slice_mut(0, 65536),
+                mut meta,
+            )
+        }
+        if rc != 0 {
+            std.sys.Stdio.eprintln("zrq-find: cannot query service or disk index $idx_path (rc=$rc)")
+            return 1
+        }
+        let res = decode_mmap_hits(out_b.view_of(), meta.out_bytes, meta.index_entries, meta.matched_total, meta.elapsed_us)
+        let ms_x10 = meta.elapsed_us / 100
+        return try {
+            if json_mode {
+                let enc = std.json.encode(res)
+                std.sys.Stdio.write_out("$enc\n")?
+            } else {
+                for h in res.hits {
+                    let tag = if h.is_dir { "[D] " } else { "    " }
+                    std.sys.Stdio.write_out("$tag${h.path}\n")?
+                }
+                std.sys.Stdio.write_out(
+                    "--- ${res.returned}/${res.matched_total} disk matches (scanned ${res.index_entries} entries in ${ms_x10 / 10}.${ms_x10 % 10} ms) ---\n"
+                )?
+            }
+            0
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+
+    std.sys.Stdio.eprintln("zrq-find: unknown subcommand '$sub' (try --help)")
+    2
+}

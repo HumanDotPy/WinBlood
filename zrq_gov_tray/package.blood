@@ -1,0 +1,29 @@
+Package {
+    name: "zrq_gov_tray"
+    version: "2.2.0"
+    entry: "zrq_gov_tray.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep {
+            name: "wb_native"
+            source: .Path { path: "../wb_native" }
+            caps: [.Clock, .Env, .Fs]
+            allow_ffi: true
+        },
+        Dep {
+            name: "zrq_gov"
+            source: .Path { path: "../zrq_gov" }
+            caps: [.Clock, .Env, .Fs, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["zrq_tray_*"]
+        windows: Link {
+            c_sources: ["c/tm_model.c", "c/tray_win32.c"]
+            c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
+            libs: ["kernel32", "user32", "gdi32", "dwmapi", "shell32", "comctl32"]
+        }
+    }
+}
