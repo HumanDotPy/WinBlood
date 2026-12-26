@@ -351,7 +351,7 @@ int32_t wb_setup_ui_run(const char* dist_dir, size_t dlen, uint8_t preview_mode)
 static HWND editor;
 static uint64_t command;
 static int chosen, following, save_error;
-static const char *looks[]={"RequiemDark","RequiemLight","Terminal","Ruby","Classic"};
+static COLORREF swatches[6];
 static COLORREF custom_colors[16];
 
 static void editor_label(HDC dc,int y,const char *s,HFONT font,COLORREF ink) {
@@ -376,19 +376,26 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT *d=(DRAWITEMSTRUCT*)l;
         int id=d->CtlID;
-        int active=id==1 || id==chosen || (id==15&&following) || (id==16&&wb.system_accent)
+        int active=id==1 || id==chosen || (id==27&&following) || (id==16&&wb.system_accent)
             || (id==23&&wb.hide) || (id==24&&wb.glass);
         WCHAR label[64]={0};
         GetWindowTextW(d->hwndItem,label,64);
         RECT r=d->rcItem;
         HDC dc=d->hDC;
         SetDCBrushColor(dc,wb.bg); FillRect(dc,&r,GetStockObject(DC_BRUSH));
-        draw_round(dc,r,wb.radius,active?wb.accent:wb.panel,(d->itemState&ODS_FOCUS)?wb.text:wb.border);
+        int preset=id>=10&&id<16;
+        COLORREF fill=active?(preset?wb.selection:wb.accent):wb.panel;
+        COLORREF edge=(d->itemState&ODS_FOCUS)?wb.text:active?wb.accent:wb.border;
+        draw_round(dc,r,wb.radius,fill,edge);
+        if(preset) {
+            draw_round(dc,(RECT){8,12,20,24},12,swatches[id-10],wb.muted);
+            r.left+=17;
+        }
         SelectObject(dc,g_sf_n);
         SetBkMode(dc,TRANSPARENT);
-        SetTextColor(dc,active?wb.on_accent:wb.text);
+        SetTextColor(dc,active&&!preset?wb.on_accent:wb.text);
         DrawTextW(dc,label,-1,&r,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
-        if(d->itemState&ODS_FOCUS) { InflateRect(&r,-4,-4); DrawFocusRect(dc,&r); }
+        if((d->itemState&ODS_FOCUS)&&!preset) { InflateRect(&r,-4,-4); DrawFocusRect(dc,&r); }
         return TRUE;
     }
     case WM_ERASEBKGND: return 1;
@@ -398,15 +405,16 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         SetBkMode(dc,TRANSPARENT);
         SetDCBrushColor(dc,wb.bg); FillRect(dc,&ps.rcPaint,GetStockObject(DC_BRUSH));
         editor_label(dc,14,"Personalization",g_sf_h,wb.text);
+        draw_round(dc,(RECT){8,20,12,40},4,wb.accent,wb.accent);
         draw_round(dc,(RECT){24,56,656,158},wb.radius,wb.surface,wb.border);
-        draw_txt(dc,g_sf_b,wb.text,(RECT){44,68,614,98},"WinBlood   /   Preview",DT_VCENTER|DT_SINGLELINE);
-        draw_txt(dc,g_sf_n,wb.muted,(RECT){44,100,470,142},"Files     Documents     Downloads     Pictures",DT_VCENTER|DT_SINGLELINE);
+        draw_txt(dc,g_sf_b,wb.text,(RECT){44,68,614,98},"WinBlood   /   Files",DT_VCENTER|DT_SINGLELINE);
+        draw_txt(dc,g_sf_n,wb.muted,(RECT){44,100,470,142},"Home    /    Documents    /    Projects",DT_VCENTER|DT_SINGLELINE);
         draw_round(dc,(RECT){480,101,634,137},wb.radius,wb.accent,wb.accent);
         draw_txt(dc,g_sf_b,wb.on_accent,(RECT){480,101,634,137},"New folder",DT_VCENTER|DT_CENTER|DT_SINGLELINE);
         editor_label(dc,170,"Appearance",g_sf_b,wb.text);
         editor_label(dc,253,"Accent and corners",g_sf_b,wb.text);
-        editor_label(dc,336,"Taskbar",g_sf_b,wb.text);
-        editor_label(dc,465,save_error?"Could not save theme.json. Check folder permissions and retry.":"Reopen WinBlood apps to use saved changes. Accent contrast adjusts automatically.",g_sf_n,save_error?wb.error:wb.muted);
+        editor_label(dc,336,"Optional desktop bar",g_sf_b,wb.text);
+        editor_label(dc,465,save_error?"Could not save theme.json. Check folder permissions and retry.":"Reopen apps to apply changes. Bar settings only apply when you launch Bar.",g_sf_n,save_error?wb.error:wb.muted);
         EndPaint(h,&ps); return 0;
     }
     }
@@ -422,7 +430,8 @@ static void editor_button(int id,int x,int y,int width,const WCHAR *label) {
     } else SetWindowTextW(b,label);
 }
 
-uint64_t wb_setup_edit(const char *name,size_t len,uint8_t follow,uint8_t failed) {
+uint64_t wb_setup_edit(uint8_t selected,const uint8_t *colors,size_t len,uint8_t follow,uint8_t failed) {
+    if(len!=3*ARRAYSIZE(swatches)) return 0;
     if(!editor) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
         WNDCLASSW wc={0};
@@ -437,13 +446,14 @@ uint64_t wb_setup_edit(const char *name,size_t len,uint8_t follow,uint8_t failed
             WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,696,610,NULL,NULL,wc.hInstance,NULL);
         if(!editor) return 0;
     }
-    command=0; following=follow; save_error=failed; chosen=-1;
+    command=0; following=follow; save_error=failed; chosen=follow?-1:selected;
     DwmSetWindowAttribute(editor,DWMWA_USE_IMMERSIVE_DARK_MODE,&wb.dark,sizeof(BOOL));
-    const WCHAR *titles[]={L"Dark",L"Light",L"Terminal",L"Ruby",L"Classic",L"Windows"};
+    const WCHAR *titles[]={L"Blood",L"Mint",L"Light",L"Terminal",L"Ruby",L"Classic",L"Windows"};
     for(int i=0;i<6;i++) {
-        editor_button(10+i,24+i*107,205,97,titles[i]);
-        if(!follow&&i<5&&strlen(looks[i])==len&&!memcmp(looks[i],name,len)) chosen=10+i;
+        editor_button(10+i,24+i*91,205,86,titles[i]);
+        swatches[i]=RGB(colors[3*i],colors[3*i+1],colors[3*i+2]);
     }
+    editor_button(27,570,205,86,titles[6]);
     editor_button(17,24,288,152,L"Preset accent");
     editor_button(16,184,288,152,L"Windows accent");
     editor_button(25,344,288,152,L"Custom color…");

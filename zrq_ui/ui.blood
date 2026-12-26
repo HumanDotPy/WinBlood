@@ -76,6 +76,14 @@ pub fn parse_popup_query(raw: str) -> ParsedQuery {
                 continue
             }
         }
+        if starts_ci(p, "text:") && p.len() > 5 {
+            out.content = p[5..p.len()].clone()
+            continue
+        }
+        if p.starts_with("*.") && p.len() > 2 {
+            out.ext = p[2..p.len()].clone()
+            continue
+        }
         if starts_ci(p, "ext:") && p.len() > 4 {
             let rest = p[4..p.len()]
             out.ext = if rest.starts_with(".") { rest[1..rest.len()].clone() } else { rest.clone() }
@@ -168,6 +176,9 @@ test "parse_popup_query handles v2 filters, content, modified, sort, apps, and d
     assert q.content == "char_mask"
     assert q.tokens.len() == 1
     assert q.tokens[0] == "git_pool"
+
+    let text = parse_popup_query("text:needle *.rs")
+    assert text.ext == "rs" && text.content == "needle" && text.tokens.is_empty()
 
     let qa = parse_popup_query("app: terminal")
     assert qa.apps_only

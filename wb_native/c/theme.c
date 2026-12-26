@@ -81,7 +81,7 @@ uint8_t wb_native_palette(uint8_t dark,uint64_t bg,uint64_t surface,uint64_t pan
     if(wb.system_accent) {
         DWORD value=0, size=sizeof(value);
         wb.accent=RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\DWM",L"AccentColor",
-            RRF_RT_REG_DWORD,NULL,&value,&size)==ERROR_SUCCESS ? value&0xffffff : color(0x81CEBB);
+            RRF_RT_REG_DWORD,NULL,&value,&size)==ERROR_SUCCESS ? value&0xffffff : color(0xFF5257);
     }
     wb.selection=mix(wb.panel,wb.accent,2);
     wb.accent=readable(wb.accent);

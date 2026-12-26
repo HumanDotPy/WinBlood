@@ -64,6 +64,14 @@ jobs:
         shell: pwsh
         run: |
           blood --version
+          clang scripts/test-search-exclusions.c -o .blood/test-search-exclusions.exe
+          if($LASTEXITCODE){throw 'Exclusions test build failed'}
+          ./.blood/test-search-exclusions.exe
+          if($LASTEXITCODE){throw 'Exclusions tests failed'}
+          clang scripts/test-disk-layout.c wb_native/c/theme.c -o .blood/test-disk-layout.exe -Xlinker user32.lib -Xlinker gdi32.lib -Xlinker shell32.lib -Xlinker advapi32.lib -Xlinker dwmapi.lib
+          if($LASTEXITCODE){throw 'Disk layout test build failed'}
+          $diskTest=Start-Process ./.blood/test-disk-layout.exe -Wait -PassThru -WindowStyle Hidden
+          if($diskTest.ExitCode){throw 'Disk layout tests failed'}
           blood test
           if($LASTEXITCODE){throw 'Blood tests failed'}
           blood check

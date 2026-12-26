@@ -45,8 +45,10 @@ static void sum_subtree(const WCHAR* dir, uint64_t* out_bytes, uint64_t* out_fil
     FindClose(hf);
 }
 
+static void record_child(const char *name,const char *path,uint64_t bytes,uint64_t files,int is_dir);
+
 int32_t wb_disk_scan_children_tsv(const uint8_t* root_u8, size_t rlen, uint8_t* out_buf, size_t out_cap) {
-    if (!root_u8 || rlen == 0 || !out_buf || out_cap < 32) return 0;
+    if (!root_u8 || rlen == 0 || (out_buf && out_cap < 32)) return 0;
     char root[1024]; size_t n = rlen < 1023 ? rlen : 1023;
     memcpy(root, root_u8, n); root[n] = '\0';
     WCHAR wroot[1024], wpat[1060];
@@ -80,17 +82,21 @@ int32_t wb_disk_scan_children_tsv(const uint8_t* root_u8, size_t rlen, uint8_t* 
             b = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             fc = 1;
         }
+        if (!dst) {
+            record_child(un,ufull,b,fc,is_d);
+            continue;
+        }
         if (pos + strlen(un) + strlen(ufull) + 64 >= out_cap) break;
         pos += (size_t)snprintf(dst + pos, out_cap - pos, "%s\t%s\t%llu\t%llu\t%d\n",
             un, ufull, (unsigned long long)b, (unsigned long long)fc, is_d);
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
-    dst[pos] = '\0';
+    if(dst) dst[pos] = '\0';
     return (int32_t)pos;
 }
 
 typedef struct {
-    char name[128], path[512];
+    char name[260], path[1060];
     uint64_t bytes, files;
     int is_dir;
     RECT rc;
@@ -101,8 +107,8 @@ static int ranking_start;
 static HWND disk_window;
 static int selected_tile, request_clean;
 static TmTile g_tiles[128];
-static int    g_tile_cnt = 0;
-static char   g_cur_root[512] = "C:\\";
+static int g_tile_cnt, child_count, smallest;
+static char   g_cur_root[1024] = "C:\\";
 static uint64_t g_tot_bytes = 0, g_scan_ms = 0;
 static HFONT  g_df_b = NULL, g_df_s = NULL;
 
@@ -111,45 +117,34 @@ static int cmp_tile(const void* a, const void* b) {
     return (x->bytes > y->bytes) ? -1 : (x->bytes < y->bytes ? 1 : 0);
 }
 
+// Count the whole folder, retaining only the largest entries for the ranked view.
+static void record_child(const char *name,const char *path,uint64_t bytes,uint64_t files,int is_dir) {
+    child_count++;
+    g_tot_bytes+=bytes;
+    if(!bytes) return;
+    int idx=g_tile_cnt;
+    if(idx==128) {
+        if(bytes<=g_tiles[smallest].bytes) return;
+        idx=smallest;
+    } else g_tile_cnt++;
+    TmTile *t=&g_tiles[idx];
+    strcpy_s(t->name,sizeof(t->name),name);
+    strcpy_s(t->path,sizeof(t->path),path);
+    t->bytes=bytes;
+    t->files=files;
+    t->is_dir=is_dir;
+    if(idx==smallest) {
+        for(int i=0;i<g_tile_cnt;i++) if(g_tiles[i].bytes<g_tiles[smallest].bytes) smallest=i;
+    } else if(bytes<g_tiles[smallest].bytes) smallest=idx;
+}
+
 static void disk_rescan(const char* root) {
     ULONGLONG t0 = GetTickCount64();
-    snprintf(g_cur_root, sizeof(g_cur_root), "%s", root);
-    char* buf = (char*)malloc(131072);
-    selected_tile=0; ranking_start=0;
-    g_tile_cnt = 0; g_tot_bytes = 0;
-    if (buf) {
-        int32_t n = wb_disk_scan_children_tsv((const uint8_t*)root, strlen(root), (uint8_t*)buf, 131072);
-        if (n > 0) {
-            char* p = buf;
-            while (*p && g_tile_cnt < 128) {
-                char* nl = strchr(p, '\n'); if (nl) *nl = '\0';
-                char* c1 = strchr(p, '\t');
-                if (c1) {
-                    *c1++ = '\0';
-                    char* c2 = strchr(c1, '\t');
-                    if (c2) {
-                        *c2++ = '\0';
-                        char* c3 = strchr(c2, '\t');
-                        if (c3) {
-                            *c3++ = '\0';
-                            char* c4 = strchr(c3, '\t');
-                            if (c4) *c4++ = '\0';
-                            TmTile* t = &g_tiles[g_tile_cnt];
-                            snprintf(t->name, sizeof(t->name), "%s", p);
-                            snprintf(t->path, sizeof(t->path), "%s", c1);
-                            t->bytes = _strtoui64(c2, NULL, 10);
-                            t->files = _strtoui64(c3, NULL, 10);
-                            t->is_dir = (c4 && *c4 == '1') ? 1 : 0;
-                            if (t->bytes > 0) { g_tot_bytes += t->bytes; g_tile_cnt++; }
-                        }
-                    }
-                }
-                if (!nl) break;
-                p = nl + 1;
-            }
-        }
-        free(buf);
-    }
+    if(strlen(root)>=sizeof(g_cur_root)) return;
+    memmove(g_cur_root,root,strlen(root)+1);
+    selected_tile=ranking_start=smallest=child_count=g_tile_cnt=0;
+    g_tot_bytes=0;
+    wb_disk_scan_children_tsv((const uint8_t*)g_cur_root,strlen(g_cur_root),NULL,0);
     if (g_tile_cnt > 1) qsort(g_tiles, (size_t)g_tile_cnt, sizeof(TmTile), cmp_tile);
     g_scan_ms = GetTickCount64() - t0;
 }
@@ -157,7 +152,30 @@ static void disk_rescan(const char* root) {
 static void fmt_gb(uint64_t b, char* out, size_t cap) {
     if (b >= 1073741824ULL) snprintf(out, cap, "%.2f GB", (double)b / 1073741824.0);
     else if (b >= 1048576ULL) snprintf(out, cap, "%.1f MB", (double)b / 1048576.0);
-    else snprintf(out, cap, "%llu KB", (unsigned long long)(b / 1024ULL));
+    else if(b>=1024) snprintf(out,cap,"%.1f KB",(double)b/1024);
+    else snprintf(out,cap,"%llu B",(unsigned long long)b);
+}
+
+// Split near half the remaining bytes along the longest side. Each tile
+// owns its painted rectangle, so hit testing follows the same partition.
+static void layout_tiles(int first,int end,RECT bounds,uint64_t total) {
+    if(end<=first || IsRectEmpty(&bounds)) return;
+    if(end==first+1) {
+        InflateRect(&bounds,-1,-1);
+        if(!IsRectEmpty(&bounds)) g_tiles[first].rc=bounds;
+        return;
+    }
+    int mid=first+1;
+    uint64_t part=g_tiles[first].bytes;
+    while(mid<end-1 && part<total/2 && g_tiles[mid].bytes<total-2*part)
+        part+=g_tiles[mid++].bytes;
+    RECT a=bounds,b=bounds;
+    double share=(double)part/total;
+    int width=bounds.right-bounds.left, height=bounds.bottom-bounds.top;
+    if(width>=height) a.right=b.left=bounds.left+(int)(width*share+0.5);
+    else a.bottom=b.top=bounds.top+(int)(height*share+0.5);
+    layout_tiles(first,mid,a,part);
+    layout_tiles(mid,end,b,total-part);
 }
 
 static void paint_disk(HWND hwnd) {
@@ -172,14 +190,14 @@ static void paint_disk(HWND hwnd) {
     HFONT icons=wb_symbols(18);
     parent_button=(RECT){16,16,54,52};
     wb_symbol(mem,icons,parent_button,0xe74a,wb.text);
-    WCHAR path[520]={0};
-    MultiByteToWideChar(CP_UTF8,0,g_cur_root,-1,path,520);
+    WCHAR path[1024]={0};
+    MultiByteToWideChar(CP_UTF8,0,g_cur_root,-1,path,1024);
     RECT hr={64,10,W-202,38};
     SelectObject(mem,g_df_b); SetTextColor(mem,wb.text);
     DrawTextW(mem,path,-1,&hr,DT_SINGLELINE|DT_PATH_ELLIPSIS|DT_NOPREFIX|DT_VCENTER);
     char size[32]; fmt_gb(g_tot_bytes,size,sizeof(size));
     WCHAR status[160];
-    swprintf(status,160,L"%hs   ·   %d items   ·   Scanned in %llu ms",size,g_tile_cnt,g_scan_ms);
+    swprintf(status,160,L"%hs   ·   %d items   ·   Scanned in %llu ms",size,child_count,g_scan_ms);
     RECT sub={64,39,W-196,62};
     SelectObject(mem,g_df_s); SetTextColor(mem,wb.muted);
     DrawTextW(mem,status,-1,&sub,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
@@ -195,7 +213,7 @@ static void paint_disk(HWND hwnd) {
         RECT title={x+8,78,W-20,106};
         SetTextColor(mem,wb.text);
         SelectObject(mem,g_df_b);
-        DrawTextW(mem,L"Space used",-1,&title,DT_SINGLELINE);
+        DrawTextW(mem,child_count>128?L"Largest 128 items":L"Space used",-1,&title,DT_SINGLELINE);
         int rows=(H-164)/48;
         if(rows>10) rows=10;
         if(ranking_start>g_tile_cnt-rows) ranking_start=g_tile_cnt-rows;
@@ -208,8 +226,8 @@ static void paint_disk(HWND hwnd) {
                 SetDCBrushColor(mem,wb.panel);
                 FillRect(mem,&ranking[i],GetStockObject(DC_BRUSH));
             }
-            WCHAR name[130]={0}, bytes[40];
-            MultiByteToWideChar(CP_UTF8,0,tile->name,-1,name,130);
+            WCHAR name[260]={0}, bytes[40];
+            MultiByteToWideChar(CP_UTF8,0,tile->name,-1,name,260);
             fmt_gb(tile->bytes,size,sizeof(size)); swprintf(bytes,40,L"%hs",size);
             SelectObject(mem,g_df_s);
             SetTextColor(mem,wb.text);
@@ -227,7 +245,7 @@ static void paint_disk(HWND hwnd) {
     DeleteObject(icons);
     RECT help={18,H-36,W-16,H-6};
     SetTextColor(mem,wb.muted);
-    DrawTextW(mem,L"Open a folder to explore it. Right-click or press Backspace to go up.",-1,&help,DT_SINGLELINE|DT_END_ELLIPSIS);
+    DrawTextW(mem,L"Largest 36 by size   ·   Open a folder to explore   ·   Backspace to go up   ·   F5 to refresh",-1,&help,DT_SINGLELINE|DT_END_ELLIPSIS);
     if(!g_tile_cnt) DrawTextW(mem,L"No data available",-1,&rc,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
     const COLORREF kPal[4] = {
         wb.selection,wb.panel,wb.surface,wb.panel
@@ -237,32 +255,29 @@ static void paint_disk(HWND hwnd) {
     uint64_t rem=0;
     for(int i=0;i<lim;i++) rem+=g_tiles[i].bytes;
     for(int i=0;i<lim;i++) SetRectEmpty(&g_tiles[i].rc);
-    for (int i = 0; i < lim && rw > 2 && rh > 2 && rem > 0; ++i) {
-        int horiz = (rw >= rh);
-        RECT tr;
-        if (horiz) {
-            int tw = (i + 1 == lim) ? rw : (int)((g_tiles[i].bytes * (uint64_t)rw) / rem);
-            if (tw < 2) tw = 2; if (tw > rw) tw = rw;
-            tr = (RECT){ rx, ry, rx + tw - 2, ry + rh - 2 };
-            rx += tw; rw -= tw;
-        } else {
-            int th = (i + 1 == lim) ? rh : (int)((g_tiles[i].bytes * (uint64_t)rh) / rem);
-            if (th < 2) th = 2; if (th > rh) th = rh;
-            tr = (RECT){ rx, ry, rx + rw - 2, ry + th - 2 };
-            ry += th; rh -= th;
-        }
-        g_tiles[i].rc = tr;
-        if (rem > g_tiles[i].bytes) rem -= g_tiles[i].bytes; else rem = 0;
-        HBRUSH tb = CreateSolidBrush(kPal[i & 3]); FillRect(mem, &tr, tb); DeleteObject(tb);
+    layout_tiles(0,lim,(RECT){rx,ry,rx+rw,ry+rh},rem);
+    for(int i=0;i<lim;i++) {
+        RECT tr=g_tiles[i].rc;
+        if(IsRectEmpty(&tr)) continue;
+        HBRUSH tb = CreateSolidBrush(i==selected_tile?wb.selection:kPal[i & 3]); FillRect(mem, &tr, tb); DeleteObject(tb);
         SetDCBrushColor(mem,i==selected_tile?wb.accent:wb.border);
         FrameRect(mem,&tr,GetStockObject(DC_BRUSH));
         if ((tr.right - tr.left) > 54 && (tr.bottom - tr.top) > 26) {
-            char lb[192], sb[32]; fmt_gb(g_tiles[i].bytes, sb, sizeof(sb));
-            snprintf(lb, sizeof(lb), "%s\n%s   ·   %.1f%%", g_tiles[i].name, sb, 100.0*g_tiles[i].bytes/g_tot_bytes);
-            WCHAR wl[192]={0}; MultiByteToWideChar(CP_UTF8,0,lb,-1,wl,192);
-            RECT lr = { tr.left + 6, tr.top + 4, tr.right - 4, tr.bottom - 4 };
-            SelectObject(mem, g_df_s); SetTextColor(mem, wb.text);
-            DrawTextW(mem, wl, -1, &lr, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+            char sb[32]; fmt_gb(g_tiles[i].bytes,sb,sizeof(sb));
+            WCHAR label[260]={0},value[64];
+            MultiByteToWideChar(CP_UTF8,0,g_tiles[i].name,-1,label,260);
+            swprintf(value,64,L"%hs   ·   %.1f%%",sb,100.0*g_tiles[i].bytes/g_tot_bytes);
+            RECT line={tr.left+10,tr.top+7,tr.right-8,tr.bottom-3};
+            int large=tr.right-tr.left>170 && tr.bottom-tr.top>78;
+            SelectObject(mem,large?g_df_b:g_df_s);
+            SetTextColor(mem,wb.text);
+            DrawTextW(mem,label,-1,&line,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+            line.top+=large?29:20;
+            if(line.bottom-line.top>=18) {
+                SelectObject(mem,g_df_s);
+                SetTextColor(mem,i==selected_tile?wb.accent:wb.muted);
+                DrawTextW(mem,value,-1,&line,DT_SINGLELINE|DT_END_ELLIPSIS);
+            }
         }
     }
 
@@ -278,6 +293,7 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ranking_start+=GET_WHEEL_DELTA_WPARAM(wp)>0?-3:3;
             InvalidateRect(hwnd,NULL,FALSE); return 0;
         case WM_KEYDOWN:
+            if(wp==VK_F5) { disk_rescan(g_cur_root); InvalidateRect(hwnd,NULL,FALSE); return 0; }
             if(wp==VK_BACK) return SendMessageW(hwnd,WM_RBUTTONDOWN,0,0);
             if(wp=='C') { request_clean=1; return 0; }
             if(!g_tile_cnt) return 0;
@@ -309,7 +325,7 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_RBUTTONDOWN: {
-            char p[512]; snprintf(p, sizeof(p), "%s", g_cur_root);
+            char p[1024]; snprintf(p, sizeof(p), "%s", g_cur_root);
             size_t L = strlen(p); while (L > 3 && p[L - 1] == '\\') p[--L] = '\0';
             char* sl = strrchr(p, '\\');
             if (sl) { if (sl == p + 2 && p[1] == ':') sl[1] = '\0'; else *sl = '\0'; disk_rescan(p); InvalidateRect(hwnd, NULL, FALSE); }
@@ -327,8 +343,8 @@ static int disk_messages(void);
 int32_t wb_disk_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mode) {
     (void)preview_mode;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
-    char init_d[512] = "C:\\";
-    if (init_u8 && ilen > 0) { size_t n = ilen < 511 ? ilen : 511; memcpy(init_d, init_u8, n); init_d[n] = '\0'; }
+    char init_d[1024] = "C:\\";
+    if (init_u8 && ilen > 0) { size_t n = ilen < 1023 ? ilen : 1023; memcpy(init_d, init_u8, n); init_d[n] = '\0'; }
     disk_rescan(init_d);
 
     HINSTANCE hi = GetModuleHandleW(NULL);

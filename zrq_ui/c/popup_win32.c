@@ -169,10 +169,12 @@ static ReqRichPreview g_rich_prev;
 static RECT   g_cat_rects[5];
 static RECT   g_btn_sort_rc, hidden_button;
 static int include_hidden;
+#include "exclusions.h"
+static SearchExclusions exclusions;
 static ReqVisibility visibility;
 
 static int omit_path(const char *path) {
-    return !include_hidden && req_path_hidden(&visibility,path);
+    return excluded_path(&exclusions,path) || (!include_hidden && req_path_hidden(&visibility,path));
 }
 static RECT   g_btn_prev_rc;
 static RECT   g_btn_gear_rc;
@@ -534,6 +536,7 @@ static void run_live_query(void) {
     size_t len = strlen(p);
     while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) p[--len] = '\0';
 
+    load_exclusions(&exclusions);
     visibility.parent[0]=0;
     g_row_count = 0;
     g_selected = 0;
@@ -738,6 +741,10 @@ static void run_live_query(void) {
         size_t tl = strlen(tok);
         if (tl == 2 && tok[1] == ':' && ((tok[0] >= 'A' && tok[0] <= 'Z') || (tok[0] >= 'a' && tok[0] <= 'z'))) {
             drive = (uint8_t)tok[0];
+        } else if (tl > 5 && _strnicmp(tok, "text:", 5) == 0) {
+            snprintf(content, sizeof(content), "%s", tok + 5);
+        } else if (tl > 2 && tok[0]=='*' && tok[1]=='.') {
+            snprintf(ext, sizeof(ext), "%s", tok + 2);
         } else if (tl > 4 && _strnicmp(tok, "ext:", 4) == 0) {
             const char* e = tok + 4; if (*e == '.') e++;
             snprintf(ext, sizeof(ext), "%s", e);

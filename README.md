@@ -11,7 +11,13 @@ Native desktop utilities for Windows x64 built with [Blood](https://github.com/a
 - Search local apps, settings and indexed files. Ctrl+H includes hidden results until Search closes. No web search.
 - Inspect resource use, process groups and Flight Recorder in Task Manager.
 - Browse folders in tabs, inspect disk usage and try a desktop bar alongside Explorer. Bar clipboard history is off by default. Enable it from Clipboard for the current session.
-- Adjust colors, accents and Bar behavior from WinBlood Personalization.
+- Personalization starts with the Blood palette. Choose Mint for the previous dark palette. Custom and Windows accents carry across presets. Bar is optional, starts at the bottom when explicitly launched and has no sign-in requirement.
+
+## Everyday controls
+
+- **Files** — Click a column to sort, then click again to reverse. Modified appears in wider windows. Use F2 to rename, Ctrl+C/X/V to copy, cut or paste and Alt+Enter for Properties. Ctrl+Tab cycles tabs. Ctrl+Shift+T restores a closed folder. Disk usage opens a map of the active folder. The sidebar follows Windows known folder locations and opens the Windows Recycle Bin.
+- **Disk** — The map shows up to 36 of the largest entries. The list ranks up to 128. Percentages use the total across scanned entries. Reparse points, inaccessible paths and folders deeper than 16 levels are skipped. Press F5 to rescan or Backspace to go up.
+- **Search** — Use `text:needle *.rs` for the existing content and extension filters. To hide file and folder results, create `%LOCALAPPDATA%\WinBlood\search-exclude.txt` in UTF-8 with one drive, path or folder name per line. Examples include `W:`, `D:\Builds` and `node_modules`. The next query picks up changes. Use up to 256 rules in a file of at most 32 KiB. Matching ignores case and respects path boundaries. Exclusions apply even with Include hidden. The index and its counts are unchanged. This display filter does not restrict file access.
 
 ## Installing a nightly
 

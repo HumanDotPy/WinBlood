@@ -5,31 +5,43 @@ namespace wb_core
 
 @derive(std.Json, Eq, Show)
 pub struct ThemeTokens {
-    pub name: str = "RequiemDark"
+    pub name: str = "Blood"
     pub dark_mode: bool = true
     pub follow_windows: bool = false
     pub light_look: str = "RequiemLight"
-    pub dark_look: str = "RequiemDark"
+    pub dark_look: str = "Blood"
     pub corner_radius: u64 = 8
-    pub bar_edge: str = "top" // "bottom" | "top" | "left" | "right"
+    pub bar_edge: str = "bottom"
     pub bar_height_px: u64 = 44
     pub bar_opacity_pct: u64 = 96
     pub bar_centered: bool = false
     pub bar_auto_hide: bool = false
     pub enable_gpu_glass: bool = false // Off by default -> keeps UI RAM 5-10 MiB instead of 130+ MiB!
-    pub bg_rgb: u64 = 0x151515
-    pub surface_rgb: u64 = 0x202020
-    pub surface2_rgb: u64 = 0x2C2C2C
-    pub border_rgb: u64 = 0x454545
-    pub text_rgb: u64 = 0xF4F4F4
-    pub muted_rgb: u64 = 0xBDBDBD
-    pub accent_rgb: u64 = 0x81CEBB // 0x1000000 selects the Windows accent
+    pub bg_rgb: u64 = 0x0D0C0E
+    pub surface_rgb: u64 = 0x181619
+    pub surface2_rgb: u64 = 0x242125
+    pub border_rgb: u64 = 0x443D42
+    pub text_rgb: u64 = 0xFFF8F5
+    pub muted_rgb: u64 = 0xBDB3B6
+    pub accent_rgb: u64 = 0xFF5257 // 0x1000000 selects the Windows accent
     pub ok_rgb: u64 = 0x22C55E
     pub warn_rgb: u64 = 0xF59E0B
     pub err_rgb: u64 = 0xEF4444
 }
 
 pub fn preset_theme(name: str) -> ThemeTokens {
+    if name == "RequiemDark" {
+        return ThemeTokens {
+            name: "RequiemDark",
+            bg_rgb: 0x151515,
+            surface_rgb: 0x202020,
+            surface2_rgb: 0x2C2C2C,
+            border_rgb: 0x454545,
+            text_rgb: 0xF4F4F4,
+            muted_rgb: 0xBDBDBD,
+            accent_rgb: 0x81CEBB
+        }
+    }
     if name == "RequiemLight" {
         return ThemeTokens {
             name: "RequiemLight",
@@ -123,7 +135,8 @@ pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
     let p = preset_theme(name)
     p.light_look = t.light_look.clone()
     p.dark_look = t.dark_look.clone()
-    p.accent_rgb = t.accent_rgb
+    if t.accent_rgb != preset_theme(t.name).accent_rgb { p.accent_rgb = t.accent_rgb }
+    if p.dark_mode { p.dark_look = p.name.clone() } else { p.light_look = p.name.clone() }
     p.bar_edge = t.bar_edge.clone()
     p.bar_height_px = t.bar_height_px
     p.bar_opacity_pct = t.bar_opacity_pct
@@ -136,11 +149,20 @@ pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
 test "personalization preserves independent settings across looks and atomic save" {
     provide { std.sys.MemFs } {
         let t = ThemeTokens { bar_edge: "bottom", bar_auto_hide: true, accent_rgb: 0x1000000 }
-        for name in ["Ruby", "Classic", "Terminal", "RequiemLight", "RequiemDark"] {
+        for name in ["Blood", "Ruby", "Classic", "Terminal", "RequiemLight", "RequiemDark"] {
             let p = change_look(t, name)
             assert p.name == name && p.bar_auto_hide && p.bar_edge == "bottom" && p.accent_rgb == t.accent_rgb
             assert save_theme("/theme.json", p)
             assert load_theme("/theme.json") == p
         }
     }
+}
+
+test "Blood defaults and preset accents follow the selected look" {
+    let t = ThemeTokens {}
+    assert t.name == "Blood" && t.bar_edge == "bottom" && t.accent_rgb == 0xFF5257
+    let mint = change_look(t, "RequiemDark")
+    assert mint.accent_rgb == 0x81CEBB
+    assert change_look(mint, "Blood") == t
+    assert change_look(ThemeTokens { accent_rgb: 0x112233 }, "Ruby").accent_rgb == 0x112233
 }
