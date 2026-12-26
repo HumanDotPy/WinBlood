@@ -41,6 +41,7 @@ static int bar_y, bar_h, bar_hidden;
 static RECT    search_rect, g_rc_start, g_rc_files, g_rc_disk, g_rc_tm, g_rc_clip, g_rc_close;
 static char    g_clips[MAX_CLIP_ENT][256];
 static int     g_clip_cnt = 0;
+static BOOL    g_clip_enabled = FALSE;
 static int     g_ram_pct = 0;
 static char    g_gm_title[64] = "";
 
@@ -144,7 +145,8 @@ static void paint_bar(HWND hwnd) {
     for(int i=0;i<g_win_cnt;i++) SetRectEmpty(&g_wins[i].rc);
     RECT *buttons[]={&g_rc_start,&search_rect,&g_rc_files,&g_rc_disk,&g_rc_tm,&g_rc_clip};
     const WCHAR glyphs[]={0xe71d,0xe721,0xe838,0xeda2,0xe9d9,0xe77f};
-    WCHAR clips[32]; swprintf(clips,32,L"Clipboard  %d",g_clip_cnt);
+    WCHAR clips[32]=L"Clipboard";
+    if(g_clip_enabled) swprintf(clips,32,L"Clipboard  %d",g_clip_cnt);
     const WCHAR *labels[]={L"Start",L"Search",L"Files",L"Disk",L"Task Manager",clips};
     HFONT icons=wb_symbols(16);
     for(int i=0;i<6;i++) {
@@ -203,6 +205,14 @@ static void paint_bar(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
+// Trials must not steal an installed hotkey or create a persistent tray process.
+static void show_companion(BOOL search) {
+    WCHAR config[MAX_PATH];
+    BOOL installed = wb_neighbor(config,L"updates.ini") && GetFileAttributesW(config)!=INVALID_FILE_ATTRIBUTES;
+    launch_sibling_exe(search ? L"zrq-ui.exe" : L"zrq-gov-tray.exe",
+        installed ? L"--show" : (search ? L"--preview" : L"--show --no-tray --instance WinBloodBar"));
+}
+
 static void show_start(HWND hwnd,POINT pt) {
     HMENU menu=CreatePopupMenu();
     const WCHAR *labels[]={L"Search",L"Files",L"Disk and Cleaner",L"Task Manager",L"Wallpaper",L"Personalization",L"Windows taskbar settings",L"Exit WinBlood Bar"};
@@ -214,7 +224,7 @@ static void show_start(HWND hwnd,POINT pt) {
     ClientToScreen(hwnd,&pt);
     UINT id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL);
     DestroyMenu(menu);
-    if(id==1) launch_sibling_exe(L"zrq-ui.exe",L"--preview");
+    if(id==1) show_companion(TRUE);
     if(id==2) launch_sibling_exe(L"wb-files.exe",L"--preview");
     if(id==3) launch_sibling_exe(L"wb-disk.exe",L"--preview");
     if(id==4) launch_sibling_exe(L"zrq-gov-tray.exe",L"--show --no-tray --instance WinBloodBar");
@@ -248,7 +258,13 @@ static LRESULT CALLBACK bar_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             show_start(hwnd,(POINT){(short)LOWORD(lp),(short)HIWORD(lp)});
             return 0;
         case WM_CLIPBOARDUPDATE:
-            if (OpenClipboard(hwnd)) {
+            if (g_clip_enabled && OpenClipboard(hwnd)) {
+                // Honor sensitive clipboard markers, including opt-outs from Windows history.
+                if (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing")) ||
+                    IsClipboardFormatAvailable(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"))) {
+                    CloseClipboard();
+                    return 0;
+                }
                 HANDLE hd = GetClipboardData(CF_UNICODETEXT);
                 if (hd) {
                     const WCHAR* ws = (const WCHAR*)GlobalLock(hd);
@@ -281,15 +297,17 @@ static LRESULT CALLBACK bar_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             if (PtInRect(&g_rc_close, pt)) { DestroyWindow(hwnd); return 0; }
             if(PtInRect(&g_rc_start,pt)) { show_start(hwnd,pt); return 0; }
-            if (PtInRect(&search_rect, pt)) { launch_sibling_exe(L"zrq-ui.exe", L"--preview"); return 0; }
+            if (PtInRect(&search_rect, pt)) { show_companion(TRUE); return 0; }
             if (PtInRect(&g_rc_files, pt)) { launch_sibling_exe(L"wb-files.exe", L""); return 0; }
             if (PtInRect(&g_rc_disk,  pt)) { launch_sibling_exe(L"wb-disk.exe",  L""); return 0; }
-            if (PtInRect(&g_rc_tm,    pt)) { launch_sibling_exe(L"zrq-gov-tray.exe", L"--show --no-tray --instance WinBloodBar"); return 0; }
+            if (PtInRect(&g_rc_tm,    pt)) { show_companion(FALSE); return 0; }
             if (PtInRect(&g_rc_clip,pt)) {
                 char snapshot[12][256];
                 memcpy(snapshot,g_clips,sizeof(snapshot));
                 HMENU hm = CreatePopupMenu();
-                if(!g_clip_cnt) AppendMenuW(hm,MF_GRAYED,0,L"No recent text");
+                AppendMenuW(hm,MF_STRING,101,g_clip_enabled ? L"Stop and clear clipboard history" : L"Remember copied text until Bar closes");
+                if(!g_clip_enabled) AppendMenuW(hm,MF_GRAYED,0,L"Clipboard history is off");
+                else if(!g_clip_cnt) AppendMenuW(hm,MF_GRAYED,0,L"No recent text");
                 else AppendMenuW(hm,MF_STRING,100,L"Clear WinBlood history");
                 for (int i = 0; i < g_clip_cnt && i < 12; ++i) {
                     WCHAR wi[256]={0}; MultiByteToWideChar(CP_UTF8, 0, snapshot[i], -1, wi, 256); wi[95] = L'\0';
@@ -298,6 +316,16 @@ static LRESULT CALLBACK bar_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 POINT sp = pt; ClientToScreen(hwnd, &sp);
                 UINT c = (UINT)TrackPopupMenuEx(hm, TPM_RETURNCMD, sp.x, sp.y, hwnd, NULL);
                 DestroyMenu(hm);
+                if(c==101) {
+                    if(g_clip_enabled) {
+                        g_clip_enabled=FALSE;
+                        RemoveClipboardFormatListener(hwnd);
+                        c=100;
+                    } else {
+                        g_clip_enabled=AddClipboardFormatListener(hwnd);
+                        InvalidateRect(hwnd,NULL,FALSE);
+                    }
+                }
                 if(c==100) { SecureZeroMemory(g_clips,sizeof(g_clips)); g_clip_cnt=0; InvalidateRect(hwnd,NULL,FALSE); }
                 if (c >= 2000 && c < 2012) {
                     WCHAR w[256]={0}; MultiByteToWideChar(CP_UTF8, 0, snapshot[c - 2000], -1, w, 256);
@@ -314,6 +342,7 @@ static LRESULT CALLBACK bar_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     }
                     if(hg) GlobalFree(hg);
                 }
+                SecureZeroMemory(snapshot,sizeof(snapshot));
                 return 0;
             }
             for (int i = 0; i < g_win_cnt; ++i) {
@@ -328,7 +357,7 @@ static LRESULT CALLBACK bar_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint_bar(hwnd); return 0;
-        case WM_DESTROY: wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
+        case WM_DESTROY: if(g_clip_enabled) RemoveClipboardFormatListener(hwnd); wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -364,6 +393,10 @@ int32_t wb_bar_spawn_and_wait_child(uint8_t preview_top, uint32_t* out_exit, siz
 }
 
 int32_t wb_bar_run_overlay(uint8_t preview_top) {
+    // The overlay owns this session mutex until its process exits.
+    HANDLE instance=CreateMutexW(NULL,FALSE,L"Local\\WinBloodBarOverlay");
+    if(!instance) return -1;
+    if(GetLastError()==ERROR_ALREADY_EXISTS) { CloseHandle(instance); return 0; }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
     HINSTANCE hi = GetModuleHandleW(NULL);
     WNDCLASSEXW wc; memset(&wc, 0, sizeof(wc));
@@ -398,7 +431,6 @@ int32_t wb_bar_run_overlay(uint8_t preview_top) {
     g_shell_msg = RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(g_bar_hwnd);
     g_ev_hook = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    AddClipboardFormatListener(g_bar_hwnd);
     refresh_windows_on_event();
     refresh_clock_and_hint();
     SetTimer(g_bar_hwnd, BAR_TIMER_CLOCK, 5000, NULL); // Only clock/RAM every 5s; ZERO window polling!
@@ -407,7 +439,7 @@ int32_t wb_bar_run_overlay(uint8_t preview_top) {
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     KillTimer(g_bar_hwnd, BAR_TIMER_CLOCK);
-    RemoveClipboardFormatListener(g_bar_hwnd);
+    SecureZeroMemory(g_clips,sizeof(g_clips));
     if (g_ev_hook) { UnhookWinEvent(g_ev_hook); g_ev_hook = NULL; }
     DeregisterShellHookWindow(g_bar_hwnd);
     if (g_bf_b) DeleteObject(g_bf_b); if (g_bf_n) DeleteObject(g_bf_n);

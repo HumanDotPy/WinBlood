@@ -10,7 +10,7 @@ Native desktop utilities for Windows x64 built with [Blood](https://github.com/a
 
 - Search local apps, settings and indexed files. Ctrl+H includes hidden results until Search closes. No web search.
 - Inspect resource use, process groups and Flight Recorder in Task Manager.
-- Browse folders in tabs, inspect disk usage and try a desktop bar alongside Explorer.
+- Browse folders in tabs, inspect disk usage and try a desktop bar alongside Explorer. Bar clipboard history is off by default. Enable it from Clipboard for the current session.
 - Adjust colors, accents and Bar behavior from WinBlood Personalization.
 
 ## Installing a nightly
