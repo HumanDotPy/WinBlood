@@ -255,6 +255,27 @@ static void paint_disk(HWND hwnd) {
     uint64_t rem=0;
     for(int i=0;i<lim;i++) rem+=g_tiles[i].bytes;
     for(int i=0;i<lim;i++) SetRectEmpty(&g_tiles[i].rc);
+    // Keep every painted area on the same denominator as its percentage.
+    if(rem<g_tot_bytes) {
+        int shown=(int)(rw*((double)rem/g_tot_bytes)+0.5);
+        RECT other={rx+shown+1,ry+1,rx+rw-1,ry+rh-1};
+        rw=shown;
+        if(!IsRectEmpty(&other)) {
+            SetDCBrushColor(mem,wb.surface);
+            FillRect(mem,&other,GetStockObject(DC_BRUSH));
+            SetDCBrushColor(mem,wb.border);
+            FrameRect(mem,&other,GetStockObject(DC_BRUSH));
+            InflateRect(&other,-9,-8);
+            if(other.right-other.left>46) {
+                WCHAR rest[80];
+                fmt_gb(g_tot_bytes-rem,size,sizeof(size));
+                swprintf(rest,80,L"Other items\n%hs   ·   %.1f%%",size,100.0*(g_tot_bytes-rem)/g_tot_bytes);
+                SelectObject(mem,g_df_s);
+                SetTextColor(mem,wb.muted);
+                DrawTextW(mem,rest,-1,&other,DT_WORDBREAK|DT_END_ELLIPSIS);
+            }
+        }
+    }
     layout_tiles(0,lim,(RECT){rx,ry,rx+rw,ry+rh},rem);
     for(int i=0;i<lim;i++) {
         RECT tr=g_tiles[i].rc;
