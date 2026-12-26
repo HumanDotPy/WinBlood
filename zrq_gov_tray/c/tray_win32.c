@@ -33,6 +33,7 @@
 #define ZRQ_TM_CLASS       L"ZrqTaskManagerWndClassV2"
 #define ZRQ_RUN_CLASS      L"ZrqRunTaskDlgClassV2"
 #define WM_TRAY_ICON       (WM_APP + 1)
+#define WM_TM_ACTIVATE     (WM_APP + 42)
 #define ID_TM_REFRESH      3001
 #define ID_TM_FILTER_EDIT  3002
 
@@ -1681,6 +1682,14 @@ static int hit_process_row(int y) {
 
 static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_TM_ACTIVATE:
+            // Re-enter the same sampling and refresh path as a tray click.
+            if (!g_tm_visible) show_tm_window();
+            else {
+                if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return 0;
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mm = (MINMAXINFO*)lp;
             mm->ptMinTrackSize.x = sc(1080);
@@ -2011,8 +2020,13 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
     if (g_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(g_mutex); g_mutex = NULL;
         if (show_ui) {
-            HWND ex = FindWindowW(ZRQ_TM_CLASS, NULL);
-            if (ex) { ShowWindow(ex, SW_SHOWNORMAL); SetForegroundWindow(ex); }
+            // A trial or named instance can be running alongside the desktop tray.
+            HWND ex = NULL;
+            while ((ex = FindWindowExW(NULL, ex, ZRQ_TM_CLASS, NULL)) != NULL) {
+                if (!GetPropW(ex, wmut)) continue;
+                PostMessageW(ex, WM_TM_ACTIVATE, 0, 0);
+                break;
+            }
         }
         return 1;
     }
@@ -2049,6 +2063,7 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
         NULL, NULL, hinst, NULL
     );
     if (g_tm_hwnd) {
+        SetPropW(g_tm_hwnd, wmut, (HANDLE)1);
         g_dpi = (int)GetDpiForWindow(g_tm_hwnd); if (g_dpi < 96) g_dpi = 96;
         BOOL dark = wb.dark; DWORD corner = DWMWCP_ROUND;
         DwmSetWindowAttribute(g_tm_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
