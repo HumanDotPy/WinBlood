@@ -34,3 +34,25 @@ blood check
 ~~~
 
 Local builds go to **artifacts/** and have no release feed. The public nightly channel uses a separate build flag. Wallpaper and Arcade are separate projects.
+
+## Release process
+
+A push to main or a pull request builds the public workspace. On main, the hosted Windows runner exercises installation, service ownership, repair and uninstall. At 07:23 UTC each day, the [nightly workflow](https://github.com/HumanDotPy/WinBlood/actions/workflows/nightly.yml) checks for an untagged main revision. Use **Run workflow** on main to publish on demand. If main advances during a build, dispatch the current revision or wait for the next scheduled run.
+
+Nightlies use **0.3.N**, where N is the workflow run number. Skipped numbers are expected. Only a successful main-branch manual or scheduled build passes its MSI and checksum to the release job. That job has the release permission and publishes a GitHub prerelease tagged **nightly-v0.3.N**. A rerun must never replace a published tag. Dispatch a new run for a new version.
+
+### Stable releases
+
+Stable builds are a separate manual operation on a trusted Windows signing host. Never put signing material in a pull request, build log, repository or public runner. Before promoting a release, review the revision, test rollback and upgrades in a VM, validate notices and verify service removal. Choose a higher three-field MSI version than every previous release on either channel. Advance the nightly version series before it next ships.
+
+~~~powershell
+# Run from a clean checkout of the reviewed main revision.
+$version = Read-Host 'New stable version'
+$thumbprint = Read-Host 'Code-signing certificate thumbprint'
+./scripts/build-winblood-msi.ps1 -Release -Channel Stable -Version $version -Certificate $thumbprint
+$msi = "artifacts/WinBlood-$version-Stable-release/WinBlood-$version-Stable-x64.msi"
+if ((Get-AuthenticodeSignature $msi).Status -ne 'Valid') { throw 'Missing publisher signature' }
+gh release create "v$version" $msi "$msi.sha256" --repo HumanDotPy/WinBlood --target (git rev-parse HEAD) --title "WinBlood $version" --draft --generate-notes
+~~~
+
+Review the draft and verify both assets before making it the latest stable release. Stable checks use GitHub's latest release. Nightly checks inspect prereleases. Link a website download to the published asset or mirror its exact bytes and SHA-256 file.

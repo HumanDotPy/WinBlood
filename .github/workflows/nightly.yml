@@ -99,6 +99,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [[ "$GITHUB_SHA" != "$head" ]]; then
+            echo "::notice::Main advanced during the build. Skipping this stale revision."
+            echo "Skipped publication because main advanced. Dispatch the current revision or wait for the next scheduled run." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           version="0.3.$GITHUB_RUN_NUMBER"
           file="WinBlood-$version-Nightly-x64-UNSIGNED.msi"
           cd "package/WinBlood-$version-Nightly-prerelease"
