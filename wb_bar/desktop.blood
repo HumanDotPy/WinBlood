@@ -132,8 +132,7 @@ priv fn read_pins(path: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 priv fn change_pins(path: str, pins: Vec<str>) -> Vec<str> needs { Desktop, std.sys.Fs } {
-    let bytes = std.bytes.Bytes.with_capacity(4096)
-    for _ in 0..4096 { bytes.push_byte(0) }
+    let bytes = std.bytes.Bytes.zeroed(4096)
     let n = Desktop.selected_path(mut bytes.slice_mut(0, 4096))
     let key = std.text.from_utf8_slice(bytes.view_of()[0..std.num.min(n, 4096)]) catch {
         std.Malformed { .. } => return pins.clone()
@@ -187,8 +186,7 @@ test "clipboard session keeps eight pins and sixteen recent copies" {
 }
 
 priv fn remember_copy(mut history: ClipboardHistory) needs { Desktop } {
-    let bytes = std.bytes.Bytes.with_capacity(8192)
-    for _ in 0..8192 { bytes.push_byte(0) }
+    let bytes = std.bytes.Bytes.zeroed(8192)
     let n = Desktop.clip_read(mut bytes.slice_mut(0, 8192))
     if n == 0 || n > 8192 { return }
     let text = std.text.from_utf8_slice(bytes.view_of()[0..n]) catch {

@@ -151,8 +151,7 @@ pub service SysProbe {
 }
 
 priv fn read_c_name(is_handle: bool) -> str needs { WinProbe } {
-    let b = std.bytes.Bytes.with_capacity(128)
-    for _ in 0..128u64 { b.push_byte(0) }
+    let b = std.bytes.Bytes.zeroed(128)
     let n = if is_handle {
         WinProbe.top_handle_name(mut b.slice_mut(0, 128))
     } else {
@@ -542,8 +541,7 @@ priv fn run_once(opts: RunOpts) -> u8 needs { SysProbe, std.sys.Stdio } fails { 
 }
 
 priv fn read_json_buf(cap: u64, kind: u32, max_procs: u32) -> str needs { WinProbe } {
-    let b = std.bytes.Bytes.with_capacity(cap)
-    for _ in 0..cap { b.push_byte(0) }
+    let b = std.bytes.Bytes.zeroed(cap)
     let n = if kind == 0 {
         WinProbe.full_json(mut b.slice_mut(0, cap), max_procs)
     } else if kind == 1 {
