@@ -82,10 +82,16 @@ jobs:
           if($LASTEXITCODE){throw 'Wheel test compilation failed'}
           ./.blood/test-wheel.exe
           if($LASTEXITCODE){throw 'Wheel tests failed'}
-          clang scripts/test-audio.c -o .blood/test-audio.exe -Xlinker user32.lib -Xlinker ole32.lib
+          clang scripts/test-audio.c -o .blood/test-audio.exe -Xlinker user32.lib -Xlinker ole32.lib -Xlinker runtimeobject.lib
           if($LASTEXITCODE){throw 'Audio test build failed'}
           ./.blood/test-audio.exe
           if($LASTEXITCODE){throw 'Audio readback failed'}
+          foreach($fixture in 'display','rollback'){
+            clang "scripts/test-$fixture.c" -o ".blood/test-$fixture.exe" -Xlinker user32.lib -Xlinker advapi32.lib
+            if($LASTEXITCODE){throw "$fixture fixture build failed"}
+            & "./.blood/test-$fixture.exe"
+            if($LASTEXITCODE){throw "$fixture fixture failed"}
+          }
           clang scripts/test-telemetry.c -o .blood/test-telemetry.exe
           if($LASTEXITCODE){throw 'Telemetry fixture compilation failed'}
           ./.blood/test-telemetry.exe

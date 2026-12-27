@@ -19,14 +19,18 @@ static inline void wb_settings_notice(void) {
     if(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,name,sizeof(name),&bytes)&&!_wcsicmp(name,L"Default")) return;
     MessageBoxW(NULL,L"Windows Settings may appear on the Windows desktop. Press Ctrl+Alt+Backspace to check there.",L"Windows Settings",MB_ICONINFORMATION);
 }
-static inline int wb_fit_dpi(HWND h,int dpi,int minw,int minh,int height) {
-    MONITORINFO mi={sizeof(mi)};
-    if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi)) return dpi;
-    int w=mi.rcWork.right-mi.rcWork.left,b=mi.rcWork.bottom-mi.rcWork.top;
+static inline int wb_layout_dpi(int w,int b,int dpi,int minw,int minh) {
     int fit=w*96/minw;
     if(fit>b*96/minh) fit=b*96/minh;
     if(dpi>fit) dpi=fit;
     if(dpi<48) dpi=48;
+    return dpi;
+}
+static inline int wb_fit_dpi(HWND h,int dpi,int minw,int minh,int height) {
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi)) return dpi;
+    int w=mi.rcWork.right-mi.rcWork.left,b=mi.rcWork.bottom-mi.rcWork.top;
+    dpi=wb_layout_dpi(w,b,dpi,minw,minh);
     if(height) {
         int x=MulDiv(1120,dpi,96),y=MulDiv(height,dpi,96);
         if(x>w)x=w;

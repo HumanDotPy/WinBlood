@@ -368,10 +368,55 @@ static void load_startup_lazy(void) {
     }
 }
 
+// Keep the public service name with the process identity. Only refresh SCM
+// metadata for the visible process view and never open individual services.
+static void service_names(void) {
+    static struct { DWORD pid;uint64_t created;char label[80]; } cache[512];
+    static int used;
+    static ULONGLONG next;
+    if(!g_tm_visible) return;
+    if(GetTickCount64()>=next) {
+        next=GetTickCount64()+30000;
+        used=0;
+        SC_HANDLE scm=OpenSCManagerW(NULL,NULL,SC_MANAGER_ENUMERATE_SERVICE);
+        if(!scm) return;
+        DWORD need=0,count=0,resume=0;
+        BYTE *buf=malloc(256*1024);
+        if(buf&&EnumServicesStatusExW(scm,SC_ENUM_PROCESS_INFO,SERVICE_WIN32,SERVICE_ACTIVE,buf,256*1024,&need,&count,&resume,NULL)) {
+            ENUM_SERVICE_STATUS_PROCESSW *rows=(void*)buf;
+            for(DWORD i=0;i<count;i++) {
+                DWORD pid=rows[i].ServiceStatusProcess.dwProcessId;
+                if(!pid) continue;
+                int j=0;
+                while(j<g_proc_cnt&&g_procs[j].pid!=pid) j++;
+                if(j==g_proc_cnt||_stricmp(g_procs[j].name,"svchost.exe")) continue;
+                int k=0;
+                while(k<used&&cache[k].pid!=pid) k++;
+                if(k==ARRAYSIZE(cache)) continue;
+                if(k==used) {
+                    cache[k].pid=pid;cache[k].created=g_procs[j].create_time;
+                    cache[k].label[0]=0;used++;
+                }
+                char label[80];
+                if(!WideCharToMultiByte(CP_UTF8,0,rows[i].lpServiceName,-1,label,80,NULL,NULL)) continue;
+                size_t len=strlen(cache[k].label);
+                if(len+strlen(label)+3<=80) snprintf(cache[k].label+len,80-len,"%s%s",len?", ":"",label);
+            }
+        }
+        free(buf);
+        CloseServiceHandle(scm);
+    }
+    for(int j=0;j<g_proc_cnt;j++) if(!_stricmp(g_procs[j].name,"svchost.exe"))
+        for(int k=0;k<used;k++) if(cache[k].pid==g_procs[j].pid&&cache[k].created==g_procs[j].create_time) {
+            snprintf(g_procs[j].services,sizeof(g_procs[j].services),"%s",cache[k].label);break;
+        }
+}
+
 static void tm_sample_now(void) {
     zrq_probe_capture_full_ex(&g_frame, g_procs, ZRQ_MAX_PROCS, ZRQ_CAP_ALL);
     g_proc_cnt = (int)g_frame.proc_count_actual;
 
+    service_names();
     uint16_t cpu_v = (uint16_t)(g_frame.cpu_total_permille > 1000 ? 1000 : g_frame.cpu_total_permille);
     uint64_t ram_u = g_frame.sys.ram_total_mb >= g_frame.sys.ram_avail_mb ? (g_frame.sys.ram_total_mb - g_frame.sys.ram_avail_mb) : 0;
     uint16_t mem_v = (uint16_t)(g_frame.sys.ram_total_mb > 0 ? (ram_u * 1000ULL) / g_frame.sys.ram_total_mb : 0);
@@ -1393,6 +1438,7 @@ static void paint_tm(HWND hwnd) {
         char c_hdr[96], c_cur[32];
         snprintf(c_hdr, sizeof(c_hdr), "CPU: %u.%u%% (%u logical cores)", g_frame.cpu_total_permille / 10, g_frame.cpu_total_permille % 10, g_frame.core_count);
         snprintf(c_cur, sizeof(c_cur), "Now: %u.%u%%", g_frame.cpu_total_permille / 10, g_frame.cpu_total_permille % 10);
+        if(!g_frame.core_count) { strcpy(c_hdr,"CPU unavailable");strcpy(c_cur,"n/a"); }
         draw_txt(mem, g_f_hdr, wb.accent, lx + sc(12), body_top + sc(8), col_w - sc(24), sc(22), c_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT sp1 = { lx + sc(12), body_top + sc(34), lx + col_w - sc(12), body_top + sc(114) };
         draw_sparkline_axes(mem, sp1, g_hist_cpu, 1000, wb.accent, "100%", c_cur);
@@ -1467,7 +1513,8 @@ static void paint_tm(HWND hwnd) {
             tm_fmt_bps_mbs(g_frame.etw_disk_w_bps, dw_s, sizeof(dw_s));
             tm_fmt_bps_mbs(g_frame.etw_disk_paging_bps, dp_s, sizeof(dp_s));
             tm_fmt_bps_mbs(g_frame.etw_disk_unk_bps + g_frame.etw_disk_exited_bps, du_s, sizeof(du_s));
-            snprintf(rec, sizeof(rec), "ETW PhysDisk: R %s · W %s · Paging %s · Unk/Exit %s | Lost: %llu",
+            if(!(g_frame.etw_providers&1)) strcpy(rec,"ETW physical disk unavailable");
+            else snprintf(rec, sizeof(rec), "ETW PhysDisk: R %s · W %s · Paging %s · Unk/Exit %s | Lost: %llu",
                 dr_s, dw_s, dp_s, du_s, (unsigned long long)g_frame.etw_events_lost);
             draw_txt(mem, g_f_small, g_frame.etw_events_lost > 0 ? wb.error : wb.warn,
                 lx + sc(12), r2y + r2h - sc(20), col_w - sc(24), sc(18), rec, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1516,7 +1563,8 @@ static void paint_tm(HWND hwnd) {
         snprintf(nl, sizeof(nl), "NIC Live: RX %s · TX %s (%u%% link) | TCP Estab: %llu | Retrans: %u.%u/s (%llu boot)",
             rx_s, tx_s, (g_frame.net_util_permille + 5) / 10, (unsigned long long)g_frame.sys.tcp_curr_estab,
             g_frame.tcp_retrans_ps_x10 / 10, g_frame.tcp_retrans_ps_x10 % 10, (unsigned long long)g_frame.sys.tcp_retrans_segs);
-        snprintf(nl2, sizeof(nl2), "ETW Net: Ext TX %s · RX %s | Loopback %s | %llu ev/s · Lost %llu",
+        if(!(g_frame.etw_providers&2)) strcpy(nl2,"ETW network unavailable");
+        else snprintf(nl2, sizeof(nl2), "ETW Net: Ext TX %s · RX %s | Loopback %s | %llu ev/s · Lost %llu",
             etx_s, erx_s, elo_s, (unsigned long long)g_frame.etw_events_ps, (unsigned long long)g_frame.etw_events_lost);
         draw_txt(mem, g_f_small, wb.accent, rx + sc(12), r2y + r2h - sc(38), col_w - sc(24), sc(18), nl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         draw_txt(mem, g_f_small, wb.muted, rx + sc(12), r2y + r2h - sc(20), col_w - sc(24), sc(18), nl2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);

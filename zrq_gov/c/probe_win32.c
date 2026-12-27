@@ -10,6 +10,7 @@
 #include <iphlpapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include "processor_groups.h"
 #include <sddl.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -173,6 +174,7 @@ static PDH_HCOUNTER g_pdh_disk_sec = NULL;
 static PDH_HCOUNTER g_pdh_disk_q = NULL;
 static PDH_HCOUNTER g_pdh_disk_r = NULL;
 static PDH_HCOUNTER g_pdh_disk_w = NULL;
+static PDH_HCOUNTER group_processors;
 static int g_pdh_ready = 0;
 
 static uint8_t* g_pdh_arr_buf = NULL;
@@ -213,6 +215,8 @@ static void ensure_pdh(void) {
     PdhAddEnglishCounterA(g_pdh_q, "\\PhysicalDisk(*)\\Current Disk Queue Length", 0, &g_pdh_disk_q);
     PdhAddEnglishCounterA(g_pdh_q, "\\PhysicalDisk(*)\\Disk Read Bytes/sec", 0, &g_pdh_disk_r);
     PdhAddEnglishCounterA(g_pdh_q, "\\PhysicalDisk(*)\\Disk Write Bytes/sec", 0, &g_pdh_disk_w);
+    if(GetActiveProcessorGroupCount()>1)
+        PdhAddEnglishCounterA(g_pdh_q,"\\Processor Information(*)\\% Processor Time",0,&group_processors);
     PdhCollectQueryData(g_pdh_q);
 }
 
@@ -220,6 +224,11 @@ static void collect_pdh_metrics(ZrqFullFrame* f) {
     ensure_pdh();
     if (!g_pdh_q) return;
     if (PdhCollectQueryData(g_pdh_q) != ERROR_SUCCESS) return;
+    if(group_processors) {
+        DWORD count=0;
+        PDH_FMT_COUNTERVALUE_ITEM_A *values=pdh_fetch_array(group_processors,PDH_FMT_DOUBLE,&count);
+        fold_processors(f,values,count,GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    }
 
     PDH_FMT_COUNTERVALUE cv;
     if (g_pdh_page_reads && PdhGetFormattedCounterValue(g_pdh_page_reads, PDH_FMT_DOUBLE, NULL, &cv) == ERROR_SUCCESS && cv.CStatus == ERROR_SUCCESS) {
@@ -867,7 +876,7 @@ static const char* find_win_title_for_pid(uint32_t pid) {
 // ============================================================================
 
 typedef struct { int64_t idle; int64_t kernel; int64_t user; } CoreTimes;
-static CoreTimes g_prev_cores[ZRQ_MAX_CORES];
+static CoreTimes g_prev_cores[64];
 static uint32_t  g_prev_core_cnt = 0;
 static uint64_t  g_prev_net_rx = 0;
 static uint64_t  g_prev_net_tx = 0;
@@ -998,11 +1007,14 @@ static void check_pagefiles(uint64_t* on_c, uint64_t* on_d) {
 }
 
 static void collect_per_core_cpu(ZrqFullFrame* f) {
-    SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION sppi[ZRQ_MAX_CORES];
+    // Use the existing PDH query for multi-group machines. A partial group
+    // would understate system pressure when another group is saturated.
+    if(GetActiveProcessorGroupCount()>1) return;
+    SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION sppi[64];
     ULONG ret_len = 0;
     if (NtQuerySystemInformation(SystemProcessorPerformanceInformation, sppi, sizeof(sppi), &ret_len) != 0) return;
     uint32_t cnt = (uint32_t)(ret_len / sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION));
-    if (cnt > ZRQ_MAX_CORES) cnt = ZRQ_MAX_CORES;
+    if (cnt > 64) return;
     f->core_count = cnt;
 
     uint64_t sum_busy = 0, sum_tot = 0;
@@ -1341,7 +1353,6 @@ int32_t zrq_probe_capture_full_ex(ZrqFullFrame* frame_out, ZrqProcInfo* procs_ou
     snprintf(g_top_commit_name, sizeof(g_top_commit_name), "none");
     uint32_t cores=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if(!cores) cores=frame_out->core_count;
-    if(!cores) cores=1;
     uint64_t cpu_denom = dt_ms > 0 ? (dt_ms * 10000ULL * (uint64_t)cores) : 0;
     g_proc_gen++;
 

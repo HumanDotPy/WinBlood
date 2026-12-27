@@ -19,7 +19,7 @@ Native desktop utilities for Windows 10 x64 (build 19041 or newer) and Windows 1
 
 **WinBlood Desktop Trial** (`wb-bar.exe --desktop`) opens a separate Windows desktop with a bottom taskbar on each display. Explorer stays on the original desktop. Neither the trial nor the older optional Bar changes sign-in. The [parity matrix](PARITY.md) lists open gaps and validation requirements.
 
-In the standalone trial, **Ctrl+Alt+Backspace** exits the trial. You can also select Return to Windows in Start, use the gear menu, or run `wb-bar.exe --return` from another process in the same Windows session. The guardian requires the return chord and a responsive host before switching. If startup fails, Windows remains active. It retries a failed host up to three times.
+In the standalone trial, **Ctrl+Alt+Backspace** exits the trial. You can also select Return to Windows in Start, use the gear menu, or run `wb-bar.exe --return` from another process in the same Windows session. If the guardian has exited while the trial is active, run `wb-bar.exe --return` again after unlocking to return directly from WinBloodTrial. The guardian requires the return chord and a responsive host before switching. If startup fails, Windows remains active. It retries a failed host up to three times.
 
 Save work and close trial apps before leaving. The trial does not terminate user apps. Reopen the trial to reach apps that remain on that desktop. The two desktops share a user account, files, settings and clipboard. Some single-instance apps, Windows Settings pages and packaged apps may activate on the original desktop. Use a disposable VM for logon and recovery testing.
 
@@ -40,7 +40,7 @@ WinBlood scrolls one row per wheel notch in Start, Files, Search, Task Manager a
 
 Click a desktop icon and use the arrow keys, Enter or Alt+Enter. Drag a shortcut onto a free cell on any display or swap two items. This changes the WinBlood layout only. Right-click for Open and Properties. F5 refreshes the desktop. A borderless fullscreen app can cover its monitor’s bar. Resizable maximized windows are fitted above the bar without changing Windows’ global work area.
 
-The gear menu controls master volume, default playback and recording devices for all roles, per-session app volume across active outputs, and microphone level and mute on the default multimedia input. These apply across Windows. Quiet mode suppresses WinBlood notification banners for this session. The latest eight tray messages remain in Notifications until cleared or the host exits. Click a banner to activate its app, or use the close button to dismiss it.
+The gear menu controls master volume, default playback and recording devices for all roles, per-session app volume across active outputs, and microphone level and mute on the default multimedia input. Under App volumes, choose a session and use Output for this app to change its playback device or follow the Windows default again. Windows can retain this preference after the app restarts. Audio and display changes apply across desktops. Quiet mode suppresses WinBlood notification banners for this session. The latest eight tray messages remain in Notifications until cleared or the host exits. Click a banner to activate its app, or use the close button to dismiss it.
 
 Search Start for Lock this PC, Sign out, Restart this PC or Shut down. Each opens a confirmation menu. These actions affect the entire Windows session. To leave just WinBlood, choose Return to Windows.
 

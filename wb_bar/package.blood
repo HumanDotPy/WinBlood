@@ -22,7 +22,7 @@ Package {
         windows: Link {
             c_sources: ["c/bar_win32.c", "c/session.c", "c/audio.c", "c/desktop.c"]
             c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
-            libs: ["kernel32", "user32", "gdi32", "dwmapi", "shell32", "psapi", "ole32", "comctl32"]
+            libs: ["kernel32", "user32", "gdi32", "dwmapi", "shell32", "psapi", "ole32", "comctl32", "runtimeobject"]
         }
     }
 }

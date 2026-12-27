@@ -38,9 +38,20 @@ static HANDLE handshake(DWORD pid,BOOL create) {
     return create?CreateEventW(NULL,FALSE,FALSE,key):OpenEventW(EVENT_MODIFY_STATE,FALSE,key);
 }
 
+// A timed-out guardian can be gone when the user unlocks. Recovery must
+// still be possible from a surviving trial application or Task Manager.
+static int return_from_trial(void) {
+    if(!active(L"WinBloodTrial")) return 0;
+    HDESK d=OpenDesktopW(L"Default",0,FALSE,DESKTOP_SWITCHDESKTOP);
+    if(!d) return 0;
+    int ok=active(L"WinBloodTrial")&&SwitchDesktop(d);
+    CloseDesktop(d);
+    return ok;
+}
+
 int32_t wb_bar_back(void) {
     HANDLE h=OpenEventW(EVENT_MODIFY_STATE,FALSE,stop_name);
-    if(!h) return -1;
+    if(!h) return return_from_trial()?0:-1;
     BOOL ok=SetEvent(h);
     CloseHandle(h);
     return ok?0:-1;
@@ -140,18 +151,21 @@ static BOOL CALLBACK find_control(HWND h,LPARAM data) {
     return TRUE;
 }
 
+static ULONGLONG rollback_deadline;
 static int rollback(void) {
     if(!visible) return 1;
     // Do not steal focus from the lock screen, UAC, or another desktop.
-    ULONGLONG end=GetTickCount64()+30000;
+    // Park, supervisor cleanup and session close share one bounded attempt.
+    if(!rollback_deadline) rollback_deadline=GetTickCount64()+30000;
     while(!active(L"Default")) {
         if(active(name)&&SwitchDesktop(home)) break;
-        if(GetTickCount64()>=end) { SetLastError(ERROR_TIMEOUT);return 0; }
+        if(GetTickCount64()>=rollback_deadline) { SetLastError(ERROR_TIMEOUT);return 0; }
         if(WaitForSingleObject(leave,250)==WAIT_OBJECT_0) {
             if(!active(name)&&!active(L"Default")) { SetLastError(ERROR_CANCELLED);return 0; }
             Sleep(100);
         }
     }
+    rollback_deadline=0;
     visible=0;
     return 1;
 }
@@ -300,10 +314,7 @@ int wb_ready(DWORD parent) {
 
 HANDLE wb_guard_handle(void) { return supervisor; }
 void wb_detach(void) {
-    if(interactive&&active(L"WinBloodTrial")) {
-        HDESK d=OpenDesktopW(L"Default",0,FALSE,DESKTOP_SWITCHDESKTOP);
-        if(d) { SwitchDesktop(d); CloseDesktop(d); }
-    }
+    if(interactive) return_from_trial();
     if(primary_mode()&&WaitForSingleObject(supervisor,0)==WAIT_OBJECT_0) handoff();
     CloseHandle(supervisor);
 }

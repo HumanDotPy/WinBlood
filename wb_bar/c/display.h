@@ -42,12 +42,12 @@ done:
     DestroyWindow(box);
     return keep;
 }
-static int display_apply(PCWSTR device,DEVMODEW *before,DEVMODEW *next) {
+static int display_apply(PCWSTR device,DEVMODEW *before,DEVMODEW *next,int (*confirm)(void)) {
     next->dmFields=DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY|DM_BITSPERPEL;
     if(!matches_current(device,before)||ChangeDisplaySettingsExW(device,next,NULL,CDS_TEST,NULL)!=DISP_CHANGE_SUCCESSFUL||
        ChangeDisplaySettingsExW(device,next,NULL,CDS_FULLSCREEN,NULL)!=DISP_CHANGE_SUCCESSFUL) return 1;
     int valid=matches_current(device,next);
-    int keep=valid&&keep_display();
+    int keep=valid&&confirm();
     if(keep&&matches_current(device,next)&&ChangeDisplaySettingsExW(device,next,NULL,CDS_UPDATEREGISTRY,NULL)==DISP_CHANGE_SUCCESSFUL&&matches_current(device,next)) return 0;
     before->dmFields=next->dmFields;
     if(ChangeDisplaySettingsExW(device,before,NULL,0,NULL)!=DISP_CHANGE_SUCCESSFUL||!matches_current(device,before)) return 2;
@@ -65,7 +65,12 @@ int32_t wb_bar_display_modes(uint8_t probe) {
     for(int i=0;count<16&&EnumDisplayDevicesW(NULL,i,&dev,0);i++) {
         if(!(dev.StateFlags&DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
         wcscpy(names[count],dev.DeviceName);
-        AppendMenuW(menu,MF_STRING,++count,dev.DeviceName);
+        DEVMODEW current={.dmSize=sizeof(current)};
+        WCHAR label[200];
+        if(!EnumDisplaySettingsW(dev.DeviceName,ENUM_CURRENT_SETTINGS,&current)) continue;
+        swprintf(label,ARRAYSIZE(label),L"%ls  ·  %lu × %lu  ·  %lu Hz%ls",dev.DeviceName,current.dmPelsWidth,current.dmPelsHeight,
+            current.dmDisplayFrequency,dev.StateFlags&DISPLAY_DEVICE_PRIMARY_DEVICE?L"  ·  Primary":L"");
+        AppendMenuW(menu,MF_STRING,++count,label);
     }
     if(!probe) SetForegroundWindow(owner);
     int choice=probe?1:TrackPopupMenu(menu,TPM_RETURNCMD,p.x,p.y,0,owner,NULL);
@@ -90,7 +95,7 @@ int32_t wb_bar_display_modes(uint8_t probe) {
         DestroyMenu(menu);
         if(pick>0&&pick<=n) {
             if(!EnumDisplaySettingsW(device,ids[pick-1],&mode)) rc=1;
-            else if(!same_mode(&mode,&before)) rc=display_apply(device,&before,&mode);
+            else if(!same_mode(&mode,&before)) rc=display_apply(device,&before,&mode,keep_display);
         }
     } else if(!count) rc=1;
     if(rc&&!probe) MessageBoxW(NULL,rc==2?L"Could not restore the previous mode. Check Windows display settings.":L"Display mode unavailable or could not be saved.",L"WinBlood Display",MB_ICONWARNING);

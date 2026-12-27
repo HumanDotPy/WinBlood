@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define ZRQ_MAX_CORES      64
+#define ZRQ_MAX_CORES      1024
 #define ZRQ_MAX_DISKS      16
 #define ZRQ_MAX_PROCS      1024
 #define ZRQ_MAX_GPUS       8
@@ -145,6 +145,7 @@ typedef struct {
     uint64_t gpu_shared_bytes;   // Shared GPU memory (WDDM GPU Process Memory)
     uint64_t create_time;        // Exact 64-bit kernel CreateTime (for anti-PID-reuse verification!)
     char     name[64];           // Raw process image name (e.g. "Antigravity.exe")
+    char     services[80];
     char     app_name[80];       // Clean consumer friendly name (PE FileDescription / curated fallback)
     char     win_title[96];      // Visible top-level window title if ZRQ_PFLAG_HAS_WINDOW
     char     gpu_eng_name[20];   // Dominant engine label (e.g. "3D", "Copy", "VideoDecode")

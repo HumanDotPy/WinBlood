@@ -45,7 +45,7 @@ done:
 static const GUID manager_iid={0x77aa99a0,0x1bd6,0x484f,{0x8b,0xc7,0x2c,0x65,0x4c,0x9a,0x9b,0x6f}};
 static const GUID session_iid={0xbfb7ff88,0x7239,0x4fc9,{0x8f,0xa2,0x07,0xc9,0x50,0xbe,0x9c,0x6d}};
 static const GUID simple_iid={0x87ce5498,0x68d6,0x44e5,{0x92,0x15,0x6d,0xa4,0x7e,0xf8,0x83,0xd8}};
-static int append_sessions(IMMDevice *device,ISimpleAudioVolume **levels,HMENU menu,int used,int limit) {
+static int append_sessions(IMMDevice *device,ISimpleAudioVolume **levels,HANDLE *processes,HMENU menu,int used,int limit) {
     IAudioSessionManager2 *manager=NULL;
     IAudioSessionEnumerator *sessions=NULL;
     int count=0;
@@ -53,6 +53,7 @@ static int append_sessions(IMMDevice *device,ISimpleAudioVolume **levels,HMENU m
        FAILED(IAudioSessionManager2_GetSessionEnumerator(manager,&sessions))||
        FAILED(IAudioSessionEnumerator_GetCount(sessions,&count))) goto done;
     for(int i=0;i<count&&used<limit;i++) {
+        HANDLE process=NULL;
         IAudioSessionControl *session=NULL;
         IAudioSessionControl2 *details=NULL;
         ISimpleAudioVolume *volume=NULL;
@@ -67,22 +68,24 @@ static int append_sessions(IMMDevice *device,ISimpleAudioVolume **levels,HMENU m
            FAILED(IAudioSessionControl_QueryInterface(session,&simple_iid,(void**)&volume))||
            FAILED(ISimpleAudioVolume_GetMasterVolume(volume,&amount))||
            FAILED(ISimpleAudioVolume_GetMute(volume,&muted))) goto next;
-        HANDLE process=pid?OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid):NULL;
+        process=pid?OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid):NULL;
         DWORD len=MAX_PATH;
         if(process&&QueryFullProcessImageNameW(process,0,path,&len)) {
             WCHAR *sep=wcsrchr(path,L'\\'); if(sep) name=sep+1;
         } else if(pid) swprintf(path,MAX_PATH,L"Process %lu",pid);
         else name=L"System sounds";
-        if(process) CloseHandle(process);
         swprintf(label,360,L"%ls    %d%%%ls",name,(int)(amount*100+.5f),muted?L"   Muted":L"");
         HMENU sub=CreatePopupMenu();
         if(!sub) goto next;
-        AppendMenuW(sub,MF_STRING,1+used*3,muted?L"Unmute":L"Mute");
-        AppendMenuW(sub,MF_STRING,2+used*3,L"Volume down  −5%");
-        AppendMenuW(sub,MF_STRING,3+used*3,L"Volume up  +5%");
+        AppendMenuW(sub,MF_STRING,1+used*4,muted?L"Unmute":L"Mute");
+        AppendMenuW(sub,MF_STRING,2+used*4,L"Volume down  −5%");
+        AppendMenuW(sub,MF_STRING,3+used*4,L"Volume up  +5%");
+        if(pid) AppendMenuW(sub,MF_STRING|(process?0:MF_GRAYED),4+used*4,L"Output for this app…");
         if(!AppendMenuW(menu,MF_POPUP,(UINT_PTR)sub,label)) { DestroyMenu(sub); goto next; }
+        processes[used]=process;process=NULL;
         levels[used++]=volume; volume=NULL;
 next:
+        if(process) CloseHandle(process);
         if(volume) ISimpleAudioVolume_Release(volume);
         if(details) IAudioSessionControl2_Release(details);
         IAudioSessionControl_Release(session);
@@ -104,7 +107,7 @@ static void device_name(IMMDevice *device,WCHAR *name) {
         IPropertyStore_Release(store);
     }
 }
-static int session_list(ISimpleAudioVolume **levels,HMENU menu,int limit) {
+static int session_list(ISimpleAudioVolume **levels,HANDLE *processes,HMENU menu,int limit) {
     IMMDeviceEnumerator *e=NULL;
     IMMDeviceCollection *list=NULL;
     UINT count=0;
@@ -117,7 +120,7 @@ static int session_list(ISimpleAudioVolume **levels,HMENU menu,int limit) {
                 if(FAILED(IMMDeviceCollection_Item(list,i,&d))) continue;
                 WCHAR name[256];device_name(d,name);
                 int start=used;
-                used=append_sessions(d,levels,menu,used,limit);
+                used=append_sessions(d,levels,processes,menu,used,limit);
                 if(used>start) InsertMenuW(menu,GetMenuItemCount(menu)-(used-start),MF_BYPOSITION|MF_GRAYED,0,name);
                 IMMDevice_Release(d);
             }
@@ -194,17 +197,20 @@ int wb_devices(HWND owner,POINT pt,int capture,int probe) {
     DestroyMenu(menu);
     return n;
 }
+#include "app_audio.h"
 void wb_mixer(HWND owner,POINT pt) {
     ISimpleAudioVolume *levels[64];
     HMENU menu=CreatePopupMenu();
     if(!menu) return;
-    int count=session_list(levels,menu,ARRAYSIZE(levels));
+    HANDLE processes[64]={0};
+    int count=session_list(levels,processes,menu,ARRAYSIZE(levels));
     if(!count) AppendMenuW(menu,MF_GRAYED,0,L"No audio sessions on this output");
     int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,owner,NULL);
     DestroyMenu(menu);
-    if(id>0&&id<=count*3) {
-        int action=(id-1)%3;
-        ISimpleAudioVolume *volume=levels[(id-1)/3];
+    if(id>0&&id<=count*4&&id%4==0) route_menu(owner,pt,processes[(id-1)/4]);
+    else if(id>0&&id<=count*4) {
+        int action=(id-1)%4;
+        ISimpleAudioVolume *volume=levels[(id-1)/4];
         BOOL muted; float amount;
         HRESULT hr=E_FAIL;
         if(!action&&SUCCEEDED(ISimpleAudioVolume_GetMute(volume,&muted)))
@@ -215,5 +221,8 @@ void wb_mixer(HWND owner,POINT pt) {
         }
         if(FAILED(hr)) MessageBeep(MB_ICONWARNING);
     }
-    for(int i=0;i<count;i++) ISimpleAudioVolume_Release(levels[i]);
+    for(int i=0;i<count;i++) {
+        if(processes[i]) CloseHandle(processes[i]);
+        ISimpleAudioVolume_Release(levels[i]);
+    }
 }

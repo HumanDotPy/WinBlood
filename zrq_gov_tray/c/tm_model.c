@@ -216,7 +216,7 @@ static int cmp_proc_idx(const void* a, const void* b) {
 
 static int proc_matches_filter(const ZrqProcInfo* p, const char* flo) {
     if (!flo || !flo[0]) return 1;
-    if (ci_contains_s(p->app_name, flo) || ci_contains_s(p->name, flo) ||
+    if (ci_contains_s(p->services,flo)||ci_contains_s(p->app_name, flo) || ci_contains_s(p->name, flo) ||
         ci_contains_s(p->win_title, flo) || ci_contains_s(p->exe_path, flo)) return 1;
     char pid_s[24]; snprintf(pid_s, sizeof(pid_s), "%u", p->pid);
     return strstr(pid_s, flo) != NULL;
@@ -326,7 +326,9 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
             const char *disp=host->app_name[0]?host->app_name:host->name;
             char gkey[272],service[128];
             if(!_stricmp(host->name,"svchost.exe")) {
-                snprintf(service,sizeof(service),"Service Host · PID %u",host->pid);disp=service;
+                if(host->services[0]) snprintf(service,sizeof(service),"Service Host · %s",host->services);
+                else snprintf(service,sizeof(service),"Service Host · PID %u",host->pid);
+                disp=service;
             }
             if(disp==service||!host->exe_path[0]) snprintf(gkey,sizeof(gkey),"pid:%u",host->pid);
             else to_lower_copy(host->exe_path,gkey,sizeof(gkey));
@@ -347,8 +349,8 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
                 ng->is_expanded = (uint8_t)is_group_expanded(m, gkey);
             }
             TmAppGroup* gr = &m->groups[gidx];
-            if (gr->exe_path[0] == '\0' && p->exe_path[0] != '\0') {
-                snprintf(gr->exe_path, sizeof(gr->exe_path), "%s", p->exe_path);
+            if (gr->exe_path[0] == '\0' && host->exe_path[0] != '\0') {
+                snprintf(gr->exe_path, sizeof(gr->exe_path), "%s", host->exe_path);
             }
             gr->cpu_permille += p->cpu_permille;
             if (gr->cpu_permille > 1000) gr->cpu_permille = 1000;
@@ -528,7 +530,8 @@ void tm_model_compute_columns(TmViewModel* m, const ZrqFullFrame* frame, int cli
     // Format crisp live system totals for the 2-line column headers
     char tot_cpu[32] = "0.0%", tot_mem[32] = "0%", tot_dsk[32] = "0%", tot_net[32] = "0%", tot_gpu[32] = "...", tot_gmem[32] = "";
     if (frame) {
-        snprintf(tot_cpu, sizeof(tot_cpu), "%u.%u%%", frame->cpu_total_permille / 10, frame->cpu_total_permille % 10);
+        if(!frame->core_count) strcpy(tot_cpu,"n/a");
+        else snprintf(tot_cpu, sizeof(tot_cpu), "%u.%u%%", frame->cpu_total_permille / 10, frame->cpu_total_permille % 10);
         uint64_t ram_u = frame->sys.ram_total_mb >= frame->sys.ram_avail_mb ? (frame->sys.ram_total_mb - frame->sys.ram_avail_mb) : 0;
         uint64_t ram_pct = frame->sys.ram_total_mb > 0 ? (ram_u * 100ULL) / frame->sys.ram_total_mb : 0;
         snprintf(tot_mem, sizeof(tot_mem), "%llu%%", (unsigned long long)ram_pct);
