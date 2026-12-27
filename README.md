@@ -81,7 +81,7 @@ The optional update feature checks GitHub Releases while a WinBlood app is runni
 
 ## Building
 
-Use PowerShell 7 on Windows x64 with Blood 0.0.22, LLVM 21.1.8, the Windows SDK, Visual Studio C++ tools and .NET SDK. The [workflow](.github/workflows/nightly.yml) pins tool downloads and checks the assembled installer.
+Use PowerShell 7 on Windows x64 with Blood 0.0.25, LLVM 21.1.8, the Windows SDK, Visual Studio C++ tools and .NET SDK. The [workflow](.github/workflows/nightly.yml) pins tool downloads and checks the assembled installer.
 
 ~~~powershell
 dotnet tool install wix --tool-path .blood/wix --version 4.0.6
@@ -92,6 +92,15 @@ blood check
 ~~~
 
 Local builds go to **artifacts/** and have no release feed. The public nightly channel uses a separate build flag. Wallpaper and Arcade are separate projects.
+
+### Comparing toolchains
+
+Use separate working copies and put the corresponding compiler first on the process PATH in each. For a full test comparison set `$env:BLOOD_NO_VERDICT_CACHE = '1'` in both shells and compare the executed counts. Blood 0.0.25 can decline to reuse native test results when it cannot verify all link inputs. Repeated default tests can therefore execute different numbers of cases.
+
+Run [compare-blood.ps1](scripts/compare-blood.ps1) from the upgraded checkout. Supply `-Baseline` with the 0.0.22 checkout and `-NewBin` with the 0.0.25 bin directory. Use `-OldBin` if 0.0.22 is outside the default install directory.
+
+- `-Phase Build` alternates compilers and builds Search three times per version. Each pair starts with a new database, cache and output path, then repeats immediately with the same paths.
+- `-Phase Files` and `-Phase Query` require default unsigned local MSI builds in both trees. They check the results before recording timings. Pass `-Unmodified` with a third checkout built with 0.0.25 before the buffer changes to include it as `stock25`.
 
 ## Release process
 

@@ -42,7 +42,7 @@ jobs:
             if($LASTEXITCODE -or (Get-FileHash $File).Hash -ne $Digest){throw "Invalid $File"}
           }
           $tools = $env:RUNNER_TEMP
-          Get-Tool 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip' "$tools\blood.zip" '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
+          Get-Tool 'https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip' "$tools\blood.zip" '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914'
           Expand-Archive "$tools\blood.zip" "$tools\blood"
           $bin=(Get-ChildItem "$tools\blood" -Recurse -Filter blood.exe -File | Select-Object -First 1).DirectoryName
           if(!$bin){throw 'Missing Blood compiler'}
@@ -54,6 +54,7 @@ jobs:
           }
           $llvm >> $env:GITHUB_PATH
           $bin >> $env:GITHUB_PATH
+          "BLOOD_CACHE_DIR=$tools\blood-cache" >> $env:GITHUB_ENV
           "BLOOD_LLVM_DLL=$llvm\LLVM-C.dll" >> $env:GITHUB_ENV
           "BLOOD_LIBLLVM=$llvm\LLVM-C.dll" >> $env:GITHUB_ENV
           dotnet tool install wix --tool-path .blood/wix --version 4.0.6
@@ -63,6 +64,7 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         shell: pwsh
         run: |
+          if (!(Select-String -Path workspace.blood -SimpleMatch 'toolchain: "0.0.25"' -Quiet)) { throw 'Blood pin mismatch' }
           blood --version
           clang scripts/test-search-exclusions.c -o .blood/test-search-exclusions.exe
           if($LASTEXITCODE){throw 'Exclusions test build failed'}

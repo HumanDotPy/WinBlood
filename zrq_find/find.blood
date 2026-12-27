@@ -653,12 +653,6 @@ priv fn default_index_path() -> str needs { std.sys.Env, std.sys.Fs } {
     "$dir\\zrq-find.idx"
 }
 
-priv fn zeroed_buf(n: u64) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(n)
-    for _ in 0..n { b.push_byte(0) }
-    b
-}
-
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
@@ -680,7 +674,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             std.sys.Stdio.eprintln("Usage: zrq-find api '{\"op\":\"capabilities\"}'")
             return 2
         }
-        let resp_b = zeroed_buf(262144)
+        let resp_b = std.bytes.Bytes.zeroed(262144)
         let rlen = PipeLen {}
         let rc = provide { NtfsWin } {
             NtfsWin.pipe_json_api(args[1], mut resp_b.slice_mut(0, 262144), mut rlen)
@@ -705,7 +699,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
         let target = args[1].clone()
         let json_mode = args.len() > 2 && args[2] == "--json"
-        let resp_b = zeroed_buf(16384)
+        let resp_b = std.bytes.Bytes.zeroed(16384)
         let rlen = PipeLen {}
         let rc = provide { NtfsWin } {
             NtfsWin.pipe_preview(target, mut resp_b.slice_mut(0, 16384), mut rlen)
@@ -737,7 +731,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         let json_mode = args.len() > 1 && args[1] == "--json"
         // Prefer v2 JSON status (reports private commit vs mmap bytes, ReFS/NTFS mode, permission_enforced)
         if json_mode {
-            let v2_b = zeroed_buf(32768)
+            let v2_b = std.bytes.Bytes.zeroed(32768)
             let v2_len = PipeLen {}
             let v2_rc = provide { NtfsWin } {
                 NtfsWin.pipe_status_v2(mut v2_b.slice_mut(0, 32768), mut v2_len)
@@ -752,7 +746,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 }
             }
         }
-        let resp_b = zeroed_buf(4096)
+        let resp_b = std.bytes.Bytes.zeroed(4096)
         let rlen = PipeLen {}
         let rc = provide { NtfsWin } {
             NtfsWin.pipe_status(mut resp_b.slice_mut(0, 4096), mut rlen)
@@ -806,7 +800,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
             i += 1
         }
-        let resp_b = zeroed_buf(65536)
+        let resp_b = std.bytes.Bytes.zeroed(65536)
         let rlen = PipeLen {}
         let rc = provide { NtfsWin } {
             NtfsWin.pipe_du(target, limit, mut resp_b.slice_mut(0, 65536), mut rlen)
@@ -986,7 +980,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 
         // Prefer live ZrqFindSvc v2 query (falling back seamlessly to v1 query if talking to v1 service)
         if !explicit_idx {
-            let resp_b = zeroed_buf(262144)
+            let resp_b = std.bytes.Bytes.zeroed(262144)
             let rlen = PipeLen {}
             let qflags: u8 = (if files_only { 1 } else { 0 }) | (if dirs_only { 2 } else { 0 })
             let v2rc = provide { NtfsWin } {
@@ -1064,7 +1058,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
 
         // Automatic fallback to disk ZRQF1 index if ZrqFindSvc is stopped or --idx was specified
-        let out_b = zeroed_buf(65536)
+        let out_b = std.bytes.Bytes.zeroed(65536)
         let meta = QueryMeta {}
         let fo: u8 = if files_only { 1 } else { 0 }
         let do_flag: u8 = if dirs_only { 1 } else { 0 }

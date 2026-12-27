@@ -8,8 +8,7 @@ extern service WbDiskWin {
 }
 
 priv fn read_disk_str(cap: u64, f: (mut [u8]) -> i32) -> str {
-    let b = std.bytes.Bytes.with_capacity(cap)
-    for _ in 0..cap { b.push_byte(0) }
+    let b = std.bytes.Bytes.zeroed(cap)
     let n = f(mut b.slice_mut(0, cap))
     if n <= 0 { return "" }
     let len = n.to_u64()

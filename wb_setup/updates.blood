@@ -45,8 +45,7 @@ test "GitHub release checks isolate channels and reject draft or malformed tags"
 }
 
 priv fn check_updates(scheduled: bool) -> u8 needs { WbSetupWin } {
-    let buf = std.bytes.Bytes.with_capacity(32)
-    for _ in 0..32u64 { buf.push_byte(0) }
+    let buf = std.bytes.Bytes.zeroed(32)
     let result = WbSetupWin.update_config(if scheduled { 1 } else { 0 }, mut buf.slice_mut(0,32))
     if result == 0 { return 0 }
     if result == -1 {
@@ -58,8 +57,7 @@ priv fn check_updates(scheduled: bool) -> u8 needs { WbSetupWin } {
     let current = std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? ""
     if !valid_version(current) { return 1 }
     let cap = 1048576u64
-    let data = std.bytes.Bytes.with_capacity(cap)
-    for _ in 0..cap { data.push_byte(0) }
+    let data = std.bytes.Bytes.zeroed(cap)
     let n = WbSetupWin.fetch_releases(mut data.slice_mut(0,cap))
     let raw = std.text.from_utf8_slice(data.view_of()[0..n.to_u64()]) ?? ""
     let next = newest_release(raw, nightly)
