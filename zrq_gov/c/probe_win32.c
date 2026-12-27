@@ -1255,7 +1255,9 @@ int32_t zrq_probe_capture_full_ex(ZrqFullFrame* frame_out, ZrqProcInfo* procs_ou
     if ((flags & ZRQ_CAP_ETW_IONET) && g_etw_user_enabled) {
         if (!g_etw_atexit_reg) { g_etw_atexit_reg = 1; atexit(zrq_probe_release_ui_queries); }
         uint32_t st = zrq_etw_get_state();
-        if (st == ZRQ_ETW_OFF) {
+        static ULONGLONG retry_at;
+        if (st == ZRQ_ETW_OFF || (st==ZRQ_ETW_ERROR&&GetTickCount64()>=retry_at)) {
+            retry_at=GetTickCount64()+30000;
             zrq_etw_start();
             st = zrq_etw_get_state();
         }
@@ -1265,6 +1267,7 @@ int32_t zrq_probe_capture_full_ex(ZrqFullFrame* frame_out, ZrqProcInfo* procs_ou
             if (!g_etw_snap) g_etw_snap = (ZrqEtwSnapshot*)malloc(sizeof(ZrqEtwSnapshot));
             if (g_etw_snap && zrq_etw_harvest(g_etw_snap) == 0) {
                 has_etw_snap = 1;
+                frame_out->etw_providers=g_etw_snap->providers;
                 frame_out->etw_state = g_etw_snap->state;
                 frame_out->etw_last_err = g_etw_snap->last_win_err;
                 etw_win_ms = g_etw_snap->window_ms >= 50 ? g_etw_snap->window_ms : (dt_ms >= 50 ? dt_ms : 1000);
@@ -1336,7 +1339,9 @@ int32_t zrq_probe_capture_full_ex(ZrqFullFrame* frame_out, ZrqProcInfo* procs_ou
     int spi_ok = query_spi_buffer();
     snprintf(g_top_handle_name, sizeof(g_top_handle_name), "none");
     snprintf(g_top_commit_name, sizeof(g_top_commit_name), "none");
-    uint32_t cores = frame_out->core_count > 0 ? frame_out->core_count : 1;
+    uint32_t cores=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if(!cores) cores=frame_out->core_count;
+    if(!cores) cores=1;
     uint64_t cpu_denom = dt_ms > 0 ? (dt_ms * 10000ULL * (uint64_t)cores) : 0;
     g_proc_gen++;
 
@@ -1706,14 +1711,14 @@ uint64_t zrq_probe_format_frame_json(const ZrqFullFrame* f, const ZrqProcInfo* p
         pos += (size_t)snprintf(o + pos, cap - pos, "%s%u", c ? "," : "", f->core_permille[c]);
     }
     pos += (size_t)snprintf(o + pos, cap - pos,
-        "],\"ram_total_mb\":%llu,\"ram_avail_mb\":%llu,\"commit_used_mb\":%llu,\"commit_limit_mb\":%llu,\"nonpaged_mb\":%llu,\"paged_mb\":%llu,\"hard_faults_ps\":%llu,\"disk_active_pm\":%u,\"disk_total_kbs\":%llu,\"net_rx_kbs\":%llu,\"net_tx_kbs\":%llu,\"net_util_pm\":%u,\"tcp_estab\":%llu,\"tcp_retrans\":%llu,\"tcp_retrans_ps_x10\":%u,\"etw_state\":%u,\"etw_ev_ps\":%llu,\"etw_lost\":%llu,\"etw_disk_r_bps\":%llu,\"etw_disk_w_bps\":%llu,\"etw_disk_pg_bps\":%llu,\"etw_disk_unk_bps\":%llu,\"etw_disk_exited_bps\":%llu,\"etw_net_tx_bps\":%llu,\"etw_net_rx_bps\":%llu,\"etw_net_lo_bps\":%llu,\"etw_net_unk_bps\":%llu,\"etw_net_exited_bps\":%llu,\"gpu_ok\":%s,\"gpu_util_pct\":%llu,\"gpu_pdh_state\":%u,\"gpu_wddm_pm\":%u,\"gpu_vram_used_mb\":%llu,\"gpu_vram_total_mb\":%llu,\"gpu_temp_c\":%llu,\"gpu_power_w\":%llu,\"pagefile_on_c\":%s,\"pagefile_on_d\":%s,\"max_disk_ms_x10\":%u,\"max_disk_queue_x10\":%u,\"busy_disk\":\"%s\",\"gpus\":[",
+        "],\"ram_total_mb\":%llu,\"ram_avail_mb\":%llu,\"commit_used_mb\":%llu,\"commit_limit_mb\":%llu,\"nonpaged_mb\":%llu,\"paged_mb\":%llu,\"hard_faults_ps\":%llu,\"disk_active_pm\":%u,\"disk_total_kbs\":%llu,\"net_rx_kbs\":%llu,\"net_tx_kbs\":%llu,\"net_util_pm\":%u,\"tcp_estab\":%llu,\"tcp_retrans\":%llu,\"tcp_retrans_ps_x10\":%u,\"etw_state\":%u,\"etw_providers\":%u,\"etw_ev_ps\":%llu,\"etw_lost\":%llu,\"etw_disk_r_bps\":%llu,\"etw_disk_w_bps\":%llu,\"etw_disk_pg_bps\":%llu,\"etw_disk_unk_bps\":%llu,\"etw_disk_exited_bps\":%llu,\"etw_net_tx_bps\":%llu,\"etw_net_rx_bps\":%llu,\"etw_net_lo_bps\":%llu,\"etw_net_unk_bps\":%llu,\"etw_net_exited_bps\":%llu,\"gpu_ok\":%s,\"gpu_util_pct\":%llu,\"gpu_pdh_state\":%u,\"gpu_wddm_pm\":%u,\"gpu_vram_used_mb\":%llu,\"gpu_vram_total_mb\":%llu,\"gpu_temp_c\":%llu,\"gpu_power_w\":%llu,\"pagefile_on_c\":%s,\"pagefile_on_d\":%s,\"max_disk_ms_x10\":%u,\"max_disk_queue_x10\":%u,\"busy_disk\":\"%s\",\"gpus\":[",
         (unsigned long long)f->sys.ram_total_mb, (unsigned long long)f->sys.ram_avail_mb,
         (unsigned long long)f->sys.commit_used_mb, (unsigned long long)f->sys.commit_limit_mb,
         (unsigned long long)f->sys.nonpaged_pool_mb, (unsigned long long)f->sys.paged_pool_mb,
         (unsigned long long)f->hard_faults_ps, f->disk_active_permille, (unsigned long long)f->disk_total_kbs,
         (unsigned long long)f->net_rx_kbs, (unsigned long long)f->net_tx_kbs, f->net_util_permille,
         (unsigned long long)f->sys.tcp_curr_estab, (unsigned long long)f->sys.tcp_retrans_segs, f->tcp_retrans_ps_x10,
-        f->etw_state, (unsigned long long)f->etw_events_ps, (unsigned long long)f->etw_events_lost,
+        f->etw_state, f->etw_providers, (unsigned long long)f->etw_events_ps, (unsigned long long)f->etw_events_lost,
         (unsigned long long)f->etw_disk_r_bps, (unsigned long long)f->etw_disk_w_bps, (unsigned long long)f->etw_disk_paging_bps,
         (unsigned long long)f->etw_disk_unk_bps, (unsigned long long)f->etw_disk_exited_bps,
         (unsigned long long)f->etw_net_ext_tx_bps, (unsigned long long)f->etw_net_ext_rx_bps, (unsigned long long)f->etw_net_lo_bps,
@@ -1753,8 +1758,8 @@ uint64_t zrq_probe_format_frame_json(const ZrqFullFrame* f, const ZrqProcInfo* p
             jesc(p->exe_path, ep, sizeof(ep));
             jesc(p->gpu_eng_name, eg, sizeof(eg));
             pos += (size_t)snprintf(o + pos, cap - pos,
-                "%s{\"pid\":%u,\"ppid\":%u,\"name\":\"%s\",\"app\":\"%s\",\"cpu_pm\":%u,\"priv_ws_kb\":%llu,\"priv_kb\":%llu,\"ws_kb\":%llu,\"threads\":%u,\"handles\":%u,\"io_r_kbs\":%llu,\"io_w_kbs\":%llu,\"disk_r_bps\":%llu,\"disk_w_bps\":%llu,\"disk_pg_bps\":%llu,\"net_tx_bps\":%llu,\"net_rx_bps\":%llu,\"net_lo_bps\":%llu,\"net_tcp_bps\":%llu,\"net_udp_bps\":%llu,\"faults_ps\":%llu,\"gpu_pm\":%u,\"gpu_eng\":\"%s\",\"gpu_mb\":%llu,\"gpu_shr_mb\":%llu,\"tcp\":%u,\"flags\":%u,\"exe\":\"%s\"}",
-                i ? "," : "", p->pid, p->ppid, en, ea, p->cpu_permille,
+                "%s{\"pid\":%u,\"ppid\":%u,\"created\":%llu,\"name\":\"%s\",\"app\":\"%s\",\"cpu_pm\":%u,\"priv_ws_kb\":%llu,\"priv_kb\":%llu,\"ws_kb\":%llu,\"threads\":%u,\"handles\":%u,\"io_r_kbs\":%llu,\"io_w_kbs\":%llu,\"disk_r_bps\":%llu,\"disk_w_bps\":%llu,\"disk_pg_bps\":%llu,\"net_tx_bps\":%llu,\"net_rx_bps\":%llu,\"net_lo_bps\":%llu,\"net_tcp_bps\":%llu,\"net_udp_bps\":%llu,\"faults_ps\":%llu,\"gpu_pm\":%u,\"gpu_eng\":\"%s\",\"gpu_mb\":%llu,\"gpu_shr_mb\":%llu,\"tcp\":%u,\"flags\":%u,\"exe\":\"%s\"}",
+                i ? "," : "", p->pid, p->ppid, (unsigned long long)p->create_time, en, ea, p->cpu_permille,
                 (unsigned long long)(p->priv_ws_bytes / 1024ULL),
                 (unsigned long long)(p->priv_bytes / 1024ULL), (unsigned long long)(p->ws_bytes / 1024ULL),
                 p->threads, p->handles, (unsigned long long)p->io_read_kbs, (unsigned long long)p->io_write_kbs,

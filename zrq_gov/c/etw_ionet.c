@@ -151,6 +151,7 @@ static int              g_etw_cs_init = 0;
 static EtwAccum         g_acc;
 
 static volatile uint32_t g_etw_state = ZRQ_ETW_OFF;
+static uint32_t providers;
 static volatile uint32_t g_etw_last_err = 0;
 static TRACEHANDLE       g_h_session = 0;
 static TRACEHANDLE       g_h_consume = INVALID_PROCESSTRACE_HANDLE;
@@ -527,10 +528,12 @@ int32_t zrq_etw_start(void) {
     ULONG rcTc = EnableTraceEx2(hs, &ZRQ_GUID_TCPIP, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
         TRACE_LEVEL_INFORMATION, 0xFFFFFFFFFFFFFFFFULL, 0, 0, &tc_ep);
 
-    if (rcSd != ERROR_SUCCESS && rcTc != ERROR_SUCCESS) {
+    providers=(rcSd==ERROR_SUCCESS?1u:0u)|(rcTc==ERROR_SUCCESS?2u:0u);
+    g_etw_last_err=rcSd?rcSd:rcTc;
+    if (!providers) {
         init_trace_props(pbuf, sizeof(pbuf));
         ControlTraceW(hs, g_sess_name, (PEVENT_TRACE_PROPERTIES)pbuf, EVENT_TRACE_CONTROL_STOP);
-        ULONG err = (rcSd == ERROR_ACCESS_DENIED || rcTc == ERROR_ACCESS_DENIED) ? ERROR_ACCESS_DENIED : rcSd;
+        ULONG err = (rcSd == ERROR_ACCESS_DENIED || rcTc == ERROR_ACCESS_DENIED) ? ERROR_ACCESS_DENIED : (rcSd!=ERROR_SUCCESS?rcSd:rcTc);
         g_etw_last_err = err;
         g_etw_state = (err == ERROR_ACCESS_DENIED) ? ZRQ_ETW_DENIED : ZRQ_ETW_ERROR;
         return -(int32_t)err;
@@ -640,6 +643,7 @@ static int32_t harvest_direct(ZrqEtwSnapshot* out) {
     }
 
     EnterCriticalSection(&g_etw_cs);
+    out->providers=providers;
     out->state = g_etw_state;
     out->last_win_err = g_etw_last_err;
     out->window_ms = dt_ms;

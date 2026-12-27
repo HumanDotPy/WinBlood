@@ -83,8 +83,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
         if args.len() > 2 && args[0] == "copy" {
             let j = read_win_str(2048) { buf => WbFilesWin.parallel_copy(args[1], args[2], 8, mut buf) }
+            if j.is_empty() { out_line("{\"failed\":1}"); return 1 }
             out_line(j)
-            return 0
+            return if j.contains("\"failed\":0}") { 0 } else { 1 }
         }
         if args.len() > 2 && args[0] == "zip" {
             let j = read_win_str(2048) { buf => WbFilesWin.pack_zip(args[1], args[2], mut buf) }

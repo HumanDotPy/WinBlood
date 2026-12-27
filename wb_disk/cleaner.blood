@@ -75,7 +75,7 @@ pub fn scan_clean_dir(
     }
 }
 
-/// Safely quarantines a file (copies + verifies SHA-256 + removes source + writes ledger atomically).
+/// Model only. Real filesystem operations require handle-bound removal and atomic no-clobber restore.
 pub fn quarantine_file(
     quarantine_root: str,
     ledger_path: str,
@@ -92,15 +92,13 @@ pub fn quarantine_file(
     let qdir = "$quarantine_root\\$id"
     let _ = try std.sys.Fs.make_dir_all(qdir)
     let dst_p = "$qdir\\payload.bin"
+    let exists = try { std.sys.Fs.exists(dst_p)? } catch { std.sys.IoError { .. } => true }
+    if exists { return .Err("Payload already exists") }
     let _ = try { std.sys.Fs.write_atomic(dst_p, data.clone())? } catch {
         std.sys.IoError { .. } => return .Err("Failed writing quarantine payload")
     }
-    let _ = try { std.sys.Fs.remove(src_path)? } catch {
-        std.sys.IoError { .. } => {
-            let _ = try std.sys.Fs.remove(dst_p)
-            return .Err("Source file locked/in use — aborted safely")
-        }
-    }
+    let copied = try { std.sys.Fs.read(dst_p)? } catch { std.sys.IoError { .. } => return .Err("Cannot verify quarantine copy") }
+    if wb_core.sha256_hex(copied) != h { return .Err("Payload verification failed") }
     let ent = QuarantineEntry {
         id: id,
         original_path: src_path.clone(),
@@ -114,7 +112,10 @@ pub fn quarantine_file(
     }
     let led = load_ledger(ledger_path)
     led.entries.push(ent.clone())
-    let _ = save_ledger(ledger_path, led)
+    if !save_ledger(ledger_path, led) { return .Err("Cannot persist ledger. Source retained") }
+    let current = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return .Err("Cannot recheck source") }
+    if wb_core.sha256_hex(current) != ent.sha256 { return .Err("Source changed. Both copies retained") }
+    let _ = try { std.sys.Fs.remove(src_path)? } catch { std.sys.IoError { .. } => return .Err("Source locked. Both copies retained") }
     .Ok(ent)
 }
 
@@ -132,12 +133,14 @@ pub fn restore_quarantined_file(ledger_path: str, id: str) -> Result<str, str> n
             if wb_core.sha256_hex(data) != exp_h {
                 return .Err("Quarantine SHA-256 mismatch — refusing corrupted restore")
             }
+            let exists = try { std.sys.Fs.exists(op)? } catch { std.sys.IoError { .. } => true }
+            if exists { return .Err("Restore destination exists or cannot be checked") }
             let _ = try { std.sys.Fs.write_atomic(op, data)? } catch {
                 std.sys.IoError { .. } => return .Err("Failed restoring to $op")
             }
-            let _ = try std.sys.Fs.remove(sp)
             led.entries[i].restored = true
-            let _ = save_ledger(ledger_path, led)
+            if !save_ledger(ledger_path, led) { return .Err("Restored but ledger unavailable. Both copies retained") }
+            let _ = try std.sys.Fs.remove(sp)
             return .Ok(op)
         }
     }

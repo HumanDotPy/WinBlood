@@ -88,6 +88,12 @@ $session.Property('Installed')=''
 $session.Property('EXISTINGSEARCH')=''
 $session.Property('WIX_UPGRADE_DETECTED')=''
 if($session.EvaluateCondition($guard) -ne 1){throw 'Fresh installation incorrectly blocked'}
+$floor=($package.Launch | Where-Object {$_.Condition -match 'WINBUILDTEXT'}).Condition
+foreach($case in @('9600','18363','19041','26100')){
+    $session.Property('WINBUILDTEXT')=$case
+    $want=[int]([int]$case -ge 19041)
+    if($session.EvaluateCondition($floor) -ne $want){throw "Wrong launch condition on build $case"}
+}
 $session.Property('EXISTINGSEARCH')='existing'
 if($session.EvaluateCondition($guard) -ne 0){throw 'Unmanaged service would be overwritten'}
 $session.Property('WIX_UPGRADE_DETECTED')='previous'

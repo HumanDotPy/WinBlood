@@ -133,6 +133,7 @@ pub fn save_theme(path: str, t: ThemeTokens) -> bool needs { std.sys.Fs } {
 /// Switching looks leaves layout, behavior and the independent accent intact.
 pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
     let p = preset_theme(name)
+    p.follow_windows = t.follow_windows
     p.light_look = t.light_look.clone()
     p.dark_look = t.dark_look.clone()
     if t.accent_rgb != preset_theme(t.name).accent_rgb { p.accent_rgb = t.accent_rgb }
@@ -148,10 +149,10 @@ pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
 
 test "personalization preserves independent settings across looks and atomic save" {
     provide { std.sys.MemFs } {
-        let t = ThemeTokens { bar_edge: "bottom", bar_auto_hide: true, accent_rgb: 0x1000000 }
+        let t = ThemeTokens { bar_edge: "bottom", bar_auto_hide: true, follow_windows: true, accent_rgb: 0x1000000 }
         for name in ["Blood", "Ruby", "Classic", "Terminal", "RequiemLight", "RequiemDark"] {
             let p = change_look(t, name)
-            assert p.name == name && p.bar_auto_hide && p.bar_edge == "bottom" && p.accent_rgb == t.accent_rgb
+            assert p.follow_windows && p.name == name && p.bar_auto_hide && p.bar_edge == "bottom" && p.accent_rgb == t.accent_rgb
             assert save_theme("/theme.json", p)
             assert load_theme("/theme.json") == p
         }

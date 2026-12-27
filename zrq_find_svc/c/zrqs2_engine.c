@@ -3,6 +3,7 @@
 #endif
 #define _CRT_SECURE_NO_WARNINGS
 #include "zrqs2_engine.h"
+#include "../../wb_native/c/path.h"
 #include "zrq_proto.h"
 #include <sddl.h>
 #include <aclapi.h>
@@ -1682,8 +1683,9 @@ static int perm_check_dir_path(PermCache* pc, const char* dir_path) {
     // STRICTLY FAIL-CLOSED: never open paths under service/process identity when enforce=1!
     if (!zrqs2_token_is_usable_impersonation(pc->caller_token)) return 0;
 
-    WCHAR wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, dir_path, -1, wpath, 1023) <= 0) return 0;
+
+    WCHAR wpath[4096];
+    if (utf8_to_wide_ext(dir_path,wpath,4096) <= 0) return 0;
 
     if (!ImpersonateLoggedOnUser(pc->caller_token)) {
         return 0;
@@ -1709,8 +1711,8 @@ static int perm_check_file_path(PermCache* pc, const char* file_path) {
     if (!pc || !pc->enforce) return 1;
     if (!zrqs2_token_is_usable_impersonation(pc->caller_token)) return 0;
 
-    WCHAR wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, file_path, -1, wpath, 1023) <= 0) return 0;
+    WCHAR wpath[4096];
+    if (utf8_to_wide_ext(file_path,wpath,4096) <= 0) return 0;
 
     if (!ImpersonateLoggedOnUser(pc->caller_token)) return 0;
     HANDLE h = CreateFileW(
@@ -1753,7 +1755,7 @@ static int perm_check_dir_node_cached(PermCache* pc, const Zrqs2Volume* vols, in
     for (int probe = 0; probe < 16; ++probe) {
         PermSlot* ps = &pc->slots[(slot + (size_t)probe) & 511u];
         if (ps->state == 0) {
-            char dir_path[1024];
+            char dir_path[4096];
             if (dir_idx == UINT32_MAX) {
                 if (v->root_prefix[0]) snprintf(dir_path, sizeof(dir_path), "%s", v->root_prefix);
                 else snprintf(dir_path, sizeof(dir_path), "%c:\\", v->drive);
@@ -1769,7 +1771,7 @@ static int perm_check_dir_node_cached(PermCache* pc, const Zrqs2Volume* vols, in
             return ps->state == 1;
         }
     }
-    char dir_path[1024];
+    char dir_path[4096];
     if (dir_idx == UINT32_MAX) {
         if (v->root_prefix[0]) snprintf(dir_path, sizeof(dir_path), "%s", v->root_prefix);
         else snprintf(dir_path, sizeof(dir_path), "%c:\\", v->drive);
@@ -1812,7 +1814,7 @@ static int perm_check_node(PermCache* pc, const Zrqs2Volume* vols, int vol_idx, 
 
     // For files, ALSO check file-level access so explicit file Deny ACEs & stale deleted ghosts are caught!
     if (!is_dir) {
-        char fpath[1024];
+        char fpath[4096];
         if (zrqs2_build_path(v, node_idx, fpath, sizeof(fpath)) == 0 || !perm_check_file_path(pc, fpath)) {
             pc->denied_hits++;
             return 0;
@@ -1863,8 +1865,8 @@ static int content_match_file(
 ) {
     if (snippet_out && snippet_cap > 0) snippet_out[0] = '\0';
     if (enforce_perms && !zrqs2_token_is_usable_impersonation(caller_token)) return 0;
-    WCHAR wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, full_path, -1, wpath, 1023) <= 0) return 0;
+    WCHAR wpath[4096];
+    if (utf8_to_wide_ext(full_path,wpath,4096) <= 0) return 0;
 
     int imp = 0;
     if (enforce_perms) {
@@ -1876,11 +1878,11 @@ static int content_match_file(
     if (hf == INVALID_HANDLE_VALUE) return 0;
 
     LARGE_INTEGER fsz;
-    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > (4LL * 1024LL * 1024LL)) {
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0 || fsz.QuadPart > (8LL * 1024LL * 1024LL)) {
         CloseHandle(hf);
         return 0;
     }
-    size_t to_read = (size_t)(fsz.QuadPart > (1024LL * 1024LL) ? (1024LL * 1024LL) : fsz.QuadPart);
+    size_t to_read = (size_t)fsz.QuadPart;
     uint8_t* buf = (uint8_t*)malloc(to_read + 1);
     if (!buf) { CloseHandle(hf); return 0; }
     DWORD br = 0;
@@ -1889,6 +1891,15 @@ static int content_match_file(
     if (!ok || br == 0) { free(buf); return 0; }
     buf[br] = '\0';
 
+    if(br>=2 && ((buf[0]==255&&buf[1]==254)||(buf[0]==254&&buf[1]==255))) {
+        if(buf[0]==254) for(DWORD i=2;i+1<br;i+=2) { BYTE x=buf[i];buf[i]=buf[i+1];buf[i+1]=x; }
+        int units=(int)(br/2)-1;
+        char *u=malloc(3*units+1);
+        int n=u?WideCharToMultiByte(CP_UTF8,0,(WCHAR*)buf+1,units,u,3*units,NULL,NULL):0;
+        free(buf);
+        if(!n) { free(u);return 0; }
+        buf=(uint8_t*)u;br=n;buf[n]=0;
+    }
     // Skip binary files (NUL byte in first 4 KB)
     size_t check_n = br < 4096 ? br : 4096;
     if (memchr(buf, 0, check_n) != NULL) { free(buf); return 0; }
@@ -1948,8 +1959,8 @@ int zrqs2_preview_file(
         if (!perm_check_ancestors_raw_path(full_path, caller_token, 1)) return 0;
     }
 
-    WCHAR wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, full_path, -1, wpath, 1023) <= 0) return 0;
+    WCHAR wpath[4096];
+    if (utf8_to_wide_ext(full_path,wpath,4096) <= 0) return 0;
 
     int imp = 0;
     if (enforce_perms) {
@@ -2070,9 +2081,25 @@ typedef struct {
     int      vol_idx;
     uint32_t node_idx;
     uint8_t  is_dir;
+    const Zrqs2Volume *volume;
 } CandHit;
 
 static inline int cand_better(const CandHit* a, const CandHit* b, uint8_t sort_mode) {
+    if(sort_mode==ZRQ_SORT_NAME_ASC || sort_mode==ZRQ_SORT_PATH_ASC) {
+        if(sort_mode==ZRQ_SORT_NAME_ASC) {
+            size_t na=0,nb=0;
+            const char *pa=node_name_of(a->volume,a->node_idx,&na);
+            const char *pb=node_name_of(b->volume,b->node_idx,&nb);
+            int c=_strnicmp(pa,pb,na<nb?na:nb);
+            if(c) return c<0;
+            if(na!=nb) return na<nb;
+        }
+        char pa[4096]={0},pb[4096]={0};
+        size_t na=zrqs2_build_path(a->volume,a->node_idx,pa,sizeof(pa));
+        size_t nb=zrqs2_build_path(b->volume,b->node_idx,pb,sizeof(pb));
+        if(!na||!nb) return na>nb;
+        return _stricmp(pa,pb)<0;
+    }
     if (sort_mode == ZRQ_SORT_SIZE_DESC) {
         if (a->size != b->size) return a->size > b->size;
         return a->score > b->score;
@@ -2254,7 +2281,7 @@ static void task_consider_node(
     if (!need_size && !is_dir) sz = zrqs2_node_size(v, node_idx);
     if (!need_mtime) mt = zrqs2_node_mtime(v, node_idx);
 
-    CandHit cand = { score, score, sz, mt, t->vol_idx, node_idx, is_dir };
+    CandHit cand = { score, score, sz, mt, t->vol_idx, node_idx, is_dir, v };
     if (t->hit_count < cap || cand_better(&cand, &t->hits[t->hit_count - 1], sp->sort_mode)) {
         size_t k = t->hit_count < cap ? t->hit_count++ : cap - 1;
         t->hits[k] = cand;
@@ -2421,18 +2448,6 @@ static DWORD WINAPI s2_query_worker(LPVOID arg) {
         }
     }
     return 0;
-}
-
-static int cmp_final_hits_name(const void* a, const void* b) {
-    const Zrqs2Hit* ha = (const Zrqs2Hit*)a;
-    const Zrqs2Hit* hb = (const Zrqs2Hit*)b;
-    const char* ba = strrchr(ha->path, '\\'); ba = ba ? ba + 1 : ha->path;
-    const char* bb = strrchr(hb->path, '\\'); bb = bb ? bb + 1 : hb->path;
-    return _stricmp(ba, bb);
-}
-
-static int cmp_final_hits_path(const void* a, const void* b) {
-    return _stricmp(((const Zrqs2Hit*)a)->path, ((const Zrqs2Hit*)b)->path);
 }
 
 void zrqs2_query_volumes(
@@ -2635,7 +2650,7 @@ void zrqs2_query_volumes(
         const CandHit* c = &merged[i];
         if (!perm_check_node(&pcache, vols, c->vol_idx, c->node_idx, c->is_dir)) continue;
 
-        char pbuf[1024];
+        char pbuf[4096];
         size_t plen = zrqs2_build_path(&vols[c->vol_idx], c->node_idx, pbuf, sizeof(pbuf));
         if (plen == 0) continue;
 
@@ -2669,10 +2684,6 @@ void zrqs2_query_volumes(
         if (locked[vi]) ReleaseSRWLockShared(&vols[vi].rwlock);
     }
 
-    if (out_n > 1) {
-        if (spec->sort_mode == ZRQ_SORT_NAME_ASC) qsort(out_hits, out_n, sizeof(Zrqs2Hit), cmp_final_hits_name);
-        else if (spec->sort_mode == ZRQ_SORT_PATH_ASC) qsort(out_hits, out_n, sizeof(Zrqs2Hit), cmp_final_hits_path);
-    }
 
     QueryPerformanceCounter(&t1);
     if (spec->content_len > 0) {
@@ -2980,7 +2991,7 @@ int zrqs2_du_volumes(
                 if (pf < total_flat && state[pf] != 2) continue; // Parent dir denied -> exclude file!
             }
             if (check_files_individually) {
-                char fpath[1024];
+                char fpath[4096];
                 if (zrqs2_build_path(v, ni, fpath, sizeof(fpath)) == 0 || !perm_check_file_path(&pcache, fpath)) {
                     continue;
                 }

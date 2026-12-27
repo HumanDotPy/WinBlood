@@ -12,8 +12,10 @@
 #include <math.h>
 #include <strsafe.h>
 #include "switcher.h"
+#include "display.h"
 
 int wb_audio(int capture,int step,BOOL *muted);
+int wb_devices(HWND,POINT,int,int);
 void wb_mixer(HWND owner,POINT pt);
 int wb_attach(DWORD parent,int mode);
 int wb_ready(DWORD parent);
@@ -35,12 +37,14 @@ typedef struct {
     RECT pinned[64];
     RECT tasks[MAX_TASKS],clock,start,search,quick,show,tray,notify[MAX_ICONS];
     int overflow;
+    HWND fullscreen;
+    ULONGLONG hold_until;
 } Display;
 typedef struct {
     WCHAR name[128],path[1024],args[128];
     UINT glyph;
 } Entry;
-typedef struct { HWND h; DWORD pid; HMONITOR monitor; WCHAR title[180],exe[MAX_PATH]; int key,group_size; } Task;
+typedef struct { HWND h; DWORD pid; HMONITOR monitor; WCHAR title[180],exe[MAX_PATH]; WCHAR appid[132]; int key,group_size,member; uint64_t order; } Task;
 typedef struct {
     HWND owner;
     DWORD pid,id,message,version,state;
@@ -78,7 +82,9 @@ uint64_t wb_bar_window_key(uint64_t i) { return i<ntasks?tasks[i].key:0; }
 uint8_t wb_bar_foreground(uint64_t i) { return i<ntasks&&tasks[i].h==GetForegroundWindow(); }
 int32_t wb_bar_button(uint64_t i,uint64_t count) {
     if(i>=ntasks||count>MAX_TASKS) return -1;
-    tasks[i].group_size=(int)count;
+    Task *anchor=&tasks[tasks[i].key];
+    anchor->group_size=(int)count;
+    anchor->member=(int)i;
     return 0;
 }
 static int px(Display *d,int size) { return MulDiv(size,d->dpi,96); }
@@ -190,8 +196,11 @@ static int launch(Entry *e) {
         if(!n||n>=MAX_PATH||FAILED(StringCchPrintfW(path,MAX_PATH,L"%ls\\shutdown.exe",system))) return 0;
         return spawn(path,e->args);
     }
-    if(!wcsncmp(e->path,L"ms-settings:",12)||e>=entries+builtin)
-        return (INT_PTR)ShellExecuteW(NULL,L"open",e->path,NULL,NULL,SW_SHOWNORMAL)>32;
+    if(!wcsncmp(e->path,L"ms-settings:",12)||e>=entries+builtin) {
+        int ok=(INT_PTR)ShellExecuteW(NULL,L"open",e->path,NULL,NULL,SW_SHOWNORMAL)>32;
+        if(ok&&!wcsncmp(e->path,L"ms-settings:",12)) wb_settings_notice();
+        return ok;
+    }
     if(!wcsncmp(e->path,L"system:",7)||!wcsncmp(e->path,L"windows:",8)) {
         int win=e->path[0]=='w';
         DWORD n=win?GetWindowsDirectoryW(system,MAX_PATH):GetSystemDirectoryW(system,MAX_PATH);
@@ -210,16 +219,41 @@ static int valid(Task *t) {
     DWORD pid=0;
     return GetWindowThreadProcessId(t->h,&pid)&&pid==t->pid;
 }
+static struct { HWND h;DWORD pid;uint64_t order; } prior[MAX_TASKS];
+static int previous;
+static uint64_t next_order;
+static int task_order(const void *x,const void *y) {
+    const Task *a=x,*b=y;
+    return (a->order>b->order)-(a->order<b->order);
+}
+static void task_identity(Task *t) {
+    static const PROPERTYKEY appid={{0x9f4c2855,0x9f79,0x4b39,{0xa8,0xd0,0xe1,0xd4,0x2d,0xe1,0xd5,0xf3}},5};
+    static const GUID iid={0x886d8eeb,0x8cf2,0x4446,{0x8d,0x02,0xcd,0xba,0x1d,0xbd,0xcf,0x99}};
+    IPropertyStore *store=NULL;
+    t->appid[0]=0;
+    if(SUCCEEDED(SHGetPropertyStoreForWindow(t->h,&iid,(void**)&store))) {
+        PROPVARIANT v={0};
+        if(SUCCEEDED(IPropertyStore_GetValue(store,&appid,&v))&&v.vt==VT_LPWSTR&&v.pwszVal)
+            StringCchCopyW(t->appid,132,v.pwszVal);
+        PropVariantClear(&v);
+        IPropertyStore_Release(store);
+    }
+}
 static BOOL CALLBACK collect(HWND h,LPARAM arg) {
-    if(ntasks==MAX_TASKS||!IsWindowVisible(h)||GetWindow(h,GW_OWNER)) return TRUE;
+    if(ntasks==MAX_TASKS||!IsWindowVisible(h)) return TRUE;
     LONG_PTR ex=GetWindowLongPtrW(h,GWL_EXSTYLE);
-    if(ex&WS_EX_TOOLWINDOW) return TRUE;
+    if(!(ex&WS_EX_APPWINDOW)&&((ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))||GetWindow(h,GW_OWNER))) return TRUE;
     DWORD cloaked=0,pid=0;
     DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
     GetWindowThreadProcessId(h,&pid);
     if(cloaked||(!testing&&pid==GetCurrentProcessId())) return TRUE;
     Task *t=&tasks[ntasks];
-    if(!GetWindowTextW(h,t->title,180)) return TRUE;
+    WCHAR cls[128]={0};
+    GetClassNameW(h,cls,128);
+    if(!GetWindowTextW(h,t->title,180)) {
+        if(!(ex&WS_EX_APPWINDOW)&&wcscmp(cls,L"ApplicationFrameWindow")) return TRUE;
+        StringCchCopyW(t->title,180,cls);
+    }
     t->h=h; t->pid=pid;
     t->monitor=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
     t->key=ntasks; t->group_size=1; t->exe[0]=0;
@@ -229,10 +263,9 @@ static BOOL CALLBACK collect(HWND h,LPARAM arg) {
         if(!QueryFullProcessImageNameW(process,0,t->exe,&size)) t->exe[0]=0;
         CloseHandle(process);
     }
-    for(int i=0;i<ntasks;i++) if(t->monitor==tasks[i].monitor&&
-        (pid==tasks[i].pid||(t->exe[0]&&!_wcsicmp(tasks[i].exe,t->exe)))) {
-        t->key=tasks[i].key; break;
-    }
+    task_identity(t);
+    t->order=++next_order;
+    for(int i=0;i<previous;i++) if(prior[i].h==h&&prior[i].pid==pid) { t->order=prior[i].order;break; }
     ntasks++;
     return TRUE;
 }
@@ -257,9 +290,16 @@ static void fit_apps(HWND foreground) {
             RECT r,a=d->bounds;
             if(!GetWindowRect(task->h,&r)) continue;
             LONG_PTR style=GetWindowLongPtrW(task->h,GWL_STYLE);
-            if(task->h==foreground&&!(style&WS_CAPTION)&&r.left<=a.left&&r.top<=a.top&&
+            if((task->h==foreground||task->h==d->fullscreen)&&!(style&WS_CAPTION)&&r.left<=a.left&&r.top<=a.top&&
                 r.right>=a.right&&r.bottom>=a.bottom) {
-                fullscreen=1; continue;
+                LONG_PTR ex=GetWindowLongPtrW(task->h,GWL_EXSTYLE);
+                if(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT)) continue;
+                if(task->h==foreground) {
+                    d->fullscreen=task->h;d->hold_until=GetTickCount64()+450;fullscreen=1;
+                } else if(GetAncestor(foreground,GA_ROOTOWNER)==task->h||
+                    (GetWindowLongPtrW(foreground,GWL_EXSTYLE)&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE))) fullscreen=1;
+                else if(GetTickCount64()<d->hold_until) { fullscreen=1;SetTimer(control,4,480,NULL); }
+                continue;
             }
             if(!IsZoomed(task->h)||!(style&WS_THICKFRAME)) continue;
             int edge=a.bottom-d->h;
@@ -271,14 +311,34 @@ static void fit_apps(HWND foreground) {
                 SetWindowPos(task->h,NULL,r.left,r.top,r.right-r.left,edge-r.top,
                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
         }
+        if(!fullscreen) d->fullscreen=NULL;
         if(fullscreen&&i==primary) cancel_banners(0);
         if(IsWindowVisible(d->rail)==fullscreen)
             ShowWindow(d->rail,fullscreen?SW_HIDE:SW_SHOWNOACTIVATE);
     }
 }
 static void refresh(void) {
+    previous=ntasks;
+    for(int i=0;i<previous;i++) {
+        prior[i].h=tasks[i].h;prior[i].pid=tasks[i].pid;prior[i].order=tasks[i].order;
+    }
     ntasks=0;
     EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()),collect,0);
+    qsort(tasks,ntasks,sizeof(Task),task_order);
+    for(int i=0;i<ntasks;i++) {
+        Task *t=&tasks[i];
+        t->key=t->member=i;
+        WCHAR *leaf=wcsrchr(t->exe,'\\');
+        int hosted=leaf&&(!_wcsicmp(leaf+1,L"ApplicationFrameHost.exe")||!_wcsicmp(leaf+1,L"python.exe")||
+            !_wcsicmp(leaf+1,L"javaw.exe")||!_wcsicmp(leaf+1,L"rundll32.exe"));
+        for(int j=0;j<i;j++) {
+            Task *other=&tasks[j];
+            if(other->monitor!=t->monitor) continue;
+            int same=t->appid[0]||other->appid[0]?!wcscmp(t->appid,other->appid):
+                !hosted&&(other->pid==t->pid||(t->exe[0]&&!_wcsicmp(t->exe,other->exe)));
+            if(same) { t->key=other->key;break; }
+        }
+    }
     fit_apps(GetForegroundWindow());
     group_pending=1;
     for(int i=nicons-1;i>=0;i--) if(!IsWindow(icons[i].owner)) remove_icon(i);
@@ -604,13 +664,15 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         Task *t=&tasks[i];
         if(t->monitor!=d->monitor||!t->group_size) continue;
         RECT a=d->tasks[i]=(RECT){x,px(d,5),x+width-px(d,4),h-px(d,5)};
+        int group_size=t->group_size;
+        t=&tasks[t->member];
         int on=t->h==GetForegroundWindow();
         box(dc,a,on?wb.selection:wb.panel,px(d,9));
         if(on) fill(dc,(RECT){x+px(d,12),h-3,a.right-px(d,12),h},wb.accent);
         a.left+=px(d,10); a.right-=px(d,8);
-        if(t->group_size>1) {
+        if(group_size>1) {
             WCHAR number[12];
-            swprintf(number,12,L"%d",t->group_size);
+            swprintf(number,12,L"%d",group_size);
             label(dc,d->strong,a,wb.accent,number,DT_RIGHT);
             a.right-=px(d,28);
         }
@@ -660,7 +722,10 @@ static LRESULT CALLBACK popup_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
             ShowWindow(h,SW_HIDE);
             if(GET_X_LPARAM(l)<r.right/2) command=CMD_TILE;
             else PostMessageW(control,WM_HOTKEY,1,0);
-        } else if(y>=px(current,94)) choose(first+(y-px(current,94))/px(current,38));
+        } else if(y>=px(current,94)) {
+            int row=(y-px(current,94))/px(current,38);
+            if(row<rows&&first+row<matches) choose(first+row);
+        }
         return 0;
     }
     case WM_CLOSE: ShowWindow(h,SW_HIDE); return 0;
@@ -705,12 +770,14 @@ static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
     memcpy(&data,copy->lpData,sizeof(data));
     DWORD pid=0;
     if(data.magic!=0x34753423||data.size!=sizeof(data)-8||data.owner!=HandleToULong(h)||
-        !same_desktop(h,&pid)||(!testing&&pid==GetCurrentProcessId())) return FALSE;
+        (h?(!same_desktop(h,&pid)||(!testing&&pid==GetCurrentProcessId())):
+            (!(data.flags&NIF_GUID)||data.action==NIM_ADD||IsEqualGUID(&data.guid,&GUID_NULL)))) return FALSE;
     if((data.flags&NIF_MESSAGE)&&(data.message<WM_USER||data.message>0xffff)) return FALSE;
     int i=0;
     for(;i<nicons;i++) {
         Icon *candidate=&icons[i];
-        if(candidate->pid!=pid) continue;
+        if(h&&candidate->pid!=pid) continue;
+        if(!h&&(!same_desktop(candidate->owner,&pid)||pid!=candidate->pid)) continue;
         if((data.flags&NIF_GUID)?IsEqualGUID(&candidate->guid,&data.guid):
            (candidate->owner==h&&candidate->id==data.id)) break;
     }
@@ -754,11 +821,13 @@ static void notify_click(int i,UINT event,POINT pt) {
     DWORD pid=0;
     if(!item->message||!GetWindowThreadProcessId(item->owner,&pid)||pid!=item->pid) return;
     AllowSetForegroundWindow(pid);
-    if(item->version==NOTIFYICON_VERSION_4) {
-        if(event==WM_RBUTTONUP) event=WM_CONTEXTMENU;
-        else if(event==WM_LBUTTONUP) event=NIN_SELECT;
-        PostMessageW(item->owner,item->message,MAKEWPARAM(pt.x,pt.y),MAKELPARAM(event,item->id));
-    } else PostMessageW(item->owner,item->message,item->id,event);
+    UINT events[]={event,event==WM_RBUTTONUP?WM_CONTEXTMENU:event==WM_LBUTTONUP?NIN_SELECT:0};
+    for(int j=0;j<2&&events[j];j++) {
+        if(j&&item->version<NOTIFYICON_VERSION) break;
+        if(item->version==NOTIFYICON_VERSION_4)
+            PostMessageW(item->owner,item->message,MAKEWPARAM(pt.x,pt.y),MAKELPARAM(events[j],item->id));
+        else PostMessageW(item->owner,item->message,item->id,events[j]);
+    }
 }
 #include "desktop_clipboard.h"
 static void quick_menu(Display *d,POINT p) {
@@ -777,6 +846,8 @@ static void quick_menu(Display *d,POINT p) {
         AppendMenuW(menu,MF_STRING,7,L"Volume down   −5%");
         AppendMenuW(menu,MF_STRING,8,L"Volume up   +5%");
     }
+    AppendMenuW(menu,MF_STRING,18,L"Default output (all roles)");
+    AppendMenuW(menu,MF_STRING,19,L"Default input (all roles)");
     AppendMenuW(menu,MF_STRING,14,L"App volumes");
     int mic=wb_audio(1,0,&muted);
     if(mic>=0) {
@@ -817,6 +888,7 @@ static void quick_menu(Display *d,POINT p) {
     else if(id==5) { nnotices=0; SecureZeroMemory(notices,sizeof(notices)); cancel_banners(0); }
     else if(id==12) tray_menu(d,p,0);
     else if(id==13) { quiet=!quiet; if(quiet) cancel_banners(0); }
+    else if(id==18||id==19) wb_devices(d->rail,p,id==19,0);
     else if(id==14) wb_mixer(d->rail,p);
     else if((id>=6&&id<=8)||(id>=15&&id<=17)) {
         int step=id>=15?id-15:id-6;
@@ -847,7 +919,7 @@ static void click_rail(Display *d,POINT pt,UINT event) {
     for(int i=0;i<nicons;i++) if(PtInRect(&d->notify[i],pt)) {
         notify_click(i,event,p); return;
     }
-    if(event==WM_LBUTTONUP||event==WM_LBUTTONDBLCLK) return;
+    if(event!=WM_LBUTTONDOWN&&!right) return;
     if(PtInRect(&d->tray,pt)) { tray_menu(d,p,right); return; }
     for(int i=0;i<npins;i++) if(PtInRect(&d->pinned[i],pt)) {
         if(!right) command=CMD_ENTRY+pins[i];
@@ -924,7 +996,7 @@ static LRESULT CALLBACK surface_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_KEYDOWN:
         if(h==d->desk) item_key(h,(int)(d-displays),w);
         return 0;
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_LBUTTONDBLCLK: {
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_LBUTTONDBLCLK: {
         POINT p={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
         if(h==d->rail) click_rail(d,p,m);
         else item_mouse(h,d,p,m);
@@ -1050,11 +1122,15 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     if(testing&&m==WM_APP+98) return MAKELONG(ntasks,nicons);
     if(shell_msg&&m==shell_msg) { queue_tasks(); return 0; }
     switch(m) {
+    case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: case 0x0320:
+        if(wb_refresh_colors()) request_rebuild();
+        return 0;
     case WM_DISPLAYCHANGE: request_rebuild(); return 0;
     case WM_CLIPBOARDUPDATE: clip_pending=listening; return 0;
     case WM_TIMECHANGE: redraw(); return 0;
     case WM_TIMER:
         if(w==1) redraw();
+        if(w==4) { KillTimer(h,4); fit_apps(GetForegroundWindow()); }
         if(w==2) { KillTimer(h,2); refresh_pending=0; refresh(); }
         if(w==3) { KillTimer(h,3); rebuild_pending=0; command=CMD_THEME; }
         return 0;
@@ -1080,7 +1156,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
                 break;
             }
         }
-        if(w==18) tray_menu(current,(POINT){current->bounds.right-px(current,200),current->bounds.bottom-current->h},0);
+        if(w==18) tray_menu(current,(POINT){current->bounds.right-px(current,200),current->bounds.bottom-current->h},2);
         if(w==17) switch_window(current);
         if(w==16) command=CMD_CLIP_MENU;
         if(w==7) command=CMD_ENTRY+4;
@@ -1165,10 +1241,23 @@ static int smoke(void) {
     if(!Shell_NotifyIconW(NIM_ADD,&tray)||nicons!=1||!icons[0].image) return 8;
     wcscpy(tray.szTip,L"Update");
     if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||nicons!=1||wcscmp(icons[0].tip,L"Update")) return 9;
+    TrayWire packet={.magic=0x34753423,.size=sizeof(TrayWire)-8,.owner=HandleToULong(sample),
+        .action=NIM_ADD,.flags=NIF_GUID|NIF_MESSAGE,.message=WM_APP+19,.guid={0x12345678},.id=99};
+    COPYDATASTRUCT payload={1,sizeof(packet),&packet};
+    if(!notification(sample,&payload)||nicons!=2) return 33;
+    packet.owner=0;packet.flags=NIF_GUID;packet.action=NIM_SETVERSION;packet.version=NOTIFYICON_VERSION;
+    if(!notification(NULL,&payload)||icons[1].pid!=GetCurrentProcessId()) return 34;
+    notify_click(1,WM_LBUTTONUP,(POINT){0,0});
+    MSG raw;
+    if(!PeekMessageW(&raw,sample,WM_APP+19,WM_APP+19,PM_REMOVE)||raw.lParam!=WM_LBUTTONUP||
+       !PeekMessageW(&raw,sample,WM_APP+19,WM_APP+19,PM_REMOVE)||raw.lParam!=NIN_SELECT) return 35;
+    packet.action=NIM_DELETE;
+    if(!notification(NULL,&payload)||nicons!=1) return 36;
     tray.uVersion=NOTIFYICON_VERSION_4;
     if(!Shell_NotifyIconW(NIM_SETVERSION,&tray)) return 12;
     notify_click(0,WM_RBUTTONUP,(POINT){19,23});
     MSG event;
+    if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=WM_RBUTTONUP) return 31;
     if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||HIWORD(event.lParam)!=41||
        LOWORD(event.lParam)!=WM_CONTEXTMENU||event.wParam!=MAKEWPARAM(19,23)) return 13;
     tray.uFlags=NIF_INFO;
@@ -1195,6 +1284,9 @@ static int smoke(void) {
         area.left,area.top,area.right-area.left,area.bottom-area.top,NULL,NULL,module,NULL);
     refresh(); fit_apps(game);
     if(!game||IsWindowVisible(current->rail)) return 22;
+    fit_apps(NULL);
+    if(IsWindowVisible(current->rail)) return 32;
+    current->hold_until=0;
     fit_apps(NULL);
     if(!IsWindowVisible(current->rail)) return 23;
     DestroyWindow(game);

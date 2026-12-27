@@ -31,8 +31,9 @@ static void parse_exclusions(SearchExclusions *list,const char *bytes,int len) {
 
 static int excluded_path(const SearchExclusions *list,const char *path) {
     if(!list->count) return 0;
-    WCHAR wide[2048];
-    int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,2048)-1;
+    WCHAR wide[4096];
+    int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,4096)-1;
+    if(len<0) return 1;
     for(int i=0;i<len;i++) if(wide[i]==L'/') wide[i]=L'\\';
     for(int p=0;p<len;p++) {
         if(p && wide[p-1]!=L'\\') continue;

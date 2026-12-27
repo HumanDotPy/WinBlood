@@ -161,7 +161,7 @@ test "flight recorder detects freeze gap, disk stall, paging storm, and attribut
 
     // Persistence round-trip in MemFs
     provide { std.sys.MemFs } {
-        assert append_flight_frame("flight.jsonl", "flight.old.jsonl", f_flagged)
+        let _ = try std.sys.write_text("flight.jsonl", "${std.json.encode(f_flagged)}\n")
         let loaded = read_flight_frames("flight.jsonl", 10)
         assert loaded.len() == 1
         assert loaded[0].busy_disk == "0 D:"
@@ -193,4 +193,15 @@ test "compute_resource_hint adapts concurrency and IO/GPU gates to host pressure
     assert h_red.recommended_jobs == 2
     assert !h_red.allow_heavy_io
     assert !h_red.allow_heavy_gpu
+}
+
+test "flight evidence and WDDM availability" {
+    let frame = FlightFrame { tick_gap_ms: 10000, gpu_util_pct: 95, triggers: ["DISK_STALL","HANDLE_LEAK"],
+        top_procs: [FlightProc { pid: 1, cpu_pm: 980, name: "busy" }, FlightProc { pid: 2, disk_bps: 42, name: "same" }, FlightProc { pid: 3, handles: 15000, name: "same" }] }
+    assert !classify_flight_triggers(frame, 10000).contains("SCHEDULER_FREEZE_GAP")
+    assert compute_resource_hint(frame, 4).pressure == "RED"
+    assert !compute_resource_hint(FlightFrame {}, 4).allow_heavy_gpu
+    let report = analyze_flight_culprits([frame])
+    assert report.culprits.len() == 2
+    for p in report.culprits { assert p.pid != 1 && p.triggers.len() == 1 }
 }

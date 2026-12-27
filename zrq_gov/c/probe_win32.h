@@ -184,6 +184,7 @@ typedef struct {
     uint32_t gpu_adapter_count;
     uint32_t gpu_tuple_count;
     // Bounded metadata-only ETW Disk+Net telemetry state, reconciliation & drop counters:
+    uint32_t etw_providers;
     uint32_t etw_state;          // ZRQ_ETW_* (OFF/STARTING/ACTIVE/HELPER/DENIED/ERROR)
     uint32_t etw_last_err;
     uint64_t etw_events_ps;

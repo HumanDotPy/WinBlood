@@ -35,25 +35,7 @@ static void copy_u8_z(const uint8_t* s, size_t n, char* out, size_t cap) {
     out[n] = '\0';
 }
 
-// Convert UTF-8 path to extended-length UTF-16LE (\\?\...) when >= 240 chars
-static int utf8_to_wide_ext(const char* u8, WCHAR* out, int cap) {
-    WCHAR tmp[1024];
-    int n = MultiByteToWideChar(CP_UTF8, 0, u8, -1, tmp, 1023);
-    if (n <= 0) { out[0] = L'\0'; return 0; }
-    for (int i = 0; tmp[i]; ++i) if (tmp[i] == L'/') tmp[i] = L'\\';
-    size_t len = wcslen(tmp);
-    if (len >= 240 && wcsncmp(tmp, L"\\\\?\\", 4) != 0) {
-        if (tmp[0] == L'\\' && tmp[1] == L'\\') {
-            _snwprintf(out, (size_t)cap - 1, L"\\\\?\\UNC\\%ls", tmp + 2);
-        } else {
-            _snwprintf(out, (size_t)cap - 1, L"\\\\?\\%ls", tmp);
-        }
-        out[cap - 1] = L'\0';
-        return (int)wcslen(out);
-    }
-    wcsncpy_s(out, (size_t)cap, tmp, _TRUNCATE);
-    return (int)wcslen(out);
-}
+#include "../../wb_native/c/path.h"
 
 static uint64_t ft_to_unix(const FILETIME* ft) {
     uint64_t t = ((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
@@ -66,7 +48,7 @@ static uint64_t ft_to_unix(const FILETIME* ft) {
 
 int32_t wb_files_list_dir_tsv(const uint8_t* dir_u8, size_t dlen, uint8_t* out_buf, size_t out_cap) {
     if (!dir_u8 || dlen == 0 || !out_buf || out_cap < 32) return 0;
-    char dir[1024]; copy_u8_z(dir_u8, dlen, dir, sizeof(dir));
+    char dir[4096]; if(dlen>=sizeof(dir)) return 0; copy_u8_z(dir_u8, dlen, dir, sizeof(dir));
     WCHAR wdir[1060], wpat[1080];
     if (!utf8_to_wide_ext(dir, wdir, 1060)) return 0;
     size_t wl = wcslen(wdir);
@@ -83,7 +65,7 @@ int32_t wb_files_list_dir_tsv(const uint8_t* dir_u8, size_t dlen, uint8_t* out_b
     do {
         if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
             continue;
-        char un[512];
+        char un[780];
         if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, un, sizeof(un) - 1, NULL, NULL) <= 0) continue;
         int is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
         int is_h = (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ? 1 : 0;
@@ -118,44 +100,55 @@ typedef struct {
     volatile LONGLONG bytes_copied;
 } CopyPool;
 
-static void ensure_dirs_w(const WCHAR* path) {
-    WCHAR tmp[1080];
-    wcsncpy_s(tmp, 1080, path, _TRUNCATE);
-    size_t start = 0;
-    if (wcsncmp(tmp, L"\\\\?\\", 4) == 0) start = 7;
-    else if (tmp[1] == L':') start = 3;
-    for (size_t i = start; tmp[i]; ++i) {
-        if (tmp[i] == L'\\') {
-            tmp[i] = L'\0';
-            CreateDirectoryW(tmp, NULL);
-            tmp[i] = L'\\';
-        }
+// Reject reparse points at every destination component, including existing parents.
+static int copy_directory(WCHAR *path,int create) {
+    WCHAR *p=path;
+    if(!wcsncmp(p,L"\\\\?\\",4)) p+=4;
+    if(!wcsncmp(p,L"UNC\\",4) || !wcsncmp(p,L"\\\\",2)) {
+        p=wcschr(p+(*p=='U'?4:2),'\\');
+        if(!p) return 0;
+        p=wcschr(p+1,'\\');
+        if(!p) return 1;
+    } else if(p[1]==':') p+=2;
+    for(;*p;p++) {
+        if(*p=='\\') continue;
+        while(*p && *p!='\\') p++;
+        WCHAR end=*p; *p=0;
+        DWORD a=GetFileAttributesW(path);
+        if(a==INVALID_FILE_ATTRIBUTES && create && CreateDirectoryW(path,NULL)) a=GetFileAttributesW(path);
+        *p=end;
+        if(a==INVALID_FILE_ATTRIBUTES || !(a&FILE_ATTRIBUTE_DIRECTORY) || (a&FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+        if(!end) break;
     }
-    CreateDirectoryW(tmp, NULL);
+    return 1;
 }
 
-static void collect_copy_tree(const WCHAR* sdir, const WCHAR* ddir, CopyPool* pool, int depth) {
-    if (depth > 32) return;
-    ensure_dirs_w(ddir);
+static void collect_copy_tree(const WCHAR* sdir, WCHAR* ddir, CopyPool* pool, int depth) {
+    if(depth>32 || wcslen(sdir)>1095) { pool->failed++; return; }
     WCHAR pat[1100];
     _snwprintf(pat, 1099, L"%ls\\*", sdir);
     pat[1099] = L'\0';
     WIN32_FIND_DATAW fd;
     HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
-    if (hf == INVALID_HANDLE_VALUE) return;
+    if(hf==INVALID_HANDLE_VALUE && GetLastError()!=ERROR_FILE_NOT_FOUND) { pool->failed++; return; }
+    if(!copy_directory(ddir,1)) { pool->failed++; if(hf!=INVALID_HANDLE_VALUE) FindClose(hf); return; }
+    if(hf==INVALID_HANDLE_VALUE) return;
     do {
         if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
             continue;
+        size_t len=wcslen(fd.cFileName);
+        if((fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||wcslen(sdir)+len>=1098||wcslen(ddir)+len>=1098) { pool->failed++; continue; }
         WCHAR cs[1100], cd[1100];
         _snwprintf(cs, 1099, L"%ls\\%ls", sdir, fd.cFileName); cs[1099] = L'\0';
         _snwprintf(cd, 1099, L"%ls\\%ls", ddir, fd.cFileName); cd[1099] = L'\0';
+        if(!wb_extend(cs,1100)||!wb_extend(cd,1100)) { pool->failed++; continue; }
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             collect_copy_tree(cs, cd, pool, depth + 1);
         } else {
             if (pool->count >= pool->cap) {
                 LONG ncap = pool->cap ? pool->cap * 2 : 1024;
                 CopyJob* nj = (CopyJob*)realloc(pool->jobs, (size_t)ncap * sizeof(CopyJob));
-                if (!nj) continue;
+                if (!nj) { pool->failed++; continue; }
                 pool->jobs = nj; pool->cap = ncap;
             }
             pool->jobs[pool->count].src = _wcsdup(cs);
@@ -164,6 +157,7 @@ static void collect_copy_tree(const WCHAR* sdir, const WCHAR* ddir, CopyPool* po
             pool->count++;
         }
     } while (FindNextFileW(hf, &fd));
+    if(GetLastError()!=ERROR_NO_MORE_FILES) pool->failed++;
     FindClose(hf);
 }
 
@@ -172,7 +166,7 @@ static DWORD WINAPI copy_worker_thr(LPVOID param) {
     for (;;) {
         LONG i = InterlockedIncrement(&pool->next_idx) - 1;
         if (i >= pool->count) break;
-        if (CopyFileW(pool->jobs[i].src, pool->jobs[i].dst, FALSE)) {
+        if (pool->jobs[i].src && pool->jobs[i].dst && CopyFileW(pool->jobs[i].src, pool->jobs[i].dst, TRUE)) {
             InterlockedIncrement(&pool->copied);
             InterlockedAdd64(&pool->bytes_copied, (LONGLONG)pool->jobs[i].size);
         } else {
@@ -183,7 +177,8 @@ static DWORD WINAPI copy_worker_thr(LPVOID param) {
 }
 
 int32_t wb_files_parallel_copy(const uint8_t* src_u8, size_t slen, const uint8_t* dst_u8, size_t dlen, uint32_t workers, uint8_t* out_buf, size_t out_cap) {
-    char s[1024], d[1024];
+    char s[4096], d[4096];
+    if(!slen||!dlen||slen>=sizeof(s)||dlen>=sizeof(d)) return 0;
     copy_u8_z(src_u8, slen, s, sizeof(s));
     copy_u8_z(dst_u8, dlen, d, sizeof(d));
     WCHAR ws[1060], wd[1060];
@@ -192,10 +187,28 @@ int32_t wb_files_parallel_copy(const uint8_t* src_u8, size_t slen, const uint8_t
     ULONGLONG t0 = GetTickCount64();
     CopyPool pool; memset(&pool, 0, sizeof(pool));
     DWORD attr = GetFileAttributesW(ws);
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    // For a single file also check the parent chains, without creating them.
+    if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_DIRECTORY)) {
+        WCHAR *paths[]={ws,wd};
+        for(int i=0;i<2;i++) {
+            WCHAR parent[4096];DWORD len=GetFullPathNameW(paths[i],4096,parent,NULL);
+            if(!len||len>=4096) return 0;
+            WCHAR *leaf=wcsrchr(parent,'\\');
+            if(!leaf) return 0;
+            leaf[1]=0;
+            if(!copy_directory(parent,0)) return 0;
+        }
+    }
+    if(attr==INVALID_FILE_ATTRIBUTES || (attr&FILE_ATTRIBUTE_REPARSE_POINT)) pool.failed++;
+    else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        WCHAR a[4096],b[4096];
+        DWORD na=GetFullPathNameW(ws,4096,a,NULL),nb=GetFullPathNameW(wd,4096,b,NULL);
+        if(!na||!nb||na>=4096||nb>=4096||!copy_directory(ws,0)||
+           (!_wcsnicmp(a,b,na)&&(!b[na]||b[na]=='\\'||a[na-1]=='\\'))) return 0;
         collect_copy_tree(ws, wd, &pool, 0);
     } else if (attr != INVALID_FILE_ATTRIBUTES) {
         pool.jobs = (CopyJob*)calloc(1, sizeof(CopyJob));
+        if(!pool.jobs) return 0;
         pool.cap = 1; pool.count = 1;
         pool.jobs[0].src = _wcsdup(ws);
         pool.jobs[0].dst = _wcsdup(wd);
@@ -213,6 +226,7 @@ int32_t wb_files_parallel_copy(const uint8_t* src_u8, size_t slen, const uint8_t
         th[launched] = CreateThread(NULL, 0, copy_worker_thr, &pool, 0, NULL);
         if (th[launched]) launched++;
     }
+    if(!launched) pool.failed+=pool.count;
     if (launched > 0) {
         WaitForMultipleObjects(launched, th, TRUE, INFINITE);
         for (uint32_t w = 0; w < launched; ++w) CloseHandle(th[w]);
@@ -316,7 +330,7 @@ static BOOL zip_tree(Zip *z,const WCHAR *root,const char *prefix,int depth) {
     BOOL ok=TRUE;
     do {
         if(!wcscmp(fd.cFileName,L".")||!wcscmp(fd.cFileName,L"..")) continue;
-        char name[1024],rel[4096];
+        char name[4096],rel[4096];
         BOOL dir=!!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY);
         if((fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
            !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,fd.cFileName,-1,name,sizeof(name),NULL,NULL)||
@@ -372,7 +386,7 @@ static int pack_folder(const WCHAR *root,const WCHAR *dest,char *report,size_t c
     return result;
 }
 int32_t wb_files_pack_zip(const uint8_t* src,size_t slen,const uint8_t* dest,size_t len,uint8_t* buf,size_t cap) {
-    char s[1024],o[1024];
+    char s[4096],o[4096];
     WCHAR root[1060],out[1060];
     if(slen>=sizeof(s)||len>=sizeof(o)) return 0;
     copy_u8_z(src,slen,s,sizeof(s));
@@ -391,7 +405,7 @@ int32_t wb_files_pack_zip(const uint8_t* src,size_t slen,const uint8_t* dest,siz
 #define FM_FIND_ID   4002
 
 typedef struct {
-    char     name[260];
+    char     name[780];
     char     ext[24];
     uint8_t  is_dir;
     uint8_t  is_hidden;
@@ -400,12 +414,12 @@ typedef struct {
 } FmRow;
 
 typedef struct {
-    char path[1024];
-    char label[64];
+    char path[4096];
+    char label[780];
     char git_branch[64];
     int  scroll_y;
     int  sel_idx;
-    char history[16][1024];
+    char history[16][4096];
     int current, count;
 } FmTab;
 
@@ -421,7 +435,7 @@ static HBRUSH g_fm_bg = NULL, g_fm_inp = NULL;
 
 static FmTab  g_tabs[MAX_FM_TABS];
 static int    g_tab_cnt = 0, g_tab_cur = 0;
-static char   g_closed_tabs[8][1024];
+static char   g_closed_tabs[8][4096];
 static int    g_closed_cnt = 0;
 
 static FmRow* g_rows = NULL;
@@ -512,8 +526,8 @@ static void fm_rebuild_vis(void) {
     for (int i = 0; i < g_row_cnt; ++i) {
         if (!g_show_hidden && g_rows[i].is_hidden) { picked[i]=0; continue; }
         if (g_find_lo[0]) {
-            char lo[260]; size_t j = 0;
-            for (; g_rows[i].name[j] && j < 259; ++j) lo[j] = (char)tolower((unsigned char)g_rows[i].name[j]);
+            char lo[780]; size_t j = 0;
+            for (; g_rows[i].name[j] && j < sizeof(lo)-1; ++j) lo[j] = (char)tolower((unsigned char)g_rows[i].name[j]);
             lo[j] = '\0';
             if (!strstr(lo, g_find_lo)) { picked[i]=0; continue; }
         }
@@ -537,9 +551,9 @@ static void fm_rebuild_vis(void) {
 
 static void fm_detect_git(const char* dir, char* out, size_t cap) {
     out[0] = '\0';
-    char cur[1024]; snprintf(cur, sizeof(cur), "%s", dir);
+    char cur[4096]; snprintf(cur, sizeof(cur), "%s", dir);
     for (int d = 0; d < 6 && cur[0]; ++d) {
-        char hp[1060]; snprintf(hp, sizeof(hp), "%s\\.git\\HEAD", cur);
+        char hp[4120]; snprintf(hp, sizeof(hp), "%s\\.git\\HEAD", cur);
         FILE* fp = fopen(hp, "rb");
         if (fp) {
             char ln[128] = ""; fgets(ln, sizeof(ln) - 1, fp); fclose(fp);
@@ -564,14 +578,17 @@ static int fm_item_path(WCHAR *path,int cap) {
     int n=utf8_to_wide_ext(t->path,path,cap);
     if(!n||n+2>=cap) return 0;
     if(path[n-1]!=L'\\') path[n++]=L'\\';
-    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_rows[g_vis[t->sel_idx]].name,-1,path+n,cap-n)>0;
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_rows[g_vis[t->sel_idx]].name,-1,path+n,cap-n)>0 && wb_extend(path,cap);
 }
 static HICON file_icon,folder_icon;
 
 static void fm_load_dir(const char* input) {
     // Reload may originate from the active tab itself.
-    char dir[1024];
-    if(snprintf(dir,sizeof(dir),"%s",input)>=(int)sizeof(dir)) return;
+    char dir[4096];
+    WCHAR wdir[1060], wpat[1080];
+    if(snprintf(dir,sizeof(dir),"%s",input)>=(int)sizeof(dir)||!utf8_to_wide_ext(dir,wdir,1060)||wcslen(wdir)>1023) {
+        strcpy(g_status,"Could not open folder. Path exceeds the 1023-character navigation limit."); return;
+    }
     address_mode=0;
     FmTab *tab=&g_tabs[g_tab_cur];
     if(!tab->count || strcmp(tab->history[tab->current],dir)) {
@@ -587,8 +604,7 @@ static void fm_load_dir(const char* input) {
     snprintf(g_tabs[g_tab_cur].label, sizeof(g_tabs[g_tab_cur].label), "%s", (bn && bn[1]) ? bn + 1 : dir);
     fm_detect_git(dir, g_tabs[g_tab_cur].git_branch, sizeof(g_tabs[g_tab_cur].git_branch));
 
-    WCHAR wdir[1060], wpat[1080];
-    utf8_to_wide_ext(dir, wdir, 1060);
+
     size_t wl = wcslen(wdir);
     if (wl > 0 && wdir[wl - 1] == L'\\') _snwprintf(wpat, 1079, L"%ls*", wdir);
     else _snwprintf(wpat, 1079, L"%ls\\*", wdir);
@@ -596,9 +612,10 @@ static void fm_load_dir(const char* input) {
 
     fm_clear_selection(); g_vis_cnt=0;
     g_row_cnt = 0;
-    int limited=0;
+    int limited=0,read_error=0;
     WIN32_FIND_DATAW fd;
     HANDLE hf = FindFirstFileExW(wpat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if(hf==INVALID_HANDLE_VALUE) read_error=GetLastError()!=ERROR_FILE_NOT_FOUND;
     if (hf != INVALID_HANDLE_VALUE) {
         do {
             if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
@@ -615,6 +632,7 @@ static void fm_load_dir(const char* input) {
             else r->ext[0] = '\0';
             g_row_cnt++;
         } while (FindNextFileW(hf, &fd));
+        read_error=GetLastError()!=ERROR_NO_MORE_FILES;
         FindClose(hf);
     }
     if(row_capacity>g_row_cnt+512) fm_commit_rows(g_row_cnt);
@@ -624,7 +642,7 @@ static void fm_load_dir(const char* input) {
     snprintf(g_status, sizeof(g_status), "%d items%s%s",g_vis_cnt,
         g_tabs[g_tab_cur].git_branch[0] ? "  ·  git: " : "", g_tabs[g_tab_cur].git_branch);
     if(limited) snprintf(g_status,sizeof(g_status),"Showing the first %d entries",g_row_cnt);
-    else if(hf==INVALID_HANDLE_VALUE) strcpy(g_status,"Could not read this folder.");
+    else if(read_error) strcpy(g_status,"Could not read this folder.");
     if (g_fm_addr) {
         WCHAR wa[1024]={0}; MultiByteToWideChar(CP_UTF8, 0, dir, -1, wa, 1024);
         SetWindowTextW(g_fm_addr, wa);
@@ -708,7 +726,7 @@ static void fm_paint(HWND hwnd) {
         RECT tr = { tx, fsc(6), tx + tab_width-fsc(4), fsc(39) };
         int act = (i == g_tab_cur);
         fm_draw_box(mem, tr, fsc(6), act ? wb.panel : wb.bg, act ? wb.border : wb.bg);
-        WCHAR wl[64]; MultiByteToWideChar(CP_UTF8, 0, g_tabs[i].label, -1, wl, 63);
+        WCHAR wl[280]={0}; MultiByteToWideChar(CP_UTF8, 0, g_tabs[i].label, -1, wl, 280);
         DrawIconEx(mem,tr.left+fsc(10),tr.top+fsc(8),folder_icon,fsc(16),fsc(16),0,NULL,DI_NORMAL);
         if(g_tab_cnt>1) wb_symbol(mem,icons,(RECT){tr.right-fsc(28),tr.top,tr.right,tr.bottom},0xe711,wb.muted);
         RECT lr = { tr.left + fsc(34), tr.top, tr.right - fsc(30), tr.bottom };
@@ -883,19 +901,20 @@ static void fm_layout(HWND hwnd) {
 static void fm_open_selected(void) {
     if (g_vis_cnt <= 0 || g_tabs[g_tab_cur].sel_idx < 0 || g_tabs[g_tab_cur].sel_idx >= g_vis_cnt) return;
     const FmRow* r = &g_rows[g_vis[g_tabs[g_tab_cur].sel_idx]];
-    char full[1280];
+    char full[4878];
     size_t pl = strlen(g_tabs[g_tab_cur].path);
     snprintf(full, sizeof(full), "%s%s%s", g_tabs[g_tab_cur].path, (pl && g_tabs[g_tab_cur].path[pl - 1] == '\\') ? "" : "\\", r->name);
     if (r->is_dir) {
         fm_load_dir(full);
     } else {
-        WCHAR wf[1280]; MultiByteToWideChar(CP_UTF8, 0, full, -1, wf, 1279);
-        ShellExecuteW(NULL, L"open", wf, NULL, NULL, SW_SHOWNORMAL);
+        WCHAR wf[1400];
+        if(!utf8_to_wide_ext(full,wf,1400)||(INT_PTR)ShellExecuteW(NULL,L"open",wf,NULL,NULL,SW_SHOWNORMAL)<=32)
+            strcpy(g_status,"Could not open this file.");
     }
 }
 
 static void fm_go_up(void) {
-    char p[1024]; snprintf(p, sizeof(p), "%s", g_tabs[g_tab_cur].path);
+    char p[4096]; snprintf(p, sizeof(p), "%s", g_tabs[g_tab_cur].path);
     size_t L = strlen(p); while (L > 3 && p[L - 1] == '\\') p[--L] = '\0';
     char* sl = strrchr(p, '\\');
     if (!sl) return;
@@ -954,15 +973,16 @@ static void fm_address(int create) {
 
 static void fm_submit(void) {
     WCHAR value[1024]={0}, path[1060]={0};
-    char dir[1024]={0};
+    char dir[4096]={0};
     GetWindowTextW(g_fm_addr,value,1024);
     if(address_mode) {
         size_t len=wcslen(value);
         if(!len||wcspbrk(value,L"\\/:*?\"<>|")||value[len-1]==L'.'||value[len-1]==L' ') goto invalid;
-        utf8_to_wide_ext(g_tabs[g_tab_cur].path,path,1060);
+        if(!utf8_to_wide_ext(g_tabs[g_tab_cur].path,path,1060)) goto invalid;
         if(wcslen(path)+len+2>=1060) goto invalid;
         if(path[wcslen(path)-1]!=L'\\') wcscat(path,L"\\");
         wcscat(path,value);
+        if(!wb_extend(path,1060)) goto invalid;
         int rename=address_mode==RENAME_ITEM;
         if(!(rename?MoveFileW(rename_source,path):CreateDirectoryW(path,NULL))) {
             snprintf(g_status,sizeof(g_status),"Cannot %s (Windows error %lu). Check the name and permissions.",rename?"rename item":"create folder",GetLastError());
@@ -972,7 +992,7 @@ static void fm_submit(void) {
         strcpy(g_status,rename?"Item renamed.":"Folder created.");
     } else {
         DWORD n=GetFullPathNameW(value,1060,path,NULL);
-        if(!n||n>=1060||!WideCharToMultiByte(CP_UTF8,0,path,-1,dir,sizeof(dir),NULL,NULL)) goto invalid;
+        if(!n||n>=1024||!WideCharToMultiByte(CP_UTF8,0,path,-1,dir,sizeof(dir),NULL,NULL)) goto invalid;
         utf8_to_wide_ext(dir,path,1060);
         DWORD attr=GetFileAttributesW(path);
         if(attr==INVALID_FILE_ATTRIBUTES||!(attr&FILE_ATTRIBUTE_DIRECTORY)) goto invalid;
@@ -1085,11 +1105,17 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd,NULL,FALSE);
             }
             return 0;
+        case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case 0x0320:
+            if(wb_refresh_colors()) {
+                wb_replace_brush(&g_fm_bg,wb.bg); wb_replace_brush(&g_fm_inp,wb.panel);
+                RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
         case WM_GETMINMAXINFO:
             ((MINMAXINFO*)lp)->ptMinTrackSize=(POINT){fsc(720),fsc(380)};
             return 0;
         case WM_DPICHANGED: {
-            g_fm_dpi=HIWORD(wp);
+            g_fm_dpi=wb_fit_dpi(hwnd,HIWORD(wp),900,460,0);
             RECT *r=(RECT*)lp;
             fm_fonts();
             SetWindowPos(hwnd,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
@@ -1321,7 +1347,7 @@ int32_t wb_files_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mod
 
     HRESULT ole=OleInitialize(NULL);
     fm_init_nav();
-    char init_dir[1024]; copy_u8_z(init_u8, ilen, init_dir, sizeof(init_dir));
+    char init_dir[4096]; if(ilen>=sizeof(init_dir)) return -1; copy_u8_z(init_u8, ilen, init_dir, sizeof(init_dir));
     if (!init_dir[0]) snprintf(init_dir, sizeof(init_dir), "C:\\");
     g_tab_cnt = 1; g_tab_cur = 0;
 
@@ -1334,9 +1360,9 @@ int32_t wb_files_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mod
     RegisterClassExW(&wc);
 
     g_fm_hwnd = CreateWindowExW(0, L"WinBloodFilesClass", L"WinBlood Files",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 720, NULL, NULL, hi, NULL);
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 720, NULL, NULL, hi, NULL);
     if (!g_fm_hwnd) return -1;
-    g_fm_dpi = (int)GetDpiForWindow(g_fm_hwnd); if (g_fm_dpi < 96) g_fm_dpi = 96;
+    g_fm_dpi=wb_fit_dpi(g_fm_hwnd,GetDpiForWindow(g_fm_hwnd),900,460,720);
 
     BOOL dark = wb.dark; DWORD corner = DWMWCP_ROUND;
     DwmSetWindowAttribute(g_fm_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));

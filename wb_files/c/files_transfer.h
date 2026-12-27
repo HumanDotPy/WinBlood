@@ -90,7 +90,7 @@ static int fm_destination(POINTL at,WCHAR *path,int cap) {
     if(i<0||i>=g_vis_cnt||!g_rows[g_vis[i]].is_dir) return !fm_dragging;
     if(fm_dragging&&picked[g_vis[i]]) return 0;
     if(path[n-1]!=L'\\') path[n++]=L'\\';
-    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_rows[g_vis[i]].name,-1,path+n,cap-n)>0;
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_rows[g_vis[i]].name,-1,path+n,cap-n)>0&&wb_extend(path,cap);
 }
 static HRESULT STDMETHODCALLTYPE fm_over(IDropTarget *self,DWORD keys,POINTL at,DWORD *effect) {
     FmTarget *t=(FmTarget*)self;

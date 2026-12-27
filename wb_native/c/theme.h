@@ -6,6 +6,35 @@ typedef struct {
     int dark,radius,height,centered,bottom,opacity,hide,glass,system_accent;
 } WBPalette;
 extern WBPalette wb;
+int wb_refresh_colors(void);
+static inline void wb_replace_brush(HBRUSH *brush,COLORREF color) {
+    HBRUSH next=CreateSolidBrush(color);
+    if(!next) return;
+    if(*brush) DeleteObject(*brush);
+    *brush=next;
+}
+
+static inline void wb_settings_notice(void) {
+    WCHAR name[128]; DWORD bytes;
+    if(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,name,sizeof(name),&bytes)&&!_wcsicmp(name,L"Default")) return;
+    MessageBoxW(NULL,L"Windows Settings may appear on the Windows desktop. Press Ctrl+Alt+Backspace to check there.",L"Windows Settings",MB_ICONINFORMATION);
+}
+static inline int wb_fit_dpi(HWND h,int dpi,int minw,int minh,int height) {
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi)) return dpi;
+    int w=mi.rcWork.right-mi.rcWork.left,b=mi.rcWork.bottom-mi.rcWork.top;
+    int fit=w*96/minw;
+    if(fit>b*96/minh) fit=b*96/minh;
+    if(dpi>fit) dpi=fit;
+    if(dpi<48) dpi=48;
+    if(height) {
+        int x=MulDiv(1120,dpi,96),y=MulDiv(height,dpi,96);
+        if(x>w)x=w;
+        if(y>b)y=b;
+        SetWindowPos(h,NULL,mi.rcWork.left+(w-x)/2,mi.rcWork.top+(b-y)/2,x,y,SWP_NOACTIVATE|SWP_NOZORDER);
+    }
+    return dpi;
+}
 
 // Wheel messages are fractions or multiples of a detent. Preserve precision
 // on touchpads and high-resolution mice without changing the system setting.

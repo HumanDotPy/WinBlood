@@ -100,6 +100,7 @@ static WCHAR g_menu_header[128] = L"Requiem Task Manager [HEALTHY]";
 
 // Lightweight Task Manager State (foreground-only refresh!)
 static int g_tm_visible = 0;
+static int skip_pause_gap;
 static int g_tm_paused = 0;
 static int process_menu_open;
 static uint32_t g_tm_refresh_ms = 1000;
@@ -1025,7 +1026,7 @@ static void draw_metric_cell(HDC mem, const TmColSpec* col, int ry, int rh, cons
             break;
         }
         case TM_COL_DISK: {
-            int etw_ok = (g_frame.etw_state == ZRQ_ETW_ACTIVE || g_frame.etw_state == ZRQ_ETW_HELPER);
+            int etw_ok=g_frame.etw_providers&1;
             if (!etw_ok) {
                 snprintf(buf, sizeof(buf), g_frame.etw_state == ZRQ_ETW_STARTING ? "..." : "n/a");
                 c = wb.muted;
@@ -1037,7 +1038,7 @@ static void draw_metric_cell(HDC mem, const TmColSpec* col, int ry, int rh, cons
             break;
         }
         case TM_COL_NET: {
-            int etw_ok = (g_frame.etw_state == ZRQ_ETW_ACTIVE || g_frame.etw_state == ZRQ_ETW_HELPER);
+            int etw_ok=g_frame.etw_providers&2;
             if (!etw_ok) {
                 snprintf(buf, sizeof(buf), g_frame.etw_state == ZRQ_ETW_STARTING ? "..." : "n/a");
                 c = wb.muted;
@@ -1217,7 +1218,7 @@ static void paint_tm(HWND hwnd) {
         add_btn(mem, 108, bx, tb_y + sc(7), sc(64), sc(24), "Export", wb.panel, wb.text); bx += sc(70);
         // Live Disk+Net ETW on-demand toggle (zero UAC in Performance Log Users; explicit UAC approval ONLY if DENIED!)
         if (g_frame.etw_state == ZRQ_ETW_ACTIVE || g_frame.etw_state == ZRQ_ETW_HELPER) {
-            add_btn(mem, 109, bx, tb_y + sc(7), sc(76), sc(24), "ETW: On", wb.panel, wb.ok);
+            add_btn(mem, 109, bx, tb_y + sc(7), sc(76), sc(24), g_frame.etw_providers==3?"ETW: On":"Partial", wb.panel, g_frame.etw_providers==3?wb.ok:wb.warn);
         } else if (g_frame.etw_state == ZRQ_ETW_DENIED) {
             add_btn(mem, 109, bx, tb_y + sc(7), sc(126), sc(24), "Enable ETW (UAC)", wb.panel, wb.text);
         } else {
@@ -1289,8 +1290,8 @@ static void paint_tm(HWND hwnd) {
                 // Line 2: Column Name + Sort Indicator (explicitly shows n/a or ... on missing GPU!)
                 char cl[40];
                 int gpu_missing = (cs->col_id == TM_COL_GPU && g_frame.gpu_pdh_state != ZRQ_GPU_STATE_OK);
-                int etw_missing = ((cs->col_id == TM_COL_DISK || cs->col_id == TM_COL_NET) &&
-                    g_frame.etw_state != ZRQ_ETW_ACTIVE && g_frame.etw_state != ZRQ_ETW_HELPER);
+                int etw_missing=(cs->col_id==TM_COL_DISK&&!(g_frame.etw_providers&1))||
+                    (cs->col_id==TM_COL_NET&&!(g_frame.etw_providers&2));
                 if (is_sort) {
                     snprintf(cl, sizeof(cl), "%s %s", cs->label, (gpu_missing || etw_missing) ? "(wait)" : (g_vm.sort_desc ? "v" : "^"));
                 } else {
@@ -1535,6 +1536,10 @@ static void paint_tm(HWND hwnd) {
             draw_txt(mem,g_f_bold,wb.text,sc(390),body_top,W-sc(408),sc(28),"Command, folder or service status (read-only)",DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
         }
         int y = body_top + sc(30), rh = sc(24), skipped = 0;
+        int count=0;
+        for(int i=0;i<total;i++) if(!flo[0]||ci_contains(arr[i].col0,flo)||ci_contains(arr[i].col1,flo)||ci_contains(arr[i].col4,flo)) count++;
+        int last=count-(body_bot-y-1)/rh;
+        if(g_inv_scroll>last) g_inv_scroll=last>0?last:0;
         for (int i = 0; i < total && y + rh < body_bot; ++i) {
             if (flo[0] && !ci_contains(arr[i].col0, flo) && !ci_contains(arr[i].col1, flo) && !ci_contains(arr[i].col4, flo)) continue;
             if (skipped < g_inv_scroll) { skipped++; continue; }
@@ -1596,6 +1601,8 @@ static void paint_tm(HWND hwnd) {
         snprintf(heading,sizeof(heading),"Recent events     ·     %d critical     ·     %d warnings",crit_cnt,warn_cnt);
         draw_txt(mem,g_f_hdr,crit_cnt?wb.error:warn_cnt?wb.warn:wb.text,sc(18),body_top+sc(132),W-sc(36),sc(26),heading,DT_LEFT|DT_SINGLELINE);
         int y=body_top+sc(170),rh=sc(26);
+        int last=g_flight_cnt-(body_bot-y-1)/rh;
+        if(g_inv_scroll>last) g_inv_scroll=last>0?last:0;
         if(!g_flight_cnt) draw_txt(mem,g_f_ui,wb.muted,sc(18),y,W-sc(36),rh,"No events recorded in this session.",DT_LEFT|DT_SINGLELINE);
         for (int i = 0; i < g_flight_cnt && y + rh < body_bot; ++i) {
             int idx = (g_flight_head - 1 - i - g_inv_scroll + MAX_FLIGHT_LINES * 4) % MAX_FLIGHT_LINES;
@@ -1681,7 +1688,9 @@ static void paint_tm(HWND hwnd) {
         snprintf(status_line, sizeof(status_line),
             "ETW Disk+Net: Off (click 'ETW: Off' to enable live physical Disk MB/s & Network Mbps) · Memory=PrivWS · Right-click for actions");
     }
-    if(!show_diagnostics&&!g_status_msg[0]&&!g_frame.etw_events_lost&&g_frame.etw_state==ZRQ_ETW_ACTIVE)
+    if(!g_status_msg[0]&&g_frame.etw_providers&&g_frame.etw_providers!=3)
+        snprintf(status_line,sizeof(status_line),"ETW %s unavailable (Windows error %u)",g_frame.etw_providers&1?"network":"disk",g_frame.etw_last_err);
+    else if(!show_diagnostics&&!g_status_msg[0]&&!g_frame.etw_events_lost&&g_frame.etw_state==ZRQ_ETW_ACTIVE)
         snprintf(status_line,sizeof(status_line),"%d processes    ·    Disk and network tracking active    ·    %s",
             g_proc_cnt,g_tab==0?"Right-click a process for actions":"Press 1–5 to switch views");
     diagnostic_toggle=(RECT){W-sc(162),H-sc(34),W-sc(14),H-sc(6)};
@@ -1735,6 +1744,13 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetForegroundWindow(hwnd);
             }
             return 0;
+        case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case 0x0320:
+            if(wb_refresh_colors()) {
+                wb_replace_brush(&g_br_bg,wb.bg); wb_replace_brush(&g_br_inp,wb.panel);
+                wb_replace_brush(&g_br_card,wb.surface); wb_replace_brush(&g_br_card2,wb.surface);
+                RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mm = (MINMAXINFO*)lp;
             mm->ptMinTrackSize.x = sc(1080);
@@ -1754,7 +1770,7 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DPICHANGED: {
-            g_dpi = HIWORD(wp); if (g_dpi < 96) g_dpi = 96;
+            g_dpi=wb_fit_dpi(hwnd,HIWORD(wp),1080,540,0);
             const RECT* nr = (const RECT*)lp;
             if (nr) SetWindowPos(hwnd, NULL, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
             recreate_tm_fonts();
@@ -1792,7 +1808,7 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_vm.scroll_row < 0) g_vm.scroll_row = 0;
                 if (g_vm.scroll_row >= g_vm.row_count) g_vm.scroll_row = g_vm.row_count > 0 ? g_vm.row_count - 1 : 0;
             } else {
-                g_inv_scroll += step;
+                if(g_tab!=1) g_inv_scroll += step;
                 if (g_inv_scroll < 0) g_inv_scroll = 0;
             }
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1868,6 +1884,7 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     else if (bid == 107) {
                         g_tm_paused = !g_tm_paused;
+                        if(!g_tm_paused) skip_pause_gap=1;
                         if (g_tm_paused) KillTimer(hwnd, ID_TM_REFRESH); else SetTimer(hwnd, ID_TM_REFRESH, g_tm_refresh_ms, NULL);
                     }
                     else if (bid == 108) { export_snapshot_csv(); }
@@ -1947,6 +1964,7 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == VK_SPACE) {
                 g_tm_paused = !g_tm_paused;
+                        if(!g_tm_paused) skip_pause_gap=1;
                 if (g_tm_paused) KillTimer(hwnd, ID_TM_REFRESH); else SetTimer(hwnd, ID_TM_REFRESH, g_tm_refresh_ms, NULL);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
@@ -2027,6 +2045,9 @@ static void show_context_menu(HWND hwnd) {
     UINT cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(hm);
+    if(cmd) SendMessageW(hwnd,WM_COMMAND,cmd,0);
+}
+static void tray_command(UINT cmd) {
     switch (cmd) {
         case IDM_OPEN_TM:     g_pending_event = 6; break;
         case IDM_SHOW_REPORT: g_pending_event = 1; break;
@@ -2045,6 +2066,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Shell_NotifyIconW(NIM_ADD,&g_nid);
         return 0;
     }
+    if(msg==WM_COMMAND&&!lp) { tray_command(LOWORD(wp));return 0; }
     if (msg == WM_TRAY_ICON) {
         UINT ev = LOWORD(lp);
         if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) { show_context_menu(hwnd); return 0; }
@@ -2117,7 +2139,7 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
     );
     if (g_tm_hwnd) {
         SetPropW(g_tm_hwnd, wmut, (HANDLE)1);
-        g_dpi = (int)GetDpiForWindow(g_tm_hwnd); if (g_dpi < 96) g_dpi = 96;
+        g_dpi=wb_fit_dpi(g_tm_hwnd,GetDpiForWindow(g_tm_hwnd),1080,540,700);
         BOOL dark = wb.dark; DWORD corner = DWMWCP_ROUND;
         DwmSetWindowAttribute(g_tm_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         DwmSetWindowAttribute(g_tm_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
@@ -2136,13 +2158,42 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
 
 void zrq_tray_show_tm(void) { show_tm_window(); }
 
+#include "flight_log.h"
+
 uint64_t zrq_tray_sample_flight_json(uint8_t* dst, size_t cap, uint32_t max_procs) {
     // Zero double-sampling when visible; ultra-low-overhead hidden Flight Recorder (no GPU PDH/TCP/Windows!)
     if (!g_tm_visible || g_frame.ts_ms == 0) {
         zrq_probe_capture_full_ex(&g_frame, g_procs, ZRQ_MAX_PROCS, 0);
         g_proc_cnt = (int)g_frame.proc_count_actual;
     }
-    return zrq_probe_format_frame_json(&g_frame, g_procs, (uint32_t)g_proc_cnt, dst, cap, max_procs);
+    static uint64_t consumed;
+    if((g_tm_visible&&g_tm_paused)||consumed==g_frame.ts_ms) return 0;
+    consumed=g_frame.ts_ms;
+    if(skip_pause_gap) { g_frame.tick_gap_ms=0;skip_pause_gap=0; }
+    // Select witnesses before CPU ranking discards quiet disk/memory outliers.
+    ZrqProcInfo selected[48];
+    unsigned n=0;
+    uint64_t peak[7]={0};
+    int best[7]={0};
+    for(int i=0;i<g_proc_cnt;i++) {
+        const ZrqProcInfo *p=&g_procs[i];
+        if(!p->pid) continue;
+        uint64_t values[]={p->cpu_permille,p->priv_bytes,p->disk_r_bps+p->disk_w_bps,p->handles,p->gpu_util_permille,p->gpu_vram_bytes,p->page_faults_ps};
+        for(unsigned k=0;k<7;k++) if(values[k]>peak[k]) { peak[k]=values[k];best[k]=i; }
+    }
+    for(unsigned k=0;k<7;k++) if(peak[k]) {
+        const ZrqProcInfo *p=&g_procs[best[k]];
+        for(int hop=0;hop<5;hop++) {
+            unsigned j=0;
+            while(j<n&&selected[j].pid!=p->pid) j++;
+            if(j==n) selected[n++]=*p;
+            int i=0;
+            while(i<g_proc_cnt&&g_procs[i].pid!=p->ppid) i++;
+            if(!p->ppid||i==g_proc_cnt||g_procs[i].create_time>p->create_time) break;
+            p=&g_procs[i];
+        }
+    }
+    return zrq_probe_format_frame_json(&g_frame,selected,n,dst,cap,n);
 }
 
 void zrq_tray_push_flight_line(const char* line, size_t len) {
@@ -2218,7 +2269,20 @@ void zrq_tray_shell_open(const char* target, size_t tlen, const char* params, si
     wt[nt] = L'\0';
     const WCHAR* p_arg = NULL;
     if (params && plen > 0) { int np = MultiByteToWideChar(CP_UTF8, 0, params, (int)plen, wp, 511); if (np > 0) { wp[np] = L'\0'; p_arg = wp; } }
-    ShellExecuteW(NULL, L"open", wt, p_arg, NULL, SW_SHOWNORMAL);
+    if(p_arg&&!wcscmp(p_arg,L"--show")) {
+        WCHAR desktop[256]; DWORD bytes;
+        if(GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,desktop,sizeof(desktop),&bytes)&&
+            _wcsicmp(desktop,L"Default")) p_arg=L"--preview";
+        WCHAR path[1024];
+        DWORD n=GetModuleFileNameW(NULL,path,1024);
+        WCHAR *base=n&&n<1000?wcsrchr(path,'\\'):NULL;
+        if(base) {
+            wcscpy(base+1,L"zrq-ui.exe");
+            if(GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES) wcscpy(wt,path);
+        }
+    }
+    if((INT_PTR)ShellExecuteW(NULL,L"open",wt,p_arg,NULL,SW_SHOWNORMAL)<=32)
+        MessageBoxW(NULL,L"Could not open the requested item. Check the installation.",L"Task Manager",MB_ICONWARNING);
 }
 
 void zrq_tray_shutdown(void) {

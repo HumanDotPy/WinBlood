@@ -1035,14 +1035,15 @@ static DWORD WINAPI volume_hotplug_thread(LPVOID arg) {
 // IPC Handlers: v1 Backward-Compat + v2 Binary + Shared Typed JSON Extension API
 // ============================================================================
 
-static void parse_exts_into_spec(const char* ext_ptr, size_t ext_len, Zrqs2QuerySpec* sp) {
+static int parse_exts_into_spec(const char* ext_ptr, size_t ext_len, Zrqs2QuerySpec* sp) {
     size_t s = 0;
-    while (s < ext_len && sp->n_exts < 8) {
+    while (s < ext_len) {
         size_t e = s;
         while (e < ext_len && ext_ptr[e] != ';' && ext_ptr[e] != ',') e++;
         size_t el = e - s;
         if (el > 0 && ext_ptr[s] == '.') { s++; el--; }
-        if (el > 0 && el < 24) {
+        if(!el||el>=24||sp->n_exts>=8) return 0;
+        if (el) {
             int idx = sp->n_exts++;
             for (size_t k = 0; k < el; ++k) sp->exts[idx][k] = (char)g_lo[(uint8_t)ext_ptr[s + k]];
             sp->exts[idx][el] = '\0';
@@ -1050,16 +1051,18 @@ static void parse_exts_into_spec(const char* ext_ptr, size_t ext_len, Zrqs2Query
         }
         s = e + 1;
     }
+    return 1;
 }
 
-static void parse_toks_into_spec(const char* toks_ptr, size_t toks_len, Zrqs2QuerySpec* sp) {
+static int parse_toks_into_spec(const char* toks_ptr, size_t toks_len, Zrqs2QuerySpec* sp) {
     size_t best = 0;
     size_t s = 0;
-    while (s < toks_len && sp->n_toks < 8) {
+    while (s < toks_len) {
         size_t e = s;
         while (e < toks_len && toks_ptr[e] != '\t') e++;
         size_t tl = e - s;
-        if (tl > 0 && tl < 128) {
+        if(tl>=128||(tl&&sp->n_toks>=8)) return 0;
+        if (tl) {
             int idx = sp->n_toks++;
             for (size_t k = 0; k < tl; ++k) sp->toks[idx][k] = g_lo[(uint8_t)toks_ptr[s + k]];
             sp->tok_lens[idx] = tl;
@@ -1068,6 +1071,7 @@ static void parse_toks_into_spec(const char* toks_ptr, size_t toks_len, Zrqs2Que
         }
         s = e + 1;
     }
+    return 1;
 }
 
 static uint32_t handle_query_v1(const uint8_t* req, uint32_t req_len, uint8_t* resp, uint32_t resp_cap, HANDLE caller_tok) {
@@ -1095,9 +1099,10 @@ static uint32_t handle_query_v1(const uint8_t* req, uint32_t req_len, uint8_t* r
     const char* scope_ptr = (const char*)(req + 20);
     const char* ext_ptr = scope_ptr + scope_len;
     const char* toks_ptr = ext_ptr + ext_len;
+    if(scope_len>=sizeof(sp.scope)) { resp[0]=ZRQ_ST_ERR; return 1; }
     if (scope_len > 0 && scope_len < sizeof(sp.scope)) { memcpy(sp.scope, scope_ptr, scope_len); sp.scope[scope_len] = '\0'; }
-    parse_exts_into_spec(ext_ptr, ext_len, &sp);
-    parse_toks_into_spec(toks_ptr, toks_len, &sp);
+    if(!parse_exts_into_spec(ext_ptr, ext_len, &sp)) { resp[0]=ZRQ_ST_ERR; return 1; }
+    if(!parse_toks_into_spec(toks_ptr, toks_len, &sp)) { resp[0]=ZRQ_ST_ERR; return 1; }
 
     Zrqs2Hit* hits = (Zrqs2Hit*)malloc(limit * sizeof(Zrqs2Hit));
     if (!hits) { resp[0] = ZRQ_ST_ERR; return 1; }
@@ -1163,11 +1168,12 @@ static uint32_t handle_query_v2(const uint8_t* req, uint32_t req_len, uint8_t* r
     sp.enforce_perms = 1;
     sp.caller_token = caller_tok;
 
+    if(scope_len>=sizeof(sp.scope)||content_len>=sizeof(sp.content_needle)) { resp[0]=ZRQ_ST_ERR;return 1; }
     const char* p = (const char*)(req + 40);
     if (scope_len > 0 && scope_len < sizeof(sp.scope)) { memcpy(sp.scope, p, scope_len); sp.scope[scope_len] = '\0'; }
     p += scope_len;
-    parse_exts_into_spec(p, ext_len, &sp); p += ext_len;
-    parse_toks_into_spec(p, toks_len, &sp); p += toks_len;
+    if(!parse_exts_into_spec(p, ext_len, &sp)) { resp[0]=ZRQ_ST_ERR; return 1; } p += ext_len;
+    if(!parse_toks_into_spec(p, toks_len, &sp)) { resp[0]=ZRQ_ST_ERR; return 1; } p += toks_len;
     if (content_len > 0 && content_len < sizeof(sp.content_needle)) {
         memcpy(sp.content_needle, p, content_len);
         sp.content_needle[content_len] = '\0';
@@ -1252,8 +1258,8 @@ static uint32_t handle_du(const uint8_t* req, uint32_t req_len, uint8_t* resp, u
 static uint32_t handle_preview(const uint8_t* req, uint32_t req_len, uint8_t* resp, uint32_t resp_cap, HANDLE caller_tok) {
     if (req_len < 4) { resp[0] = ZRQ_ST_ERR; return 1; }
     uint16_t plen = zrq_get_u16(req + 2);
-    if (4u + plen > req_len || plen == 0 || plen >= 1024) { resp[0] = ZRQ_ST_ERR; return 1; }
-    char path[1024];
+    if (4u + plen > req_len || plen == 0 || plen >= 4096) { resp[0] = ZRQ_ST_ERR; return 1; }
+    char path[4096];
     memcpy(path, req + 4, plen);
     path[plen] = '\0';
 
@@ -1507,15 +1513,16 @@ static uint32_t handle_json_api(const uint8_t* req, uint32_t req_len, uint8_t* r
     if (strcmp(op, "query") == 0) {
         Zrqs2QuerySpec sp;
         memset(&sp, 0, sizeof(sp));
-        char drv[8] = "", ext[128] = "", qstr[512] = "", sort_s[24] = "", cont[128] = "";
+        char drv[8] = "", ext[256] = "", qstr[1026] = "", sort_s[24] = "", cont[129] = "";
         if (json_get_str(js, "drive", drv, sizeof(drv)) && drv[0]) sp.drive_lo = g_lo[(uint8_t)drv[0]];
         json_get_str(js, "scope", sp.scope, sizeof(sp.scope));
-        if (json_get_str(js, "ext", ext, sizeof(ext))) parse_exts_into_spec(ext, strlen(ext), &sp);
+        if (json_get_str(js, "ext", ext, sizeof(ext))) if(!parse_exts_into_spec(ext, strlen(ext), &sp)) { resp[0]=ZRQ_ST_ERR; return 1; }
         if (json_get_str(js, "q", qstr, sizeof(qstr))) {
             for (char* c = qstr; *c; ++c) if (*c == ' ') *c = '\t';
-            parse_toks_into_spec(qstr, strlen(qstr), &sp);
+            if(!parse_toks_into_spec(qstr, strlen(qstr), &sp)) { resp[0]=ZRQ_ST_ERR; return 1; }
         }
         if (json_get_str(js, "content", cont, sizeof(cont)) && cont[0]) {
+            if(strlen(cont)>=sizeof(sp.content_needle)) { resp[0]=ZRQ_ST_ERR;return 1; }
             snprintf(sp.content_needle, sizeof(sp.content_needle), "%s", cont);
             sp.content_len = strlen(sp.content_needle);
         }

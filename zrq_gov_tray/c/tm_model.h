@@ -42,7 +42,7 @@ extern "C" {
 #define TM_ROW_PROC      3  // Standalone process row (Details or Tree mode)
 
 typedef struct {
-    char     group_key[96];     // Normalized lowercase grouping key
+    char     group_key[272];     // Normalized lowercase grouping key
     char     display_name[80];  // Friendly app name ("Microsoft Edge", "Antigravity", "Thoth Terminal")
     char     exe_path[260];     // Representative exe path for icon lookup & "Open file location"
     char     gpu_eng_name[20];  // Winning dominant GPU engine label across group
@@ -105,13 +105,13 @@ typedef struct {
     char filter[128];
 
     // Expanded app groups persisted across live refreshes
-    char expanded_keys[TM_MAX_EXPANDED][96];
+    char expanded_keys[TM_MAX_EXPANDED][272];
     int  expanded_count;
 
     // Stable selection identity across live re-sorts
     uint8_t  has_selection;
     uint8_t  sel_is_group;
-    char     sel_group_key[96];
+    char     sel_group_key[272];
     uint32_t sel_pid;
     uint64_t sel_create_time;
     int      selected_row;

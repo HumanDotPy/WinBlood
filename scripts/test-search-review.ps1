@@ -1,0 +1,20 @@
+$ErrorActionPreference='Stop'
+$test=Join-Path $PSScriptRoot '..\.blood\search-review.exe'
+clang "$PSScriptRoot/test-search-review.c" "$PSScriptRoot/../zrq_find_svc/c/zrqs2_engine.c" -o $test -Xlinker advapi32.lib -Xlinker psapi.lib
+if($LASTEXITCODE){throw 'Search fixture compilation failed'}
+$root=Join-Path ([IO.Path]::GetTempPath()) "wb-query-$([guid]::NewGuid())"
+try {
+    [IO.Directory]::CreateDirectory("$root\data") | Out-Null
+    foreach($i in 0..239){
+        $name=if($i -lt 100){'a{0:d3}-needle.txt' -f $i}else{"needle$i.txt"}
+        [IO.File]::WriteAllText("$root\data\$name",'x')
+    }
+    [IO.File]::WriteAllText("$root\data\content-a.txt",('x'*5MB)+"tailtext")
+    [IO.File]::WriteAllText("$root\data\content-b.txt",'tailtext',[Text.Encoding]::Unicode)
+    & $test "$root\data" "$root\fixture.snap" ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    if($LASTEXITCODE){throw 'Search regression'}
+} finally {
+    if([IO.Path]::GetDirectoryName($root) -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and (Split-Path $root -Leaf) -like 'wb-query-*'){
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

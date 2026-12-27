@@ -14,6 +14,7 @@ extern service TrayWin {
         alert_body: [u8]
     ) -> i32 = "zrq_tray_update"
     fn push_flight_summary(line: [u8]) -> () = "zrq_tray_push_flight_line"
+    fn append_frame(path: [u8], backup: [u8], line: [u8]) -> u8 = "zrq_tray_append_frame"
     fn sample_flight_json(mut dst: [u8], max_procs: u32) -> u64 = "zrq_tray_sample_flight_json"
     fn poll_event(wait_ms: u32) -> i32 = "zrq_tray_poll_event"
     fn show_tm() -> () = "zrq_tray_show_tm"
@@ -254,12 +255,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
             } else {
                 ""
             }
-            if zrq_gov.decode_live_flight_frame(raw_fl, 2000) is .Some(fr) {
+            if zrq_gov.decode_live_flight_frame(raw_fl, if refresh_ms > 2000 { refresh_ms.to_u64() } else { 2000 }) is .Some(fr) {
                 let is_anom = !fr.triggers.is_empty()
                 if is_anom || (tick_count % 15 == 0) {
                     TrayWin.push_flight_summary(format_flight_line(fr))
                     if instance_name == "default" {
-                        let _ = zrq_gov.append_flight_frame(flight_path, flight_old, fr)
+                        if TrayWin.append_frame(flight_path, flight_old, "${std.json.encode(fr)}\n") == 0 { TrayWin.push_flight_summary("Could not save Flight Recorder event") }
                     }
                 }
             }

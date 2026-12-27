@@ -67,9 +67,9 @@
 #define SET_HIT_CLOSE     10
 
 typedef struct {
-    char     path[1024];
-    char     display[256];
-    char     subtext[1024];
+    char     path[4096];
+    char     display[780];
+    char     subtext[4096];
     char     snippet[192];
     char     meta_str[64];
     char     calc_raw[128];
@@ -162,7 +162,7 @@ static void record_query_history(const char* q) {
 }
 
 // Rich preview state
-static char           g_prev_key[1024] = "";
+static char           g_prev_key[4096] = "";
 static ReqRichPreview g_rich_prev;
 
 // Dynamic clickable hitboxes recalculated on paint
@@ -374,8 +374,8 @@ static void refresh_preview_now(void) {
     uint64_t svc_sz = r->size;
     uint32_t svc_mt = r->mtime;
     size_t plen = strlen(r->path);
-    if (plen > 0 && plen < 1020) {
-        uint8_t req[1032];
+    if (plen > 0 && plen < 4096) {
+        uint8_t req[4100];
         req[0] = ZRQ_OP_PREVIEW; req[1] = 0; zrq_put_u16(req + 2, (uint16_t)plen);
         memcpy(req + 4, r->path, plen);
         uint32_t rlen = 0;
@@ -523,13 +523,19 @@ static int cmp_cat_hit(const void* a, const void* b) {
     return _stricmp(g_catalog[ca->idx].name, g_catalog[cb->idx].name);
 }
 
+static void invalid_query(void) {
+    g_selected=g_row_count=0;
+    strcpy(g_status_text,"Query too long or invalid. Use up to 8 terms (127 bytes each), 8 extensions (23 each) and one text filter.");
+    schedule_preview();InvalidateRect(g_hwnd,NULL,FALSE);
+}
 static void run_live_query(void) {
+    if(GetWindowTextLengthW(g_edit)>510) { invalid_query();return; }
     WCHAR wtext[512];
     int wlen = GetWindowTextW(g_edit, wtext, 511);
     wtext[wlen < 0 ? 0 : wlen] = L'\0';
     char qtext[1024];
     int ulen = WideCharToMultiByte(CP_UTF8, 0, wtext, -1, qtext, sizeof(qtext) - 1, NULL, NULL);
-    if (ulen <= 0) qtext[0] = '\0';
+    if (ulen<=0) { invalid_query();return; }
 
     char* p = qtext;
     while (*p == ' ' || *p == '\t') p++;
@@ -731,7 +737,7 @@ static void run_live_query(void) {
     if (g_active_cat == REQ_CAT_FILES) qflags |= ZRQ_QFLAG_FILES_ONLY;
     if (g_active_cat == REQ_CAT_FOLDERS) qflags |= ZRQ_QFLAG_DIRS_ONLY;
 
-    char ext[64] = "", content[128] = "", toks_tab[512] = "", query_for_cat[256] = "";
+    char ext[208] = "", content[128] = "", toks_tab[512] = "", query_for_cat[256] = "";
     int n_toks = 0;
 
     char copy[1024];
@@ -742,15 +748,20 @@ static void run_live_query(void) {
         if (tl == 2 && tok[1] == ':' && ((tok[0] >= 'A' && tok[0] <= 'Z') || (tok[0] >= 'a' && tok[0] <= 'z'))) {
             drive = (uint8_t)tok[0];
         } else if (tl > 5 && _strnicmp(tok, "text:", 5) == 0) {
+            if(*content||tl-5>=sizeof(content)) { invalid_query();return; }
             snprintf(content, sizeof(content), "%s", tok + 5);
         } else if (tl > 2 && tok[0]=='*' && tok[1]=='.') {
+            if(*ext||!strlen(tok + 2)||strlen(tok + 2)>=sizeof(ext)) { invalid_query();return; }
             snprintf(ext, sizeof(ext), "%s", tok + 2);
         } else if (tl > 4 && _strnicmp(tok, "ext:", 4) == 0) {
             const char* e = tok + 4; if (*e == '.') e++;
+            if(*ext||!strlen(e)||strlen(e)>=sizeof(ext)) { invalid_query();return; }
             snprintf(ext, sizeof(ext), "%s", e);
         } else if (tl > 8 && _strnicmp(tok, "content:", 8) == 0) {
+            if(*content||tl-8>=sizeof(content)) { invalid_query();return; }
             snprintf(content, sizeof(content), "%s", tok + 8);
         } else if (tl > 3 && _strnicmp(tok, "in:", 3) == 0) {
+            if(*content||tl-3>=sizeof(content)) { invalid_query();return; }
             snprintf(content, sizeof(content), "%s", tok + 3);
         } else if (tl > 3 && _strnicmp(tok, "dm:", 3) == 0) {
             min_mtime = parse_dm_c(tok + 3);
@@ -773,6 +784,7 @@ static void run_live_query(void) {
         } else if (tl > 1 && tok[0] == '<' && parse_size_c(tok + 1) > 0) {
             max_size = parse_size_c(tok + 1);
         } else {
+            if(n_toks>=8||tl>=128||strlen(toks_tab)+tl+1>=sizeof(toks_tab)) { invalid_query();return; }
             if (query_for_cat[0] != '\0') strncat(query_for_cat, " ", sizeof(query_for_cat) - strlen(query_for_cat) - 1);
             strncat(query_for_cat, tok, sizeof(query_for_cat) - strlen(query_for_cat) - 1);
             if (toks_tab[0] != '\0') strncat(toks_tab, "\t", sizeof(toks_tab) - strlen(toks_tab) - 1);
@@ -782,6 +794,15 @@ static void run_live_query(void) {
         tok = strtok(NULL, " \t");
     }
 
+    if(*ext) {
+        int count=0;
+        for(char *x=ext;;) {
+            size_t n=strcspn(x,",;");
+            if(++count>8||!n||n>=24) { invalid_query();return; }
+            if(!x[n]) break;
+            x+=n+1;
+        }
+    }
     char qcat_lo[256];
     to_lower_copy(query_for_cat, qcat_lo, sizeof(qcat_lo));
 
@@ -835,7 +856,7 @@ static void run_live_query(void) {
     uint16_t clen = (uint16_t)strlen(content);
     uint8_t req[ZRQ_MAX_REQ_BYTES];
     int got_v2 = 0;
-    int max_file_rows = MAX_UI_ITEMS;
+    int max_file_rows = g_row_count+48<MAX_UI_ITEMS?g_row_count+48:MAX_UI_ITEMS;
 
     if (40u + slen + elen + tlen + clen <= sizeof(req)) {
         req[0] = ZRQ_OP_QUERY_V2;
@@ -851,11 +872,12 @@ static void run_live_query(void) {
         if (tlen) { memcpy(req + pos, toks_tab, tlen); pos += tlen; }
         if (clen) { memcpy(req + pos, content, clen); pos += clen; }
 
+        for(unsigned offset=0;offset<512 && g_row_count<max_file_rows;offset+=48) {
+        zrq_put_u16(req+6,(uint16_t)offset);
         uint32_t rlen = 0;
         if (zrq_pipe_transact(req, (uint32_t)pos, g_resp_buf, sizeof(g_resp_buf), &rlen) == 0 && rlen >= 37 && g_resp_buf[0] == ZRQ_ST_OK) {
             got_v2 = 1;
             uint64_t total_entries = zrq_get_u64(g_resp_buf + 1);
-            uint64_t matched = zrq_get_u64(g_resp_buf + 9);
             uint64_t us = zrq_get_u64(g_resp_buf + 17);
             uint32_t cnt = zrq_get_u32(g_resp_buf + 33);
             uint32_t rpos = 37;
@@ -888,54 +910,15 @@ static void run_live_query(void) {
                 else snprintf(r->meta_str, sizeof(r->meta_str), "%s", szs);
             }
             snprintf(g_status_text, sizeof(g_status_text),
-                "%llu index matches across %llu live entries in %.2f ms  ·  Right-click for actions · Alt+P Preview",
-                (unsigned long long)matched, (unsigned long long)total_entries, (double)us / 1000.0);
+                "%d visible results · %llu indexed entries · %.2f ms · Alt+P Preview",
+                g_row_count,(unsigned long long)total_entries,(double)us/1000.0);
+            if(clen) strcpy(g_status_text,"Partial text search · up to 256 candidates, 8 MiB per file, 2.5 s per page · UTF-8 or BOM UTF-16");
+            if(cnt<48||clen) break;
+        } else { got_v2=0;break; }
         }
     }
-
-    if (!got_v2 && 20u + slen + elen + tlen <= sizeof(req)) {
-        req[0] = ZRQ_OP_QUERY; req[1] = drive; req[2] = qflags; req[3] = 0;
-        zrq_put_u16(req + 4, 48); zrq_put_u16(req + 6, slen); zrq_put_u16(req + 8, elen); zrq_put_u16(req + 10, tlen);
-        zrq_put_u64(req + 12, min_size);
-        size_t pos = 20;
-        if (slen) { memcpy(req + pos, g_scope, slen); pos += slen; }
-        if (elen) { memcpy(req + pos, ext, elen); pos += elen; }
-        if (tlen) { memcpy(req + pos, toks_tab, tlen); pos += tlen; }
-        uint32_t rlen = 0;
-        if (zrq_pipe_transact(req, (uint32_t)pos, g_resp_buf, sizeof(g_resp_buf), &rlen) == 0 && rlen >= 29 && g_resp_buf[0] == ZRQ_ST_OK) {
-            uint64_t total_entries = zrq_get_u64(g_resp_buf + 1);
-            uint64_t matched = zrq_get_u64(g_resp_buf + 9);
-            uint64_t us = zrq_get_u64(g_resp_buf + 17);
-            uint32_t cnt = zrq_get_u32(g_resp_buf + 25);
-            uint32_t rpos = 29;
-            for (uint32_t i = 0; i < cnt && g_row_count < max_file_rows; ++i) {
-                if (rpos + 19 > rlen) break;
-                uint64_t sz = zrq_get_u64(g_resp_buf + rpos + 8);
-                uint8_t is_dir = g_resp_buf[rpos + 16];
-                uint16_t plen = zrq_get_u16(g_resp_buf + rpos + 17);
-                rpos += 19;
-                if (rpos + plen > rlen) break;
-                UiRow* r = &g_rows[g_row_count++];
-                memset(r, 0, sizeof(*r));
-                size_t cp = plen < sizeof(r->path) - 1 ? plen : sizeof(r->path) - 1;
-                memcpy(r->path, g_resp_buf + rpos, cp); r->path[cp] = '\0'; rpos += plen;
-                if(cp!=plen || omit_path(r->path)) { g_row_count--; continue; }
-                r->size = sz; r->kind = is_dir ? REQ_KIND_DIR : REQ_KIND_FILE;
-                r->recent_idx = -1;
-                split_path_display(r->path, r->display, sizeof(r->display), r->subtext, sizeof(r->subtext));
-                if (is_dir) snprintf(r->meta_str, sizeof(r->meta_str), "Folder");
-                else fmt_size(sz, r->meta_str, sizeof(r->meta_str));
-            }
-            snprintf(g_status_text, sizeof(g_status_text),
-                "%llu index matches across %llu entries in %.1f ms · Right-click for actions · Alt+P Preview",
-                (unsigned long long)matched, (unsigned long long)total_entries, (double)us / 1000.0);
-        } else {
-            snprintf(g_status_text, sizeof(g_status_text), "Index service unreachable (%d local matches)", g_row_count);
-        }
-    }
-
-    if(g_row_count==0 && (got_v2 || g_svc_online))
-        snprintf(g_status_text,sizeof(g_status_text),"No visible matches on this PC");
+    if(!got_v2) strcpy(g_status_text,"Index query unavailable or rejected. Check the service and query limits.");
+    else if(!g_row_count&&!clen) strcpy(g_status_text,"No visible results in the scanned candidates");
     schedule_preview();
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
@@ -975,7 +958,7 @@ static void recreate_fonts_and_layout(void) {
 static void resize_for_preview_state(void) {
     if (!g_hwnd) return;
     POINT pt; GetCursorPos(&pt);
-    HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    HMONITOR hmon = IsWindowVisible(g_hwnd)?MonitorFromWindow(g_hwnd,MONITOR_DEFAULTTONEAREST):MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi; mi.cbSize = sizeof(mi); GetMonitorInfoW(hmon, &mi);
     int w = sc(g_settings.show_preview ? 1120 : 820);
     int h = sc(600);
@@ -1107,8 +1090,8 @@ static void open_row_action(int idx, int reveal_in_explorer, int run_as_admin) {
             r->display, r->path, r->subtext, r->kind);
     }
 
-    WCHAR wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, r->path, -1, wpath, 1023) <= 0) return;
+    WCHAR wpath[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, r->path, -1, wpath, 4096) <= 0) return;
 
     if (!g_preview_mode) hide_popup();
 
@@ -1142,14 +1125,16 @@ static void open_row_action(int idx, int reveal_in_explorer, int run_as_admin) {
         ShellExecuteW(NULL, L"runas", wpath, NULL, NULL, SW_SHOWNORMAL);
     } else {
         const WCHAR* launch_args = (wcsstr(wpath, L"zrq-gov-tray.exe") != NULL) ? L"--show" : NULL;
-        ShellExecuteW(NULL, L"open", wpath, launch_args, NULL, SW_SHOWNORMAL);
+        if((INT_PTR)ShellExecuteW(NULL,L"open",wpath,launch_args,NULL,SW_SHOWNORMAL)<=32)
+            MessageBoxW(NULL,L"Windows could not open this item.",L"Search",MB_ICONWARNING);
+        else if(!_wcsnicmp(wpath,L"ms-settings:",12)) wb_settings_notice();
     }
 }
 
 static void show_file_properties(const UiRow* r) {
     if (!r || !is_fs_path(r->path)) return;
-    WCHAR wpath[1024];
-    if (MultiByteToWideChar(CP_UTF8, 0, r->path, -1, wpath, 1023) <= 0) return;
+    WCHAR wpath[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, r->path, -1, wpath, 4096) <= 0) return;
     SHELLEXECUTEINFOW sei;
     memset(&sei, 0, sizeof(sei));
     sei.cbSize = sizeof(sei);
@@ -1292,7 +1277,10 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     if (msg == WM_SYSKEYDOWN) {
         if (wp == 'P') {
             g_settings.show_preview = !g_settings.show_preview;
-            req_settings_save(&g_settings);
+            if(!req_settings_save(&g_settings)) {
+                    g_settings.show_preview = !g_settings.show_preview;
+                    MessageBoxW(g_hwnd,L"Could not save preferences. The change was undone.",L"Search",MB_ICONWARNING);
+                }
             resize_for_preview_state();
             if (g_settings.show_preview) refresh_preview_now();
             InvalidateRect(g_hwnd, NULL, FALSE);
@@ -1744,7 +1732,7 @@ static void paint_window(HWND hwnd) {
             SelectObject(mem, g_font_mono); SetTextColor(mem, wb.ok);
             DrawTextW(mem, wsn, -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
-            WCHAR wsub[1024]; MultiByteToWideChar(CP_UTF8, 0, r->subtext, -1, wsub, 1023);
+            WCHAR wsub[4096]={0}; MultiByteToWideChar(CP_UTF8, 0, r->subtext, -1, wsub, 4096);
             SelectObject(mem, g_font_sub); SetTextColor(mem, wb.muted);
             DrawTextW(mem, wsub, -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
@@ -1886,20 +1874,32 @@ static void handle_settings_click(POINT pt) {
         switch (g_set_hits[i].id) {
             case SET_HIT_RECENT:
                 g_settings.show_recent = !g_settings.show_recent;
-                req_settings_save(&g_settings);
+                if(!req_settings_save(&g_settings)) {
+                    g_settings.show_recent = !g_settings.show_recent;
+                    MessageBoxW(g_hwnd,L"Could not save preferences. The change was undone.",L"Search",MB_ICONWARNING);
+                }
                 break;
             case SET_HIT_PREVIEW:
                 g_settings.show_preview = !g_settings.show_preview;
-                req_settings_save(&g_settings);
+                if(!req_settings_save(&g_settings)) {
+                    g_settings.show_preview = !g_settings.show_preview;
+                    MessageBoxW(g_hwnd,L"Could not save preferences. The change was undone.",L"Search",MB_ICONWARNING);
+                }
                 resize_for_preview_state();
                 break;
             case SET_HIT_CALC:
                 g_settings.show_calculator = !g_settings.show_calculator;
-                req_settings_save(&g_settings);
+                if(!req_settings_save(&g_settings)) {
+                    g_settings.show_calculator = !g_settings.show_calculator;
+                    MessageBoxW(g_hwnd,L"Could not save preferences. The change was undone.",L"Search",MB_ICONWARNING);
+                }
                 break;
             case SET_HIT_SYSTEM:
                 g_settings.show_system_tools = !g_settings.show_system_tools;
-                req_settings_save(&g_settings);
+                if(!req_settings_save(&g_settings)) {
+                    g_settings.show_system_tools = !g_settings.show_system_tools;
+                    MessageBoxW(g_hwnd,L"Could not save preferences. The change was undone.",L"Search",MB_ICONWARNING);
+                }
                 break;
             case SET_HIT_CLEAR_HIS:
                 req_history_clear(g_recent, &g_recent_count);
@@ -1930,6 +1930,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (wp == ZRQ_HOTKEY_ID) { if (g_visible) hide_popup(); else show_popup(""); }
             return 0;
 
+        case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case 0x0320:
+            if(wb_refresh_colors()) {
+                wb_replace_brush(&g_br_bg,wb.surface); wb_replace_brush(&g_br_input,wb.panel);
+                RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
         case WM_DPICHANGED: {
             g_dpi = HIWORD(wp);
             if (g_dpi < 96) g_dpi = 96;
@@ -2052,7 +2058,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (PtInRect(&g_btn_gear_rc, pt)) { toggle_settings_panel(); return 0; }
                 if (PtInRect(&g_btn_prev_rc, pt)) {
                     g_settings.show_preview = !g_settings.show_preview;
-                    req_settings_save(&g_settings);
+                    if(!req_settings_save(&g_settings)) {
+                    g_settings.show_preview = !g_settings.show_preview;
+                    MessageBoxW(g_hwnd,L"Could not save preferences. The change was undone.",L"Search",MB_ICONWARNING);
+                }
                     resize_for_preview_state();
                     if (g_settings.show_preview) refresh_preview_now();
                     return 0;

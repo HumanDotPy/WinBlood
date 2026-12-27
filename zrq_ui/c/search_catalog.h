@@ -70,7 +70,7 @@ typedef struct {
 // Settings persistence (%LOCALAPPDATA%\ZeroRequiem\search-settings.json)
 void req_settings_defaults(ReqSearchSettings* s);
 void req_settings_load(ReqSearchSettings* s);
-void req_settings_save(const ReqSearchSettings* s);
+int req_settings_save(const ReqSearchSettings* s);
 
 // Recent history persistence (%LOCALAPPDATA%\ZeroRequiem\search-history.jsonl)
 int  req_history_load(ReqRecentItem* items, int max_items);
@@ -83,7 +83,7 @@ void req_fmt_relative_time(uint64_t unix_ts, char* out, size_t cap);
 // App + 100+ Windows Settings + System Tools catalog loader & scorer
 // Per-query directory cache. Never persist visibility or change Explorer settings.
 typedef struct {
-    WCHAR parent[1100];
+    WCHAR parent[4100];
     int hidden;
 } ReqVisibility;
 int req_path_hidden(ReqVisibility *cache,const char *path);

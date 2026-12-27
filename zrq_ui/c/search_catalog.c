@@ -109,17 +109,21 @@ void req_settings_load(ReqSearchSettings* s) {
     s->show_system_tools = (int)jget_u64(buf, "show_system_tools", 1);
 }
 
-void req_settings_save(const ReqSearchSettings* s) {
+int req_settings_save(const ReqSearchSettings* s) {
     char dir[420], path[480];
     get_zrq_data_dir(dir, sizeof(dir));
     snprintf(path, sizeof(path), "%s\\search-settings.json", dir);
-    FILE* fp = fopen(path, "wb");
-    if (!fp) return;
-    fprintf(fp,
+    char tmp[520];
+    snprintf(tmp,sizeof(tmp),"%s.%lu.tmp",path,GetCurrentProcessId());
+    FILE* fp=fopen(tmp,"wbx");
+    if(!fp) return 0;
+    int n=fprintf(fp,
         "{\"show_recent\":%d,\"show_preview\":%d,\"show_calculator\":%d,\"show_system_tools\":%d}\n",
         s->show_recent ? 1 : 0, s->show_preview ? 1 : 0,
         s->show_calculator ? 1 : 0, s->show_system_tools ? 1 : 0);
-    fclose(fp);
+    int ok=n>0 && fflush(fp)==0;
+    if(fclose(fp)==0 && ok && MoveFileExA(tmp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return 1;
+    DeleteFileA(tmp);return 0;
 }
 
 // ============================================================================
@@ -1177,8 +1181,8 @@ void req_rich_preview_load(const char* target, uint8_t kind, int max_thumb_w, in
 // returned local paths, under the caller's token. Cache siblings for one query.
 int req_path_hidden(ReqVisibility *cache,const char *path) {
     if(!path || !path[0] || path[1]!=':' || path[2]!='\\') return 0;
-    WCHAR full[1100]=L"\\\\?\\";
-    if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,full+4,1096)) return 1;
+    WCHAR full[4100]=L"\\\\?\\";
+    if(!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,full+4,4096)) return 1;
     // Walk from the drive outwards. A hidden ancestor rules out the entire
     // subtree. Reuse only complete, case-sensitive components of the last walk.
     size_t common=0;

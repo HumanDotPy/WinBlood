@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "../../wb_native/c/theme.h"
+#include "../../wb_native/c/path.h"
 #include <dwmapi.h>
 #include <commdlg.h>
 #include <windowsx.h>
@@ -186,7 +187,13 @@ static LRESULT CALLBACK photo_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         return 0;
     case WM_CLOSE: action=0; return 0;
     case WM_ERASEBKGND: return 1;
-    case WM_PAINT: {
+    case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case 0x0320:
+            if(wb_refresh_colors()) {
+
+                RedrawWindow(h,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
+        case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
         RECT r; GetClientRect(h,&r); draw(h,dc,r);
         EndPaint(h,&ps); return 0;
@@ -214,6 +221,7 @@ int32_t wb_files_photo(const char *file,size_t len,uint64_t position,uint64_t co
     int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,file,(int)len,path,4095);
     if(!n) { close_viewer(); return -1; }
     path[n]=0;
+    if(!wb_extend(path,4096)) { close_viewer();return -1; }
     if(!viewer) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
         Startup settings={.version=1};

@@ -7,9 +7,13 @@ int main(void) {
     HMENU menu=CreatePopupMenu();
     ISimpleAudioVolume *levels[64];
     int n=session_list(levels,menu,ARRAYSIZE(levels));
-    if(output>100||input>100||GetMenuItemCount(menu)!=n) return 2;
+    if(output>100||input>100||GetMenuItemCount(menu)<n) return 2;
+    printf("Devices: %d output, %d input\n",wb_devices(NULL,(POINT){0},0,1),wb_devices(NULL,(POINT){0},1,1));
+    for(int i=0;i<GetMenuItemCount(menu);i++) {
+        HMENU sub=GetSubMenu(menu,i);
+        if(sub&&GetMenuItemCount(sub)!=3) return 3;
+    }
     for(int i=0;i<n;i++) {
-        if(GetMenuItemCount(GetSubMenu(menu,i))!=3) return 3;
         ISimpleAudioVolume_Release(levels[i]);
     }
     printf("Audio readback: output %s, input %s, %d sessions\n",

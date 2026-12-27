@@ -114,11 +114,11 @@ static void tray_menu(Display *d,POINT pt,int context) {
     if(pick>0&&pick<=count) {
         int i=icon_index(serials[pick-1]);
         if(i>=0) {
-            if(!context&&icons[i].version==NOTIFYICON_VERSION_4) notify_click(i,NIN_KEYSELECT,pt);
+            if(context==2&&icons[i].version>=NOTIFYICON_VERSION) notify_click(i,NIN_KEYSELECT,pt);
             else {
-                notify_click(i,context?WM_RBUTTONDOWN:WM_LBUTTONDOWN,pt);
+                notify_click(i,context==1?WM_RBUTTONDOWN:WM_LBUTTONDOWN,pt);
                 i=icon_index(serials[pick-1]);
-                if(i>=0) notify_click(i,context?WM_RBUTTONUP:WM_LBUTTONUP,pt);
+                if(i>=0) notify_click(i,context==1?WM_RBUTTONUP:WM_LBUTTONUP,pt);
             }
         }
     }

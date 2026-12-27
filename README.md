@@ -2,7 +2,7 @@
 
 [![Windows build](https://github.com/HumanDotPy/WinBlood/actions/workflows/nightly.yml/badge.svg)](https://github.com/HumanDotPy/WinBlood/actions/workflows/nightly.yml)
 
-Native desktop utilities for Windows x64 built with [Blood](https://github.com/anomalyco/blood) and Win32.
+Native desktop utilities for Windows 10 x64 (build 19041 or newer) and Windows 11 x64 built with [Blood](https://github.com/anomalyco/blood) and Win32.
 
 ![WinBlood, Search, Task Manager, Files, Disk and Bar at Windows icon sizes](packaging/icons/preview.png)
 
@@ -40,13 +40,13 @@ WinBlood scrolls one row per wheel notch in Start, Files, Search, Task Manager a
 
 Click a desktop icon and use the arrow keys, Enter or Alt+Enter. Drag a shortcut onto a free cell on any display or swap two items. This changes the WinBlood layout only. Right-click for Open and Properties. F5 refreshes the desktop. A borderless fullscreen app can cover its monitor’s bar. Resizable maximized windows are fitted above the bar without changing Windows’ global work area.
 
-The gear menu controls master volume, per-session app volume on the default output, and microphone level and mute on the default multimedia input. These apply across Windows. Quiet mode suppresses WinBlood notification banners for this session. The latest eight tray messages remain in Notifications until cleared or the host exits. Click a banner to activate its app, or use the close button to dismiss it.
+The gear menu controls master volume, default playback and recording devices for all roles, per-session app volume across active outputs, and microphone level and mute on the default multimedia input. These apply across Windows. Quiet mode suppresses WinBlood notification banners for this session. The latest eight tray messages remain in Notifications until cleared or the host exits. Click a banner to activate its app, or use the close button to dismiss it.
 
 Search Start for Lock this PC, Sign out, Restart this PC or Shut down. Each opens a confirmation menu. These actions affect the entire Windows session. To leave just WinBlood, choose Return to Windows.
 
 Clipboard history starts off. When enabled it keeps up to 16 recent text copies and eight pins in memory. Only items with an owner on the trial desktop are eligible. Large items and items marked for exclusion or special history or cloud handling are skipped. Apps can copy sensitive text without those markers. Choose Stop and clear text history before copying secrets. Leaving the trial clears the list. The Windows clipboard itself remains shared.
 
-Shortcuts other than Return are best effort. Use the gear for audio, power and networking. Choose Reload theme and apps after changing the palette or installing new shortcuts. Right-click a task to move or close it. Click the clock to open the calendar.
+Shortcuts other than Return are best effort. The gear includes native audio controls and Display mode. Power, Wi-Fi, Bluetooth, Network and Sound open Windows Settings, which may appear on the original desktop. Display mode offers a temporary resolution and refresh change. Choose Keep changes within 15 seconds to save it. Test these system-wide changes on a disposable PC. Choose Reload theme and apps after changing the palette or installing new shortcuts. Right-click a task to move or close it. Click the clock to open the calendar.
 
 ## Primary shell testing
 
@@ -69,7 +69,7 @@ To cancel before signing out or recover if Windows ignored the setting, use `./s
 - **Files** — Click a column to sort, then click again to reverse. Modified appears in wider windows. Ctrl-click to toggle rows, Shift-click or Shift+arrow to extend a selection, and Ctrl+A to select visible items. Sorting retains selected files. Filtering removes hidden rows from the group. Drag files into a folder or another window. Hold Ctrl to request a copy. Shift-right-click opens Windows shell actions. Use F2 to rename one item, Ctrl+C/X/V to copy, cut or paste and Alt+Enter for Properties. Ctrl+Tab cycles tabs. Ctrl+Shift+T restores a closed folder. Disk usage opens a map of the active folder. The sidebar follows Windows known folder locations and opens the Windows Recycle Bin. Right-click a folder for Create ZIP archive. The built-in ZIP32 writer stores files without compression, refuses existing destinations, and stops on links, unreadable items and ZIP64 sizes.
 - **Photos** — Open WinBlood Photos or right-click a supported image in Files. Use the arrows to browse, O to open, the wheel to zoom, drag to pan, 0 to fit, 1 for original size, R to rotate and F11 for full screen. Changes affect only the view.
 - **Disk** — The map shows up to 36 of the largest entries. The list ranks up to 128. Percentages use the total across scanned entries. Reparse points, inaccessible paths and folders deeper than 16 levels are skipped. Press F5 to rescan or Backspace to go up.
-- **Search** — Use `text:needle *.rs` for the existing content and extension filters. To hide file and folder results, create `%LOCALAPPDATA%\WinBlood\search-exclude.txt` in UTF-8 with one drive, path or folder name per line. Examples include `W:`, `D:\Builds` and `node_modules`. The next query picks up changes. Use up to 256 rules in a file of at most 32 KiB. Matching ignores case and respects path boundaries. Exclusions apply even with Include hidden. The index and its counts are unchanged. This display filter does not restrict file access.
+- **Search** — Use `text:needle *.rs` for a bounded text scan of up to 256 candidates, 8 MiB per file and a 2.5-second budget checked between files. UTF-8 and BOM-marked UTF-16 are supported. Matching folds ASCII case. The result list is partial. Use up to eight terms of 127 UTF-8 bytes each and eight comma-separated extensions of up to 23 bytes each. To hide file and folder results, create `%LOCALAPPDATA%\WinBlood\search-exclude.txt` in UTF-8 with one drive, path or folder name per line. Examples include `W:`, `D:\Builds` and `node_modules`. The next query picks up changes. Use up to 256 rules in a file of at most 32 KiB. Matching ignores case and respects path boundaries. Exclusions apply even with Include hidden. The index is unchanged. Search refills filtered file pages within a 512-candidate budget. This display filter does not restrict file access.
 
 ## Installing a nightly
 

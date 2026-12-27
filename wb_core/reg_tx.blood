@@ -1,6 +1,4 @@
-/// WinBlood Core — Transactional Per-Component OS Snapshot & Rollback Journal (Pure Blood).
-/// Guarantees that EVERY registry key, scheduled task, IFEO redirect, or folder verb change
-/// records its exact prior state BEFORE applying, and restores cleanly in reverse order!
+/// Serializable rollback plans for model tests. No OS changes or recovery executor.
 namespace wb_core
 
 @derive(std.Json, Eq, Show)

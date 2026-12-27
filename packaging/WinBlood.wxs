@@ -1,6 +1,10 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="WinBlood $(Channel)" Manufacturer="HumanDotPy" Version="$(Version)"
            UpgradeCode="FCED17E9-B1F0-4446-A032-E2D83F19DB6A" Scope="perMachine" InstallerVersion="500">
+    <Property Id="WINBUILDTEXT">
+      <RegistrySearch Id="WindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Bitness="always64"/>
+    </Property>
+    <Launch Condition="Installed OR (VersionNT64 AND WINBUILDTEXT &gt;= &quot;19041&quot; AND WINBUILDTEXT &gt;= 19041)" Message="WinBlood requires Windows 10 x64 build 19041 or newer, or Windows 11 x64."/>
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="This PC already has an equal or newer WinBlood build." />
     <MediaTemplate EmbedCab="yes" />
     <?if $(HasIcon) = 1 ?>

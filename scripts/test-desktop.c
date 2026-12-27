@@ -148,6 +148,21 @@ int wmain(int argc,WCHAR **argv) {
     }
     if(LOWORD(state)!=3||SendMessageW(controller,WM_APP+99,0,0)!=2) return error(18);
     puts("Two Files processes grouped, Task Manager kept separate.");
+    HWND tray=FindWindowW(L"ZrqGovTrayWndClassV2",NULL);
+    if(!tray||!PostMessageW(tray,WM_COMMAND,2002,0)) return error(31);
+    search=await_window(L"ZrqFindPopupClass");
+    if(!search) return error(32);
+    DWORD search_pid=0;
+    GetWindowThreadProcessId(search,&search_pid);
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,search_pid);
+    WCHAR path[2048],expected[2048];DWORD cap=2048;
+    if(!process||!QueryFullProcessImageNameW(process,0,path,&cap)) return error(33);
+    CloseHandle(process);
+    if(!GetFullPathNameW(argv[1],2048,expected,NULL)) return error(34);
+    wcscpy(wcsrchr(expected,'\\')+1,L"zrq-ui.exe");
+    if(_wcsicmp(path,expected)) return error(35);
+    PostMessageW(search,WM_CLOSE,0,0);
+    puts("Task Manager tray command opened sibling Search on the private desktop.");
     if(argc>2&&!capture(bar,L"tasks.bmp")) return error(14);
     HWND f=NULL;
     while((f=FindWindowExW(NULL,f,L"WinBloodFilesClass",NULL))) PostMessageW(f,WM_CLOSE,0,0);

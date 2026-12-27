@@ -126,6 +126,9 @@ test "pure Blood 30-day quarantine cleaner protects fresh files, verifies SHA-25
         assert q is .Ok(ent) && ent.bytes == 16 && ent.expires_unix == 100000 + (30 * 86400)
         assert !(try { std.sys.Fs.exists("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => true })
 
+        let _ = try std.sys.write_text("/tmp_clean/old.tmp", "replacement")
+        assert !restore_quarantined_file(lp, "q_100000_1").is_ok()
+        let _ = try std.sys.Fs.remove("/tmp_clean/old.tmp")
         let r = restore_quarantined_file(lp, "q_100000_1")
         assert r is .Ok(_)
         let restored_txt = try { std.sys.Fs.read_text("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }

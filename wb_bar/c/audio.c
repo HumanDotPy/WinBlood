@@ -5,6 +5,7 @@
 #include <endpointvolume.h>
 #include <audiopolicy.h>
 #include <stdio.h>
+#include <propsys.h>
 
 static const GUID enumerator_class={0xbcde0395,0xe52f,0x467c,{0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e}};
 static const GUID enumerator_iid={0xa95664d2,0x9614,0x4f35,{0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6}};
@@ -44,15 +45,11 @@ done:
 static const GUID manager_iid={0x77aa99a0,0x1bd6,0x484f,{0x8b,0xc7,0x2c,0x65,0x4c,0x9a,0x9b,0x6f}};
 static const GUID session_iid={0xbfb7ff88,0x7239,0x4fc9,{0x8f,0xa2,0x07,0xc9,0x50,0xbe,0x9c,0x6d}};
 static const GUID simple_iid={0x87ce5498,0x68d6,0x44e5,{0x92,0x15,0x6d,0xa4,0x7e,0xf8,0x83,0xd8}};
-static int session_list(ISimpleAudioVolume **levels,HMENU menu,int limit) {
-    IMMDeviceEnumerator *enumerator=NULL;
-    IMMDevice *device=NULL;
+static int append_sessions(IMMDevice *device,ISimpleAudioVolume **levels,HMENU menu,int used,int limit) {
     IAudioSessionManager2 *manager=NULL;
     IAudioSessionEnumerator *sessions=NULL;
-    int count=0,used=0;
-    if(FAILED(CoCreateInstance(&enumerator_class,NULL,CLSCTX_INPROC_SERVER,&enumerator_iid,(void**)&enumerator))||
-       FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator,eRender,eMultimedia,&device))||
-       FAILED(IMMDevice_Activate(device,&manager_iid,CLSCTX_ALL,NULL,(void**)&manager))||
+    int count=0;
+    if(FAILED(IMMDevice_Activate(device,&manager_iid,CLSCTX_ALL,NULL,(void**)&manager))||
        FAILED(IAudioSessionManager2_GetSessionEnumerator(manager,&sessions))||
        FAILED(IAudioSessionEnumerator_GetCount(sessions,&count))) goto done;
     for(int i=0;i<count&&used<limit;i++) {
@@ -93,9 +90,109 @@ next:
 done:
     if(sessions) IAudioSessionEnumerator_Release(sessions);
     if(manager) IAudioSessionManager2_Release(manager);
-    if(device) IMMDevice_Release(device);
-    if(enumerator) IMMDeviceEnumerator_Release(enumerator);
     return used;
+}
+static const PROPERTYKEY friendly={{0xa45c254e,0xdf1c,0x4efd,{0x80,0x20,0x67,0xd1,0x46,0xa8,0x50,0xe0}},14};
+static void device_name(IMMDevice *device,WCHAR *name) {
+    IPropertyStore *store=NULL;
+    PROPVARIANT v={0};
+    wcscpy_s(name,256,L"Audio endpoint");
+    if(SUCCEEDED(IMMDevice_OpenPropertyStore(device,STGM_READ,&store))) {
+        if(SUCCEEDED(IPropertyStore_GetValue(store,&friendly,&v))&&v.vt==VT_LPWSTR&&v.pwszVal)
+            wcsncpy_s(name,256,v.pwszVal,_TRUNCATE);
+        PropVariantClear(&v);
+        IPropertyStore_Release(store);
+    }
+}
+static int session_list(ISimpleAudioVolume **levels,HMENU menu,int limit) {
+    IMMDeviceEnumerator *e=NULL;
+    IMMDeviceCollection *list=NULL;
+    UINT count=0;
+    int used=0;
+    if(SUCCEEDED(CoCreateInstance(&enumerator_class,NULL,CLSCTX_INPROC_SERVER,&enumerator_iid,(void**)&e))) {
+        if(SUCCEEDED(IMMDeviceEnumerator_EnumAudioEndpoints(e,eRender,DEVICE_STATE_ACTIVE,&list))) {
+            IMMDeviceCollection_GetCount(list,&count);
+            for(UINT i=0;i<count&&used<limit;i++) {
+                IMMDevice *d=NULL;
+                if(FAILED(IMMDeviceCollection_Item(list,i,&d))) continue;
+                WCHAR name[256];device_name(d,name);
+                int start=used;
+                used=append_sessions(d,levels,menu,used,limit);
+                if(used>start) InsertMenuW(menu,GetMenuItemCount(menu)-(used-start),MF_BYPOSITION|MF_GRAYED,0,name);
+                IMMDevice_Release(d);
+            }
+            IMMDeviceCollection_Release(list);
+        }
+        IMMDeviceEnumerator_Release(e);
+    }
+    return used;
+}
+
+// Windows PolicyConfigClient, IPolicyConfig. Fail closed if this optional
+// undocumented interface is absent. Preserve the former ID for each role.
+typedef HRESULT (STDMETHODCALLTYPE *SetEndpoint)(IUnknown*,PCWSTR,ERole);
+static LPWSTR default_id(IMMDeviceEnumerator *e,EDataFlow flow,ERole role) {
+    IMMDevice *d=NULL; LPWSTR id=NULL;
+    if(SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(e,flow,role,&d))) {
+        IMMDevice_GetId(d,&id);IMMDevice_Release(d);
+    }
+    return id;
+}
+static int set_default(IMMDeviceEnumerator *e,EDataFlow flow,PCWSTR id) {
+    static const GUID cls={0x870af99c,0x171d,0x4f9e,{0xaf,0x0d,0xe6,0x3d,0xf4,0x0c,0x2b,0xc9}};
+    static const GUID iid={0xf8679f50,0x850a,0x41cf,{0x9c,0x72,0x43,0x0f,0x29,0x02,0x90,0xc8}};
+    IUnknown *policy=NULL;
+    if(FAILED(CoCreateInstance(&cls,NULL,CLSCTX_ALL,&iid,(void**)&policy))) return 0;
+    SetEndpoint set=((SetEndpoint*)policy->lpVtbl)[13];
+    LPWSTR old[3]={0};
+    int ok=1,changed=0;
+    for(int r=0;r<3;r++) if(!(old[r]=default_id(e,flow,r))) ok=0;
+    for(int r=0;ok&&r<3;r++) {
+        if(FAILED(set(policy,id,r))) { ok=0;break; }
+        changed++;
+        LPWSTR now=default_id(e,flow,r);
+        ok=now&&!wcscmp(now,id);
+        CoTaskMemFree(now);
+    }
+    if(!ok) for(int r=0;r<changed;r++) set(policy,old[r],r);
+    for(int r=0;r<3;r++) CoTaskMemFree(old[r]);
+    IUnknown_Release(policy);
+    return ok;
+}
+int wb_devices(HWND owner,POINT pt,int capture,int probe) {
+    EDataFlow flow=capture?eCapture:eRender;
+    IMMDeviceEnumerator *e=NULL; IMMDeviceCollection *list=NULL;
+    HMENU menu=CreatePopupMenu();
+    LPWSTR ids[64]={0},cur=NULL;
+    UINT count=0,n=0;
+    if(SUCCEEDED(CoCreateInstance(&enumerator_class,NULL,CLSCTX_INPROC_SERVER,&enumerator_iid,(void**)&e))) {
+        cur=default_id(e,flow,eMultimedia);
+        if(SUCCEEDED(IMMDeviceEnumerator_EnumAudioEndpoints(e,flow,DEVICE_STATE_ACTIVE,&list))) {
+            IMMDeviceCollection_GetCount(list,&count);
+            for(UINT i=0;i<count&&n<64;i++) {
+                IMMDevice *d=NULL;
+                if(FAILED(IMMDeviceCollection_Item(list,i,&d))) continue;
+                WCHAR name[256];device_name(d,name);
+                if(SUCCEEDED(IMMDevice_GetId(d,&ids[n]))) {
+                    AppendMenuW(menu,MF_STRING|(cur&&!wcscmp(cur,ids[n])?MF_CHECKED:0),n+1,name);
+                    n++;
+                }
+                IMMDevice_Release(d);
+            }
+            IMMDeviceCollection_Release(list);
+        }
+    }
+    if(!probe) {
+        if(!n) AppendMenuW(menu,MF_GRAYED,0,L"No available devices");
+        int pick=TrackPopupMenu(menu,TPM_RETURNCMD,pt.x,pt.y,0,owner,NULL);
+        if(pick>0&&pick<=n&&!set_default(e,flow,ids[pick-1]))
+            MessageBoxW(owner,L"Could not confirm all audio roles. Check Windows sound settings.",L"Audio",MB_ICONWARNING);
+    }
+    for(UINT i=0;i<n;i++) CoTaskMemFree(ids[i]);
+    CoTaskMemFree(cur);
+    if(e) IMMDeviceEnumerator_Release(e);
+    DestroyMenu(menu);
+    return n;
 }
 void wb_mixer(HWND owner,POINT pt) {
     ISimpleAudioVolume *levels[64];

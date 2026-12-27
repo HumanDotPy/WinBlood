@@ -1,6 +1,4 @@
-/// WinBlood Core — Pure Blood SHA-256 (FIPS 180-4) & Signed Release Manifest Engine!
-/// Used by `wb_files` (checksum verification), `wb_disk` (quarantine integrity),
-/// and `wb_setup` (anti-downgrade signed updater with partial-update recovery).
+/// SHA-256 and unsigned file lists for offline comparisons. No publisher authentication.
 namespace wb_core
 
 @overflow(wrap)

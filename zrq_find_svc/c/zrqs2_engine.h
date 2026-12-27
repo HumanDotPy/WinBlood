@@ -225,7 +225,7 @@ typedef struct {
     int      vol_idx;
     uint32_t node_idx;
     uint8_t  is_dir;
-    char     path[1024];
+    char     path[4096];
     char     snippet[192];
 } Zrqs2Hit;
 

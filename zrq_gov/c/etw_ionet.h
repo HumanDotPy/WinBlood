@@ -78,7 +78,7 @@ typedef struct {
     uint64_t per_disk_r_bytes[ZRQ_ETW_MAX_DISKS];
     uint64_t per_disk_w_bytes[ZRQ_ETW_MAX_DISKS];
     uint32_t pid_count;
-    uint32_t pad;
+    uint32_t providers; // bit 0 disk, bit 1 network. Old helpers report unknown (0).
     ZrqEtwPidDelta pids[ZRQ_ETW_MAX_PIDS];
 } ZrqEtwSnapshot;
 

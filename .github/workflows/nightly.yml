@@ -86,6 +86,12 @@ jobs:
           if($LASTEXITCODE){throw 'Audio test build failed'}
           ./.blood/test-audio.exe
           if($LASTEXITCODE){throw 'Audio readback failed'}
+          clang scripts/test-telemetry.c -o .blood/test-telemetry.exe
+          if($LASTEXITCODE){throw 'Telemetry fixture compilation failed'}
+          ./.blood/test-telemetry.exe
+          if($LASTEXITCODE){throw 'Telemetry fixture failed'}
+          ./scripts/test-review.ps1 -Payload $payload
+          ./scripts/test-search-review.ps1
           ./scripts/test-files-transfer.ps1
           ./scripts/test-archive.ps1 -Exe "$payload/wb-files.exe"
           ./scripts/test-desktop.ps1 -Payload $payload
@@ -94,12 +100,14 @@ jobs:
         shell: pwsh
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: ./scripts/test-hosted-install.ps1 -Version "0.3.$env:GITHUB_RUN_NUMBER"
+        run: |
+          ./scripts/build-winblood-msi.ps1 -PublicNightly -Version "0.3.$([int]$env:GITHUB_RUN_NUMBER-1)"
+          ./scripts/test-hosted-install.ps1 -Version "0.3.$env:GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.publish == 'true'
         with:
           name: nightly-msi
-          path: artifacts/*/*.msi*
+          path: artifacts/*/WinBlood-0.3.${{ github.run_number }}-Nightly-x64-UNSIGNED.msi*
           if-no-files-found: error
           retention-days: 7
   release:

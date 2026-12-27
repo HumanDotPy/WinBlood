@@ -1,3 +1,4 @@
+#include "../../wb_native/c/path.h"
 #include "../../wb_native/c/theme.h"
 // WinBlood Disk — Narrow Win32 Tree Scanner & Interactive Squarified Treemap UI (`wb_disk_*`)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -33,10 +34,11 @@ static void sum_subtree(const WCHAR* dir, uint64_t* out_bytes, uint64_t* out_fil
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; // never loop junctions!
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             WCHAR sub[1080];
+            if(L+wcslen(fd.cFileName)+2>=1079) continue;
             if (L > 0 && dir[L - 1] == L'\\') _snwprintf(sub, 1079, L"%ls%ls", dir, fd.cFileName);
             else _snwprintf(sub, 1079, L"%ls\\%ls", dir, fd.cFileName);
             sub[1079] = L'\0';
-            sum_subtree(sub, out_bytes, out_files, depth + 1);
+            if(wb_extend(sub,1080)) sum_subtree(sub, out_bytes, out_files, depth + 1);
         } else {
             *out_bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             *out_files += 1;
@@ -49,10 +51,10 @@ static void record_child(const char *name,const char *path,uint64_t bytes,uint64
 
 int32_t wb_disk_scan_children_tsv(const uint8_t* root_u8, size_t rlen, uint8_t* out_buf, size_t out_cap) {
     if (!root_u8 || rlen == 0 || (out_buf && out_cap < 32)) return 0;
-    char root[1024]; size_t n = rlen < 1023 ? rlen : 1023;
+    char root[4096]; if(rlen>=sizeof(root)) return 0; size_t n=rlen;
     memcpy(root, root_u8, n); root[n] = '\0';
     WCHAR wroot[1024], wpat[1060];
-    if (MultiByteToWideChar(CP_UTF8, 0, root, -1, wroot, 1023) <= 0) return 0;
+    if (utf8_to_wide_ext(root,wroot,1024) <= 0) return 0;
     size_t L = wcslen(wroot);
     if (L > 0 && wroot[L - 1] == L'\\') _snwprintf(wpat, 1059, L"%ls*", wroot);
     else _snwprintf(wpat, 1059, L"%ls\\*", wroot);
@@ -67,17 +69,18 @@ int32_t wb_disk_scan_children_tsv(const uint8_t* root_u8, size_t rlen, uint8_t* 
         if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
             continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        char un[260], ufull[1060];
+        char un[780], ufull[4878];
         if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, un, sizeof(un) - 1, NULL, NULL) <= 0) continue;
         snprintf(ufull, sizeof(ufull), "%s%s%s", root, (root[strlen(root) - 1] == '\\') ? "" : "\\", un);
         uint64_t b = 0, fc = 0;
         int is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
         if (is_d) {
             WCHAR sub[1080];
+            if(L+wcslen(fd.cFileName)+2>=1079) continue;
             if (L > 0 && wroot[L - 1] == L'\\') _snwprintf(sub, 1079, L"%ls%ls", wroot, fd.cFileName);
             else _snwprintf(sub, 1079, L"%ls\\%ls", wroot, fd.cFileName);
             sub[1079] = L'\0';
-            sum_subtree(sub, &b, &fc, 1);
+            if(wb_extend(sub,1080)) sum_subtree(sub, &b, &fc, 1);
         } else {
             b = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             fc = 1;
@@ -96,7 +99,7 @@ int32_t wb_disk_scan_children_tsv(const uint8_t* root_u8, size_t rlen, uint8_t* 
 }
 
 typedef struct {
-    char name[260], path[1060];
+    char name[780], path[4878];
     uint64_t bytes, files;
     int is_dir;
     RECT rc;
@@ -108,7 +111,7 @@ static HWND disk_window;
 static int selected_tile, request_clean;
 static TmTile g_tiles[128];
 static int g_tile_cnt, child_count, smallest;
-static char   g_cur_root[1024] = "C:\\";
+static char   g_cur_root[4096] = "C:\\";
 static uint64_t g_tot_bytes = 0, g_scan_ms = 0;
 static HFONT  g_df_b = NULL, g_df_s = NULL;
 
@@ -350,13 +353,19 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_RBUTTONDOWN: {
-            char p[1024]; snprintf(p, sizeof(p), "%s", g_cur_root);
+            char p[4096]; snprintf(p, sizeof(p), "%s", g_cur_root);
             size_t L = strlen(p); while (L > 3 && p[L - 1] == '\\') p[--L] = '\0';
             char* sl = strrchr(p, '\\');
             if (sl) { if (sl == p + 2 && p[1] == ':') sl[1] = '\0'; else *sl = '\0'; disk_rescan(p); InvalidateRect(hwnd, NULL, FALSE); }
             return 0;
         }
         case WM_ERASEBKGND: return 1;
+        case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case 0x0320:
+            if(wb_refresh_colors()) {
+
+                RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
         case WM_PAINT: paint_disk(hwnd); return 0;
         case WM_DESTROY: wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
     }
@@ -368,8 +377,8 @@ static int disk_messages(void);
 int32_t wb_disk_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mode) {
     (void)preview_mode;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
-    char init_d[1024] = "C:\\";
-    if (init_u8 && ilen > 0) { size_t n = ilen < 1023 ? ilen : 1023; memcpy(init_d, init_u8, n); init_d[n] = '\0'; }
+    char init_d[4096] = "C:\\";
+    if (init_u8 && ilen > 0) { if(ilen>=sizeof(init_d)) return -1; size_t n=ilen; memcpy(init_d, init_u8, n); init_d[n] = '\0'; }
     disk_rescan(init_d);
 
     HINSTANCE hi = GetModuleHandleW(NULL);

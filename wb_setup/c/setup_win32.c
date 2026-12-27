@@ -21,7 +21,7 @@
 #endif
 
 #define WB_COMP_COUNT 5
-#define WB_TARGET_COUNT (WB_COMP_COUNT + 5)
+#define WB_TARGET_COUNT (WB_COMP_COUNT + 4)
 #define TIMER_TRY_EXPIRE 9001
 #define TRY_DURATION_SEC (15 * 60)
 
@@ -52,7 +52,7 @@ static char    g_status[320] = "Windows stays in place. Close Setup to end your 
 static HFONT   g_sf_h = NULL, g_sf_b = NULL, g_sf_n = NULL, g_sf_s = NULL;
 static int setup_focus = -1;
 static RECT personalize_rc = {640,16,788,48};
-static RECT    g_rc_try, g_rc_verify, g_rc_stop_try, g_rc_open_dir;
+static RECT    g_rc_try, g_rc_stop_try, g_rc_open_dir;
 static HANDLE  g_try_procs[8];
 static int     g_try_cnt = 0;
 static int     g_try_rem_sec = 0;
@@ -123,44 +123,6 @@ static void start_try_session(HWND hwnd) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-static void verify_manifest_now(HWND hwnd) {
-    // Invoke ourselves in CLI mode (`wb-setup.exe verify <dist_dir>`) via hidden pipe so Pure Blood SHA-256 checks every binary!
-    WCHAR self[MAX_PATH] = L"", wcmd[820] = L"", wdir[512] = L"";
-    if (GetModuleFileNameW(NULL, self, MAX_PATH - 1) == 0) return;
-    MultiByteToWideChar(CP_UTF8, 0, g_dist_dir, -1, wdir, 511);
-    _snwprintf(wcmd, 819, L"\"%ls\" verify \"%ls\"", self, wdir);
-
-    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
-    HANDLE hr = NULL, hw = NULL;
-    if (!CreatePipe(&hr, &hw, &sa, 0)) return;
-    SetHandleInformation(hr, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si; PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = hw; si.hStdError = hw;
-    memset(&pi, 0, sizeof(pi));
-    char buf[512] = "";
-    DWORD rc = 1;
-    if (CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        CloseHandle(hw); hw = NULL;
-        DWORD n = 0;
-        ReadFile(hr, buf, sizeof(buf) - 1, &n, NULL);
-        buf[n] = '\0';
-        WaitForSingleObject(pi.hProcess, 8000);
-        GetExitCodeProcess(pi.hProcess, &rc);
-        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    }
-    if (hw) CloseHandle(hw);
-    CloseHandle(hr);
-
-    for (char* c = buf; *c; ++c) { if (*c == '\r' || *c == '\n') *c = ' '; }
-    if (rc == 0) snprintf(g_status, sizeof(g_status), "All files passed SHA-256 verification.");
-    else snprintf(g_status, sizeof(g_status), "SHA-256 Manifest Check FAILED: %.260s", buf[0] ? buf : "manifest.txt missing or mismatch");
-    InvalidateRect(hwnd, NULL, FALSE);
-}
-
 static void draw_round(HDC m, RECT r, int rad, COLORREF f, COLORREF b) {
     HBRUSH br = CreateSolidBrush(f); HPEN pn = CreatePen(PS_SOLID, 1, b);
     HGDIOBJ ob = SelectObject(m, br), op = SelectObject(m, pn);
@@ -176,7 +138,7 @@ static void draw_txt(HDC m, HFONT f, COLORREF col, RECT r, const char* s, UINT f
 }
 
 static RECT setup_target(int i) {
-    RECT buttons[]={g_rc_try,g_rc_stop_try,g_rc_verify,g_rc_open_dir,personalize_rc};
+    RECT buttons[]={g_rc_try,g_rc_stop_try,g_rc_open_dir,personalize_rc};
     return i<WB_COMP_COUNT ? g_cards[i].card_rc : buttons[i-WB_COMP_COUNT];
 }
 
@@ -222,12 +184,10 @@ static void paint_setup(HWND hwnd) {
     int by = H - 84;
     g_rc_try      = (RECT){ 24,  by, 260, by + 36 };
     g_rc_stop_try = (RECT){ 270, by, 404, by + 36 };
-    g_rc_verify   = (RECT){ 414, by, 610, by + 36 };
-    g_rc_open_dir = (RECT){ 620, by, 780, by + 36 };
+    g_rc_open_dir = (RECT){ 414, by, 610, by + 36 };
 
     draw_round(mem, g_rc_try,      7, wb.accent, wb.accent);
     draw_round(mem, g_rc_stop_try, 7, g_try_cnt > 0 ? wb.panel : wb.panel, g_try_cnt > 0 ? wb.error : wb.border);
-    draw_round(mem, g_rc_verify,   7, wb.panel, wb.ok);
     draw_round(mem, g_rc_open_dir, 7, wb.panel, wb.border);
 
     char try_lbl[64];
@@ -235,7 +195,6 @@ static void paint_setup(HWND hwnd) {
     else snprintf(try_lbl, sizeof(try_lbl), "Try for 15 minutes");
     draw_txt(mem, g_sf_b, wb.on_accent, g_rc_try, try_lbl, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     draw_txt(mem, g_sf_b, g_try_cnt > 0 ? wb.text : wb.muted, g_rc_stop_try, "End trial", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    draw_txt(mem, g_sf_b, wb.ok, g_rc_verify, "Verify files", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     draw_txt(mem, g_sf_n, wb.text, g_rc_open_dir, "Open folder", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // Footer Status
@@ -289,7 +248,6 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             if (PtInRect(&g_rc_try, pt)) { if(!g_try_cnt) start_try_session(hwnd); return 0; }
             if (PtInRect(&g_rc_stop_try, pt) && g_try_cnt > 0) { stop_try_session(hwnd); return 0; }
-            if (PtInRect(&g_rc_verify, pt)) { verify_manifest_now(hwnd); return 0; }
             if (PtInRect(&g_rc_open_dir, pt)) {
                 WCHAR wd[512]; MultiByteToWideChar(CP_UTF8, 0, g_dist_dir, -1, wd, 511);
                 ShellExecuteW(NULL, L"open", wd, NULL, NULL, SW_SHOWNORMAL);
@@ -298,6 +256,12 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         }
         case WM_ERASEBKGND: return 1;
+        case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED: case 0x0320:
+            if(wb_refresh_colors()) {
+
+                RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            }
+            break;
         case WM_PAINT: paint_setup(hwnd); return 0;
         case WM_DESTROY: wb_drop_frame(hwnd);
             if (g_try_cnt > 0) stop_try_session(hwnd);

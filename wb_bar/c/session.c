@@ -143,11 +143,14 @@ static BOOL CALLBACK find_control(HWND h,LPARAM data) {
 static int rollback(void) {
     if(!visible) return 1;
     // Do not steal focus from the lock screen, UAC, or another desktop.
-    // If the host failed during a secure transition, retain both desktop
-    // handles until the user's input desktop becomes available again.
+    ULONGLONG end=GetTickCount64()+30000;
     while(!active(L"Default")) {
         if(active(name)&&SwitchDesktop(home)) break;
-        Sleep(1000);
+        if(GetTickCount64()>=end) { SetLastError(ERROR_TIMEOUT);return 0; }
+        if(WaitForSingleObject(leave,250)==WAIT_OBJECT_0) {
+            if(!active(name)&&!active(L"Default")) { SetLastError(ERROR_CANCELLED);return 0; }
+            Sleep(100);
+        }
     }
     visible=0;
     return 1;
@@ -186,7 +189,7 @@ static int switch_loop(HWND control,HANDLE child) {
             if(!active(L"Default")||!SwitchDesktop(trial)) break;
             visible=1;
         } else if(rc==WAIT_OBJECT_0+3&&visible) {
-            if(!rollback()) break;
+            if(!rollback()) { result=-1;break; }
             if(!SendMessageTimeoutW(control,WB_KEYS,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&bound)||
                !bound||!RegisterHotKey(NULL,1,WB_MODS,VK_BACK)) break;
         }

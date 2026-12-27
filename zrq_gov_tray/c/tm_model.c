@@ -169,8 +169,8 @@ static int cmp_group_idx(const void* a, const void* b) {
         case TM_COL_NAME:     cmp = _stricmp(ga->display_name, gb->display_name); break;
         case TM_COL_CPU:      cmp = cmp_u64_val(ga->cpu_permille, gb->cpu_permille); break;
         case TM_COL_MEM:      cmp = cmp_u64_val(ga->mem_priv_ws, gb->mem_priv_ws); break;
-        case TM_COL_DISK:     cmp = g_sort_etw_ready ? cmp_u64_val(ga->disk_r_bps + ga->disk_w_bps, gb->disk_r_bps + gb->disk_w_bps) : 0; break;
-        case TM_COL_NET:      cmp = g_sort_etw_ready ? cmp_u64_val(ga->net_tx_bps + ga->net_rx_bps, gb->net_tx_bps + gb->net_rx_bps) : 0; break;
+        case TM_COL_DISK:     cmp = (g_sort_etw_ready&1) ? cmp_u64_val(ga->disk_r_bps + ga->disk_w_bps, gb->disk_r_bps + gb->disk_w_bps) : 0; break;
+        case TM_COL_NET:      cmp = (g_sort_etw_ready&2) ? cmp_u64_val(ga->net_tx_bps + ga->net_rx_bps, gb->net_tx_bps + gb->net_rx_bps) : 0; break;
         case TM_COL_GPU:      cmp = g_sort_gpu_ready ? cmp_u64_val(ga->gpu_util_permille, gb->gpu_util_permille) : 0; break;
         case TM_COL_GPU_MEM:  cmp = cmp_u64_val(ga->gpu_vram_bytes, gb->gpu_vram_bytes); break;
         case TM_COL_COMMIT:   cmp = cmp_u64_val(ga->mem_commit, gb->mem_commit); break;
@@ -197,8 +197,8 @@ static int cmp_proc_idx(const void* a, const void* b) {
         case TM_COL_PID:      cmp = cmp_u64_val(pa->pid, pb->pid); break;
         case TM_COL_CPU:      cmp = cmp_u64_val(pa->cpu_permille, pb->cpu_permille); break;
         case TM_COL_MEM:      cmp = cmp_u64_val(pa->priv_ws_bytes, pb->priv_ws_bytes); break;
-        case TM_COL_DISK:     cmp = g_sort_etw_ready ? cmp_u64_val(pa->disk_r_bps + pa->disk_w_bps, pb->disk_r_bps + pb->disk_w_bps) : 0; break;
-        case TM_COL_NET:      cmp = g_sort_etw_ready ? cmp_u64_val(pa->net_tx_bps + pa->net_rx_bps, pb->net_tx_bps + pb->net_rx_bps) : 0; break;
+        case TM_COL_DISK:     cmp = (g_sort_etw_ready&1) ? cmp_u64_val(pa->disk_r_bps + pa->disk_w_bps, pb->disk_r_bps + pb->disk_w_bps) : 0; break;
+        case TM_COL_NET:      cmp = (g_sort_etw_ready&2) ? cmp_u64_val(pa->net_tx_bps + pa->net_rx_bps, pb->net_tx_bps + pb->net_rx_bps) : 0; break;
         case TM_COL_GPU:      cmp = g_sort_gpu_ready ? cmp_u64_val(pa->gpu_util_permille, pb->gpu_util_permille) : 0; break;
         case TM_COL_GPU_MEM:  cmp = cmp_u64_val(pa->gpu_vram_bytes, pb->gpu_vram_bytes); break;
         case TM_COL_COMMIT:   cmp = cmp_u64_val(pa->priv_bytes, pb->priv_bytes); break;
@@ -304,10 +304,10 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
     g_sort_model = m;
     g_sort_procs = procs;
     g_sort_gpu_ready = (frame && frame->gpu_pdh_state == ZRQ_GPU_STATE_OK) ? 1 : 0;
-    g_sort_etw_ready = (frame && (frame->etw_state == ZRQ_ETW_ACTIVE || frame->etw_state == ZRQ_ETW_HELPER)) ? 1 : 0;
+    g_sort_etw_ready=frame?frame->etw_providers:0;
 
     if (m->view_mode == TM_VIEW_APPS) {
-        // 1. Group matching processes by friendly app identity (e.g. Microsoft Edge, Antigravity, Thoth Terminal)
+        // Group by image path. Resolve embedded browser children to the owning image.
         int proc_to_group[ZRQ_MAX_PROCS];
         for (int i = 0; i < proc_cnt; ++i) proc_to_group[i] = -1;
 
@@ -316,9 +316,20 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
             if (p->pid == 0) continue; // Hide System Idle Process in consumer Apps view (still in Details/Tree!)
             if (!proc_matches_filter(p, flo)) continue;
 
-            const char* disp = p->app_name[0] ? p->app_name : p->name;
-            char gkey[96];
-            to_lower_copy(disp, gkey, sizeof(gkey));
+            const ZrqProcInfo *host=p;
+            for(int hop=0;hop<12&&!_stricmp(host->name,"msedgewebview2.exe");hop++) {
+                int parent=0;
+                while(parent<proc_cnt&&procs[parent].pid!=host->ppid) parent++;
+                if(parent==proc_cnt||!host->ppid||procs[parent].create_time>host->create_time) break;
+                host=&procs[parent];
+            }
+            const char *disp=host->app_name[0]?host->app_name:host->name;
+            char gkey[272],service[128];
+            if(!_stricmp(host->name,"svchost.exe")) {
+                snprintf(service,sizeof(service),"Service Host · PID %u",host->pid);disp=service;
+            }
+            if(disp==service||!host->exe_path[0]) snprintf(gkey,sizeof(gkey),"pid:%u",host->pid);
+            else to_lower_copy(host->exe_path,gkey,sizeof(gkey));
 
             int gidx = -1;
             for (int g = 0; g < m->group_count; ++g) {
@@ -410,9 +421,8 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
         for (int g = 0; g < m->group_count; ++g) order[g] = g;
         if (m->group_count > 1) qsort(order, (size_t)m->group_count, sizeof(int), cmp_group_idx);
 
-        int split_sections = (m->sort_col == TM_COL_NAME);
-        for (int pass = 0; pass < (split_sections ? 2 : 1); ++pass) {
-            if (split_sections) {
+        for (int pass = 0; pass < 2; ++pass) {
+            {
                 int sec_cnt = (pass == 0) ? m->app_group_count : m->bg_group_count;
                 if (sec_cnt == 0) continue;
                 if (m->row_count < TM_MAX_ROWS) {
@@ -428,7 +438,7 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
                 int g = order[k];
                 const TmAppGroup* gr = &m->groups[g];
                 int is_app = (gr->flags & ZRQ_PFLAG_HAS_WINDOW) != 0;
-                if (split_sections && ((pass == 0 && !is_app) || (pass == 1 && is_app))) continue;
+                if (((pass == 0 && !is_app) || (pass == 1 && is_app))) continue;
 
                 TmViewRow* r = &m->rows[m->row_count++];
                 memset(r, 0, sizeof(*r));

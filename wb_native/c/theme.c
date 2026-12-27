@@ -100,6 +100,30 @@ uint8_t wb_native_palette(uint8_t dark,uint64_t bg,uint64_t surface,uint64_t pan
     return 1;
 }
 
+static WBPalette cached[3];
+static int following;
+int wb_refresh_colors(void) {
+    if(!following&&!wb.system_accent) return 0;
+    WBPalette prior=wb;
+    wb=cached[following?(wb_native_light()?1:2):0];
+    if(wb.system_accent) {
+        DWORD value=0,size=sizeof(value);
+        COLORREF accent=RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\DWM",L"AccentColor",
+            RRF_RT_REG_DWORD,NULL,&value,&size)==ERROR_SUCCESS ? value&0xffffff : color(0xFF5257);
+        wb.selection=mix(wb.panel,accent,2);
+        wb.accent=readable(accent);
+        wb.on_accent=luminance(wb.accent)>.179?RGB(0,0,0):RGB(255,255,255);
+    }
+    return memcmp(&prior,&wb,sizeof(wb))!=0;
+}
+uint8_t wb_native_cache(uint8_t slot) {
+    if(slot>2) return 0;
+    cached[slot]=wb;
+    following=slot!=0;
+    if(slot!=1) wb_refresh_colors();
+    return 1;
+}
+
 void wb_personalize(HWND owner) {
     WCHAR file[MAX_PATH]={0};
     if(GetModuleFileNameW(NULL,file,MAX_PATH)>=MAX_PATH) return;

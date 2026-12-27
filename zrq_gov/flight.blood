@@ -5,6 +5,9 @@ namespace zrq_gov
 @derive(std.Json, Eq, Show)
 pub struct FlightProc {
     pub pid: u64 = 0
+    pub created: u64 = 0
+    pub disk_bps: u64 = 0
+    pub gpu_pm: u64 = 0
     pub ppid: u64 = 0
     pub name: str = ""
     pub ancestry: str = ""
@@ -33,6 +36,7 @@ pub struct FlightFrame {
     pub busy_disk: str = ""
     pub net_rx_kbs: u64 = 0
     pub net_tx_kbs: u64 = 0
+    pub gpu_known: bool = false
     pub gpu_util_pct: u64 = 0
     pub gpu_vram_used_mb: u64 = 0
     pub gpu_vram_total_mb: u64 = 0
@@ -44,6 +48,8 @@ pub struct FlightFrame {
 
 @derive(std.Json, Eq, Show)
 pub struct CulpritSummary {
+    pub pid: u64 = 0
+    pub created: u64 = 0
     pub name: str
     pub ancestry: str
     pub spike_frames: u64
@@ -101,6 +107,7 @@ pub fn classify_flight_triggers(f: FlightFrame, expected_tick_ms: u64) -> Vec<st
     if f.cpu_pm >= 850 {
         tr.push("CPU_SATURATION")
     }
+    if f.gpu_util_pct >= 90 { tr.push("GPU_SATURATION") }
     if f.gpu_temp_c >= 85 {
         tr.push("GPU_THERMAL")
     }
@@ -177,8 +184,13 @@ pub fn compute_resource_hint(f: FlightFrame, logical_cores: u64) -> ResourceHint
     }
 
     let allow_heavy_io = f.max_disk_ms_x10 < 150 && f.hard_faults_ps < 100
-    let allow_heavy_gpu = f.gpu_temp_c < 82 && (f.gpu_vram_total_mb == 0 || vram_free >= 1536) && f.gpu_util_pct < 75
-    if !allow_heavy_gpu {
+    let known = f.gpu_known || f.gpu_vram_total_mb > 0 || f.gpu_util_pct > 0
+    if f.gpu_util_pct >= 90 || (f.gpu_vram_total_mb > 0 && pct_of(f.gpu_vram_used_mb, f.gpu_vram_total_mb) >= 88) { sev = 2 }
+    let allow_heavy_gpu = known && f.gpu_temp_c < 82 && (f.gpu_vram_total_mb == 0 || vram_free >= 1536) && f.gpu_util_pct < 75
+    if !known {
+        if sev < 1 { sev = 1 }
+        reasons.push("GPU telemetry unavailable")
+    } else if !allow_heavy_gpu {
         reasons.push("GPU busy/constrained (util=${f.gpu_util_pct}%, vram_free=${vram_free}MB, temp=${f.gpu_temp_c}C)")
     }
 
@@ -207,6 +219,17 @@ pub fn compute_resource_hint(f: FlightFrame, logical_cores: u64) -> ResourceHint
     }
 }
 
+priv fn evidence(p: FlightProc, trigger: str) -> u64 {
+    if trigger == "CPU_SATURATION" { return p.cpu_pm }
+    if trigger == "HANDLE_LEAK" && p.handles >= 10000 { return p.handles }
+    if trigger == "PAGING_STORM" { return p.faults_ps }
+    if trigger == "DISK_STALL" { return p.disk_bps }
+    if trigger == "MEMORY_COMMIT_PRESSURE" { return p.priv_mb }
+    if trigger == "VRAM_PRESSURE" { return p.gpu_mb }
+    if trigger == "GPU_SATURATION" { return p.gpu_pm }
+    0
+}
+
 /// Analyzes persisted or in-memory flight frames to identify the exact culprit process(es)
 /// and parent ancestry behind any freeze, disk stall, paging storm, or CPU/RAM spike.
 pub fn analyze_flight_culprits(frames: [FlightFrame]) -> FlightReport {
@@ -230,14 +253,24 @@ pub fn analyze_flight_culprits(frames: [FlightFrame]) -> FlightReport {
         if f.triggers.is_empty() { continue }
         anomaly_frames += 1
 
-        // Credit top-3 most active processes in this anomaly frame
-        let lim = if f.top_procs.len() > 3 { 3 } else { f.top_procs.len() }
-        for j in 0..lim {
+        for j in 0..f.top_procs.len() {
             let p = f.top_procs[j]
-            if p.name.is_empty() { continue }
+            if p.name.is_empty() || p.pid == 0 { continue }
+            let supported: Vec<str> = []
+            for trigger in f.triggers {
+                let value = evidence(p, trigger)
+                if value == 0 { continue }
+                let leader = true
+                for k in 0..f.top_procs.len() {
+                    let q = f.top_procs[k]
+                    if evidence(q, trigger) > value || (k < j && p.pid == q.pid && p.created == q.created) { leader = false; break }
+                }
+                if leader { supported.push(trigger.clone()) }
+            }
+            if supported.is_empty() { continue }
             let found_idx: i64 = -1
             for k in 0..culprits.len() {
-                if culprits[k].name == p.name {
+                if culprits[k].pid == p.pid && culprits[k].created == p.created && culprits[k].name == p.name {
                     found_idx = k.to_i64()
                     break
                 }
@@ -252,13 +285,14 @@ pub fn analyze_flight_culprits(frames: [FlightFrame]) -> FlightReport {
                 if culprits[ci].ancestry.is_empty() && !p.ancestry.is_empty() {
                     culprits[ci].ancestry = p.ancestry.clone()
                 }
-                for t in f.triggers {
+                for t in supported {
                     if !culprits[ci].triggers.contains(t) {
                         culprits[ci].triggers.push(t.clone())
                     }
                 }
             } else {
                 culprits.push(CulpritSummary {
+                    pid: p.pid, created: p.created,
                     name: p.name.clone(),
                     ancestry: p.ancestry.clone(),
                     spike_frames: 1,
@@ -266,7 +300,7 @@ pub fn analyze_flight_culprits(frames: [FlightFrame]) -> FlightReport {
                     peak_priv_mb: p.priv_mb,
                     peak_io_kbs: p.io_kbs,
                     peak_faults_ps: p.faults_ps,
-                    triggers: f.triggers.clone(),
+                    triggers: supported,
                 })
             }
         }
@@ -298,27 +332,6 @@ pub fn analyze_flight_culprits(frames: [FlightFrame]) -> FlightReport {
         peak_commit_pct: peak_commit,
         culprits,
     }
-}
-
-/// Appends one FlightFrame as JSONL to `log_path`, rotating to `old_path` once > 4 MiB.
-pub fn append_flight_frame(log_path: str, old_path: str, frame: FlightFrame) -> bool needs { std.sys.Fs } {
-    let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(log_path)?) } catch {
-        std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
-    }
-    let existing = existing_opt ?? ""
-    let b = if existing.len() > 4 * 1024 * 1024 {
-        let _ = try { std.sys.write_text(old_path, existing)?; true } catch { std.sys.IoError { .. } => false }
-        std.bytes.Bytes.with_capacity(1024)
-    } else {
-        let tmp = std.bytes.Bytes.with_capacity(existing.len() + 1024)
-        tmp.push_str(existing)
-        tmp
-    }
-    b.push_str(std.json.encode(frame))
-    b.push_byte('\n')
-    let txt = b.to_str() ?? ""
-    try { std.sys.write_text(log_path, txt)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Reads the last `max_frames` FlightFrames from a JSONL flight-recorder file.
@@ -365,6 +378,9 @@ pub fn decode_live_flight_frame(raw_json: str, expected_tick_ms: u64) -> Option<
             if arr.at_view(i) is .Some(it) {
                 all_procs.push(FlightProc {
                     pid: jv_u64(it, "pid"),
+                    created: jv_u64(it, "created"),
+                    disk_bps: jv_u64(it, "disk_r_bps") + jv_u64(it, "disk_w_bps"),
+                    gpu_pm: jv_u64(it, "gpu_pm"),
                     ppid: jv_u64(it, "ppid"),
                     name: jv_str(it, "name"),
                     ancestry: "",
@@ -380,27 +396,26 @@ pub fn decode_live_flight_frame(raw_json: str, expected_tick_ms: u64) -> Option<
         }
     }
 
-    // Attach ancestry chains to the top 10 processes for compact crash forensics
     let top_procs: Vec<FlightProc> = []
-    let top_n = if all_procs.len() > 10 { 10 } else { all_procs.len() }
-    for i in 0..top_n {
-        let p = all_procs[i]
+    for p in all_procs {
         let anc = build_proc_ancestry(p.pid, all_procs.view_of())
-        top_procs.push(FlightProc {
-            pid: p.pid,
-            ppid: p.ppid,
-            name: p.name.clone(),
-            ancestry: anc,
-            cpu_pm: p.cpu_pm,
-            priv_mb: p.priv_mb,
-            ws_mb: p.ws_mb,
-            io_kbs: p.io_kbs,
-            faults_ps: p.faults_ps,
-            handles: p.handles,
-            gpu_mb: p.gpu_mb,
-        })
+        top_procs.push(FlightProc { ancestry: anc, ..p.clone() })
     }
-
+    let wddm = jv_u64(v, "gpu_pdh_state") == 2
+    let total = jv_u64(v, "gpu_vram_total_mb")
+    let used = jv_u64(v, "gpu_vram_used_mb")
+    if wddm && v.get_view("gpus") is .Some(gpus) && gpus.is_array() {
+        let found = false
+        for i in 0..gpus.len() {
+            if gpus.at_view(i) is .Some(g) {
+                let capacity = jv_u64(g, "ded_total_mb")
+                let current = jv_u64(g, "ded_used_mb")
+                if capacity > 0 && (!found || pct_of(current, capacity) > pct_of(used, total)) {
+                    total = capacity; used = current; found = true
+                }
+            }
+        }
+    }
     let base = FlightFrame {
         ts_ms: jv_u64(v, "ts_ms"),
         uptime_sec: jv_u64(v, "uptime_sec"),
@@ -416,9 +431,10 @@ pub fn decode_live_flight_frame(raw_json: str, expected_tick_ms: u64) -> Option<
         busy_disk: jv_str(v, "busy_disk"),
         net_rx_kbs: jv_u64(v, "net_rx_kbs"),
         net_tx_kbs: jv_u64(v, "net_tx_kbs"),
-        gpu_util_pct: jv_u64(v, "gpu_util_pct"),
-        gpu_vram_used_mb: jv_u64(v, "gpu_vram_used_mb"),
-        gpu_vram_total_mb: jv_u64(v, "gpu_vram_total_mb"),
+        gpu_known: wddm || total > 0,
+        gpu_util_pct: if wddm { jv_u64(v, "gpu_wddm_pm") / 10 } else { jv_u64(v, "gpu_util_pct") },
+        gpu_vram_used_mb: used,
+        gpu_vram_total_mb: total,
         gpu_temp_c: jv_u64(v, "gpu_temp_c"),
         severity: "OK",
         triggers: [],

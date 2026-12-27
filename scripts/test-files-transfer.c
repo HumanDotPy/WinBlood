@@ -7,7 +7,13 @@ int main(int argc,char **argv) {
     g_fm_hwnd=CreateWindowW(L"STATIC",L"Transfer test",WS_POPUP,0,0,400,400,NULL,NULL,NULL,NULL);
     REQUIRE(g_rows&&g_vis&&g_fm_hwnd);
     REQUIRE(SUCCEEDED(RegisterDragDrop(g_fm_hwnd,&fm_target.api)));
+    fm_load_dir(argv[2]);
+    REQUIRE(!g_vis_cnt&&!strncmp(g_status,"0 items",7));
     fm_load_dir(argv[1]);
+    int a=0,b=1;
+    g_rows[0].is_dir=1;
+    for(g_sort_desc=0;g_sort_desc<2;g_sort_desc++) REQUIRE(fm_cmp(&a,&b)<0);
+    g_rows[0].is_dir=g_sort_desc=0;
     REQUIRE(g_vis_cnt==3&&pick_count==1);
     fm_select(2,0,1);
     REQUIRE(pick_count==3);
