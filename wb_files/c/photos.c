@@ -163,11 +163,17 @@ static LRESULT CALLBACK photo_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
             InvalidateRect(h,NULL,FALSE);
         }
         return 0;
-    case WM_MOUSEWHEEL:
-        zoom=scale(h)*(GET_WHEEL_DELTA_WPARAM(w)>0?1.2:1/1.2);
+    case WM_MOUSEWHEEL: {
+        static int carry;
+        int steps=wb_wheel_steps(&carry,w);
+        if(!steps) return 0;
+        zoom=scale(h);
+        while(steps>0) { zoom*=1.10; steps--; }
+        while(steps<0) { zoom/=1.10; steps++; }
         if(zoom>16) zoom=16;
         if(zoom<0.01) zoom=0.01;
         InvalidateRect(h,NULL,FALSE); return 0;
+    }
     case WM_KEYDOWN:
         if(w==VK_LEFT||w==VK_RIGHT||w=='O') { action=w==VK_LEFT?1:w==VK_RIGHT?2:3; return 0; }
         if(w==VK_F11||(w==VK_ESCAPE&&full)) { fullscreen(h); return 0; }

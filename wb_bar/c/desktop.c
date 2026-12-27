@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <strsafe.h>
+#include "switcher.h"
 
 int wb_audio(int capture,int step,BOOL *muted);
 void wb_mixer(HWND owner,POINT pt);
@@ -633,7 +634,12 @@ static LRESULT CALLBACK popup_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)w,wb.text); SetBkColor((HDC)w,wb.panel);
         SetDCBrushColor((HDC)w,wb.panel); return (LRESULT)GetStockObject(DC_BRUSH);
-    case WM_MOUSEWHEEL: move_selection(GET_WHEEL_DELTA_WPARAM(w)>0?-3:3); return 0;
+    case WM_MOUSEWHEEL: {
+        static int carry;
+        int steps=wb_wheel_steps(&carry,w);
+        if(steps) move_selection(-steps);
+        return 0;
+    }
     case WM_RBUTTONUP: {
         int y=GET_Y_LPARAM(l)-px(current,94);
         int i=y/px(current,38);
@@ -653,7 +659,7 @@ static LRESULT CALLBACK popup_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         if(y>=r.bottom-px(current,48)) {
             ShowWindow(h,SW_HIDE);
             if(GET_X_LPARAM(l)<r.right/2) command=CMD_TILE;
-            else PostMessageW(control,WM_CLOSE,0,0);
+            else PostMessageW(control,WM_HOTKEY,1,0);
         } else if(y>=px(current,94)) choose(first+(y-px(current,94))/px(current,38));
         return 0;
     }
@@ -807,7 +813,7 @@ static void quick_menu(Display *d,POINT p) {
     current=d;
     if(id==11) switch_window(d);
     else if(id==3) show_desktop(d);
-    else if(id==4) PostMessageW(control,WM_CLOSE,0,0);
+    else if(id==4) PostMessageW(control,WM_HOTKEY,1,0);
     else if(id==5) { nnotices=0; SecureZeroMemory(notices,sizeof(notices)); cancel_banners(0); }
     else if(id==12) tray_menu(d,p,0);
     else if(id==13) { quiet=!quiet; if(quiet) cancel_banners(0); }
@@ -1004,7 +1010,36 @@ static Display *cursor_display(void) {
     for(int i=0;i<ndisplays;i++) if(displays[i].monitor==mon) return &displays[i];
     return &displays[primary];
 }
+static int switchable,keys_bound;
+static int bind_keys(int enable) {
+    if(enable==keys_bound) return 1;
+    if(!enable) {
+        for(int i=1;i<=18;i++) UnregisterHotKey(control,i);
+        keys_bound=0;
+        return 1;
+    }
+    if(!RegisterHotKey(control,1,WB_MODS,VK_BACK)) return 0;
+    UINT keys[]={VK_SPACE,'T','D','E','F','I','M'};
+    for(int i=0;i<7;i++) RegisterHotKey(control,i+2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,keys[i]);
+    RegisterHotKey(control,9,MOD_ALT|MOD_NOREPEAT,VK_SPACE);
+    UINT snap[]={VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN,'N'};
+    for(int i=0;i<5;i++) RegisterHotKey(control,i+10,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,snap[i]);
+    RegisterHotKey(control,18,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'B');
+    RegisterHotKey(control,17,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'W');
+    RegisterHotKey(control,16,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'V');
+    RegisterHotKey(control,15,MOD_CONTROL|MOD_NOREPEAT,VK_ESCAPE);
+    keys_bound=1;
+    return 1;
+}
 static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
+    if(switchable&&m==WB_KEYS) {
+        if(!w) {
+            ShowWindow(start,SW_HIDE);
+            ShowWindow(calendar,SW_HIDE);
+            cancel_banners(0);
+        }
+        return bind_keys(w!=0);
+    }
     // Block only a disposable test host, never the interactive desktop.
     if(testing==3&&m==WM_APP+97) { Sleep(15000); return 0; }
     if(testing&&m==WM_APP+99) {
@@ -1025,7 +1060,11 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         return 0;
     case WM_HOTKEY:
         current=cursor_display();
-        if(w==1) { EndMenu(); stopping=1; }
+        if(w==1) {
+            EndMenu();
+            if(!switchable||!signal_switch(WB_PARK)) stopping=1;
+            return 0;
+        }
         if(w>=10&&w<=14) {
             HWND active=GetForegroundWindow();
             for(int i=0;i<ntasks;i++) if(tasks[i].h==active&&valid(&tasks[i])) {
@@ -1199,21 +1238,11 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
     }
     refresh_desktop();
     if(!rebuild()) return -1;
-    if(!RegisterHotKey(control,1,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_BACK)) return -1;
+    switchable=mode==WB_SWITCHER;
     if(testing) {
         int failure=smoke();
         if(failure) { fprintf(stderr,"desktop smoke failed at %d\n",failure); return -1; }
-    } else {
-        UINT keys[]={VK_SPACE,'T','D','E','F','I','M'};
-        for(int i=0;i<7;i++) RegisterHotKey(control,i+2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,keys[i]);
-        RegisterHotKey(control,9,MOD_ALT|MOD_NOREPEAT,VK_SPACE);
-        UINT snap[]={VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN,'N'};
-        for(int i=0;i<5;i++) RegisterHotKey(control,i+10,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,snap[i]);
-        RegisterHotKey(control,18,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'B');
-        RegisterHotKey(control,17,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'W');
-        RegisterHotKey(control,16,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'V');
-        RegisterHotKey(control,15,MOD_CONTROL|MOD_NOREPEAT,VK_ESCAPE);
-    }
+    } else if(!switchable&&mode!=5&&!bind_keys(1)) return -1;
     shell_msg=RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(control);
     DWORD low[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZESTART,EVENT_OBJECT_DESTROY,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND};
@@ -1271,7 +1300,7 @@ int32_t wb_bar_execute(uint32_t id) {
 int32_t wb_bar_host_close(void) {
     for(int i=0;i<5;i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
     stop_clips();
-    for(int i=1;i<=18;i++) UnregisterHotKey(control,i);
+    bind_keys(0);
     DeregisterShellHookWindow(control);
     for(int i=0;i<2;i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
     release_displays();

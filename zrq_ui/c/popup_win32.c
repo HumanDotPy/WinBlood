@@ -2006,8 +2006,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (LOWORD(wp) == WA_INACTIVE && g_visible && !g_preview_mode && !g_in_context_menu) hide_popup();
             return 0;
 
-        case WM_MOUSEWHEEL:
-            if (!g_settings_open) move_selection(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -3 : 3);
+        case WM_MOUSEWHEEL: {
+            static int carry;
+            int steps=wb_wheel_steps(&carry,wp);
+            if(!g_settings_open&&steps) move_selection(-steps);
+        }
             return 0;
 
         case WM_RBUTTONUP: {

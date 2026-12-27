@@ -15,9 +15,11 @@ Native desktop utilities for Windows x64 built with [Blood](https://github.com/a
 
 ## Desktop trial
 
+**WinBlood Desktop Switcher** (`wb-bar.exe --switcher`) starts in the background on Windows. Press **Ctrl+Alt+Backspace** to switch to WinBlood. Press it again to return to Windows. The host and open windows stay alive. The shortcut is reserved for the current session only. Launch **Return to Windows** (`wb-bar.exe --return`) to stop the switcher and release the shortcut. Start the switcher again after signing in if desired.
+
 **WinBlood Desktop Trial** (`wb-bar.exe --desktop`) opens a separate Windows desktop with a bottom taskbar on each display. Explorer stays on the original desktop. Neither the trial nor the older optional Bar changes sign-in. The [parity matrix](PARITY.md) lists open gaps and validation requirements.
 
-**Press Ctrl+Alt+Backspace to return to Windows.** You can also select Return to Windows in Start, use the gear menu, or run `wb-bar.exe --return` from another process in the same Windows session. The guardian requires the return chord and a responsive host before switching. If startup fails, Windows remains active. It retries a failed host up to three times.
+In the standalone trial, **Ctrl+Alt+Backspace** exits the trial. You can also select Return to Windows in Start, use the gear menu, or run `wb-bar.exe --return` from another process in the same Windows session. The guardian requires the return chord and a responsive host before switching. If startup fails, Windows remains active. It retries a failed host up to three times.
 
 Save work and close trial apps before leaving. The trial does not terminate user apps. Reopen the trial to reach apps that remain on that desktop. The two desktops share a user account, files, settings and clipboard. Some single-instance apps, Windows Settings pages and packaged apps may activate on the original desktop. Use a disposable VM for logon and recovery testing.
 
@@ -32,7 +34,9 @@ Save work and close trial apps before leaving. The trial does not terminate user
 | Ctrl+Alt+B | Open tray applications. Right-click the taskbar chevron to pick an app for its context menu. |
 | Ctrl+Alt+W | Choose a window across all displays, including minimized apps. |
 | Ctrl+Alt+V | Open text history, enable it for this trial, pin a copy or copy it back to the clipboard. |
-| Ctrl+Alt+Backspace | Return to the original desktop |
+| Ctrl+Alt+Backspace | Switch in either direction with Desktop Switcher, or exit a standalone trial. |
+
+WinBlood scrolls one row per wheel notch in Start, Files, Search, Task Manager and Disk. Small wheel deltas accumulate until they reach a notch. Photos uses a 1.10× zoom step. Windows settings are unchanged.
 
 Click a desktop icon and use the arrow keys, Enter or Alt+Enter. Drag a shortcut onto a free cell on any display or swap two items. This changes the WinBlood layout only. Right-click for Open and Properties. F5 refreshes the desktop. A borderless fullscreen app can cover its monitor’s bar. Resizable maximized windows are fitted above the bar without changing Windows’ global work area.
 

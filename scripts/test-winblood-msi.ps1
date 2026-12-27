@@ -66,7 +66,7 @@ if($service.Name -ne 'ZrqFindSvc' -or $service.Arguments -ne '--service --drives
     throw 'Unexpected service lifecycle'
 }
 $shortcuts=$xml.GetElementsByTagName('Shortcut')
-if($shortcuts.Count -ne 10 -or 'photo' -notin $shortcuts.Arguments -or '--desktop' -notin $shortcuts.Arguments -or '--return' -notin $shortcuts.Arguments -or '--check-updates' -notin $shortcuts.Arguments){throw 'Start menu entries missing'}
+if($shortcuts.Count -ne 11 -or '--switcher' -notin $shortcuts.Arguments -or 'photo' -notin $shortcuts.Arguments -or '--desktop' -notin $shortcuts.Arguments -or '--return' -notin $shortcuts.Arguments -or '--check-updates' -notin $shortcuts.Arguments){throw 'Start menu entries missing'}
 # Read the actual sequence numbers. WiX decompile may reconstruct a different schedule.
 $installer=New-Object -ComObject WindowsInstaller.Installer
 $db=$installer.OpenDatabase((Resolve-Path $Msi).Path,0)

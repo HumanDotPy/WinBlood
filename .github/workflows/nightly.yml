@@ -78,6 +78,10 @@ jobs:
           if($LASTEXITCODE){throw 'Blood check failed'}
           ./scripts/build-winblood-msi.ps1 -PublicNightly -Version "0.3.$env:GITHUB_RUN_NUMBER"
           $payload="artifacts/WinBlood-0.3.$env:GITHUB_RUN_NUMBER-Nightly-prerelease/payload"
+          clang scripts/test-wheel.c -o .blood/test-wheel.exe
+          if($LASTEXITCODE){throw 'Wheel test compilation failed'}
+          ./.blood/test-wheel.exe
+          if($LASTEXITCODE){throw 'Wheel tests failed'}
           clang scripts/test-audio.c -o .blood/test-audio.exe -Xlinker user32.lib -Xlinker ole32.lib
           if($LASTEXITCODE){throw 'Audio test build failed'}
           ./.blood/test-audio.exe

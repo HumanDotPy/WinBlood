@@ -1784,8 +1784,9 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSEWHEEL: {
-            int d = GET_WHEEL_DELTA_WPARAM(wp);
-            int step = (d > 0 ? -4 : 4);
+            static int carry;
+            int step=-wb_wheel_steps(&carry,wp);
+            if(!step) return 0;
             if (g_tab == 0) {
                 g_vm.scroll_row += step;
                 if (g_vm.scroll_row < 0) g_vm.scroll_row = 0;

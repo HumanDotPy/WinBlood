@@ -7,6 +7,14 @@ typedef struct {
 } WBPalette;
 extern WBPalette wb;
 
+// Wheel messages are fractions or multiples of a detent. Preserve precision
+// on touchpads and high-resolution mice without changing the system setting.
+static inline int wb_wheel_steps(int *carry,WPARAM keys) {
+    int total=*carry+(short)HIWORD(keys);
+    *carry=total%WHEEL_DELTA;
+    return total/WHEEL_DELTA;
+}
+
 // The MSI build embeds each application's icon group as resource 1.
 // Shared handles belong to Windows. Unpackaged builds use class defaults.
 static inline void wb_class_icons(WNDCLASSEXW *wc) {

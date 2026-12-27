@@ -310,9 +310,13 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
         case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize=(POINT){600,350}; return 0;
         case WM_SIZE: InvalidateRect(hwnd,NULL,FALSE); return 0;
-        case WM_MOUSEWHEEL:
-            ranking_start+=GET_WHEEL_DELTA_WPARAM(wp)>0?-3:3;
+        case WM_MOUSEWHEEL: {
+            static int carry;
+            int steps=wb_wheel_steps(&carry,wp);
+            if(!steps) return 0;
+            ranking_start-=steps;
             InvalidateRect(hwnd,NULL,FALSE); return 0;
+        }
         case WM_KEYDOWN:
             if(wp==VK_F5) { disk_rescan(g_cur_root); InvalidateRect(hwnd,NULL,FALSE); return 0; }
             if(wp==VK_BACK) return SendMessageW(hwnd,WM_RBUTTONDOWN,0,0);

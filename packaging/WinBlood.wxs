@@ -52,6 +52,7 @@
           <Shortcut Id="DiskLink" Name="WinBlood Disk" Target="[#Disk]" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="TaskLink" Name="WinBlood Task Manager" Target="[#TaskManager]" Arguments="--show" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="DesktopTrial" Name="WinBlood Desktop Trial" Target="[#Bar]" Arguments="--desktop" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="DesktopSwitcher" Name="WinBlood Desktop Switcher" Target="[#Bar]" Arguments="--switcher" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="DesktopReturn" Name="Return to Windows" Target="[#Bar]" Arguments="--return" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="BarLink" Name="WinBlood Bar" Target="[#Bar]" Arguments="--watchdog" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="Preferences" Name="WinBlood Personalization" Target="[#Setup]" Arguments="--personalize" WorkingDirectory="INSTALLFOLDER"/>

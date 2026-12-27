@@ -6,9 +6,10 @@
 #include <stdio.h>
 #include <wchar.h>
 #include "signin.h"
+#include "switcher.h"
 
 static HDESK home,trial;
-static HANDLE guard,ready,leave;
+static HANDLE guard,ready,leave,enter_trial,park_trial;
 static WCHAR name[80];
 enum { PRIMARY=4, PRIMARY_TEST=5 };
 static int mode,visible;
@@ -105,18 +106,24 @@ int32_t wb_bar_session_open(uint8_t test_mode) {
         if(!guard) { handoff(); return -1; }
         if(GetLastError()==ERROR_ALREADY_EXISTS) return -1;
         wcscpy(name,origin);
-    } else if(!mode) {
+    } else if(!mode||mode==WB_SWITCHER) {
         if(!_wcsicmp(origin,L"WinBloodTrial")) return wb_bar_back()==0?1:-1;
         if(_wcsicmp(origin,L"Default")||!active(origin)) return -1;
+        if(!mode&&signal_switch(WB_ENTER)) return 1;
         guard=CreateMutexW(NULL,FALSE,L"Local\\WinBloodDesktopGuardian");
         if(!guard||GetLastError()==ERROR_ALREADY_EXISTS) return -1;
+        if(mode==WB_SWITCHER) {
+            enter_trial=CreateEventW(NULL,FALSE,FALSE,WB_ENTER);
+            park_trial=CreateEventW(NULL,FALSE,FALSE,WB_PARK);
+            if(!enter_trial||!park_trial) return -1;
+        }
         wcscpy(name,L"WinBloodTrial");
     } else swprintf(name,80,L"WinBloodTest_%lu",GetCurrentProcessId());
     trial=primary_mode()?home:CreateDesktopW(name,NULL,NULL,0,GENERIC_ALL,NULL);
     if(!trial) return -1;
     if(GetThreadDesktop(GetCurrentThreadId())!=home&&!SetThreadDesktop(home)) return -1;
     ready=handshake(GetCurrentProcessId(),TRUE);
-    leave=CreateEventW(NULL,TRUE,FALSE,mode&&mode!=PRIMARY?NULL:stop_name);
+    leave=CreateEventW(NULL,TRUE,FALSE,mode&&mode!=PRIMARY&&mode!=WB_SWITCHER?NULL:stop_name);
     if(!ready||!leave) { if(primary_mode()) handoff(); return -1; }
     ResetEvent(leave);
     return 0;
@@ -146,6 +153,48 @@ static int rollback(void) {
     return 1;
 }
 
+// RegisterHotKey reserves the chord across desktops. Bind it only on the
+// input side, and leave all other Windows shortcuts alone while parked.
+static int switch_loop(HWND control,HANDLE child) {
+    HANDLE waits[]={child,leave,enter_trial,park_trial};
+    int result=1;
+    if(!RegisterHotKey(NULL,1,WB_MODS,VK_BACK)) return -1;
+    for(;;) {
+        DWORD rc=MsgWaitForMultipleObjectsEx(4,waits,3000,QS_POSTMESSAGE|QS_HOTKEY,MWMO_INPUTAVAILABLE);
+        if(rc==WAIT_OBJECT_0) {
+            DWORD code;
+            if(GetExitCodeProcess(child,&code)&&!code) result=0;
+            break;
+        }
+        if(rc==WAIT_OBJECT_0+1) { result=0; break; }
+        if(rc==WAIT_TIMEOUT) {
+            if(!SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) break;
+            continue;
+        }
+        int enter=rc==WAIT_OBJECT_0+2;
+        if(rc==WAIT_OBJECT_0+4) {
+            MSG msg;
+            while(PeekMessageW(&msg,NULL,0,0,PM_REMOVE)) {
+                if(msg.message==WM_HOTKEY&&msg.wParam==1) enter=1;
+                if(msg.message==WM_QUIT) SetEvent(leave);
+            }
+        } else if(rc==WAIT_FAILED) break;
+        DWORD_PTR bound=0;
+        if(enter&&!visible&&active(L"Default")) {
+            UnregisterHotKey(NULL,1);
+            if(!SendMessageTimeoutW(control,WB_KEYS,1,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&bound)||!bound) break;
+            if(!active(L"Default")||!SwitchDesktop(trial)) break;
+            visible=1;
+        } else if(rc==WAIT_OBJECT_0+3&&visible) {
+            if(!rollback()) break;
+            if(!SendMessageTimeoutW(control,WB_KEYS,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&bound)||
+               !bound||!RegisterHotKey(NULL,1,WB_MODS,VK_BACK)) break;
+        }
+    }
+    UnregisterHotKey(NULL,1);
+    return result;
+}
+
 int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
     WCHAR exe[1024],cmd[1152];
     DWORD n=GetModuleFileNameW(NULL,exe,1024);
@@ -168,6 +217,7 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
         DWORD pid=0;
         if(control) GetWindowThreadProcessId(control,&pid);
         if(pid!=pi.dwProcessId||!SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) goto done;
+        if(mode==WB_SWITCHER) { result=switch_loop(control,pi.hProcess); goto done; }
         int simulate_hang=mode==3&&!attempt;
         if(simulate_hang) {
             if(!PostMessageW(control,WM_APP+97,0,0)) goto done;
@@ -212,6 +262,8 @@ done:
 
 int32_t wb_bar_session_close(void) {
     int ok=rollback();
+    if(enter_trial) CloseHandle(enter_trial);
+    if(park_trial) CloseHandle(park_trial);
     CloseHandle(leave);
     CloseHandle(ready);
     if(primary_mode()) { if(!handoff()) ok=0; }
@@ -227,11 +279,11 @@ int wb_attach(DWORD parent,int test_mode) {
     mode=test_mode;
     if(primary_mode()) {
         if(!desktop_name(GetThreadDesktop(GetCurrentThreadId()),expected)||!shell_desktop(expected)) return 0;
-    } else if(test_mode) swprintf(expected,80,L"WinBloodTest_%lu",parent);
+    } else if(test_mode&&mode!=WB_SWITCHER) swprintf(expected,80,L"WinBloodTest_%lu",parent);
     else wcscpy(expected,L"WinBloodTrial");
     if(!desktop_name(GetThreadDesktop(GetCurrentThreadId()),actual)||wcscmp(expected,actual)) return 0;
     supervisor=OpenProcess(SYNCHRONIZE,FALSE,parent);
-    interactive=!test_mode;
+    interactive=!test_mode||mode==WB_SWITCHER;
     return supervisor!=NULL;
 }
 

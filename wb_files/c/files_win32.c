@@ -1172,7 +1172,10 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_MOUSEWHEEL: {
-            g_tabs[g_tab_cur].scroll_y -= (GET_WHEEL_DELTA_WPARAM(wp) / 120) * fsc(93);
+            static int carry;
+            int steps=wb_wheel_steps(&carry,wp);
+            if(!steps) return 0;
+            g_tabs[g_tab_cur].scroll_y -= steps*fsc(31);
             if (g_tabs[g_tab_cur].scroll_y < 0) g_tabs[g_tab_cur].scroll_y = 0;
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
