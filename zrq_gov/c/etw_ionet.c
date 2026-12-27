@@ -478,6 +478,55 @@ static void sweep_dead_zrq_sessions(void) {
     free(block);
 }
 
+static uint64_t next_provider_attempt;
+
+static ULONG enable_missing(TRACEHANDLE hs, uint64_t now) {
+    next_provider_attempt = now + 30000;
+    uint32_t previous = providers;
+    // 1. Enable Microsoft-Windows-StorDiag with surgical kernel-level EventID filter (202..207 ONLY!)
+    size_t sd_fsz = FIELD_OFFSET(EVENT_FILTER_EVENT_ID, Events) + 6 * sizeof(USHORT);
+    uint8_t sd_fbuf[sizeof(EVENT_FILTER_EVENT_ID) + 6 * sizeof(USHORT)];
+    PEVENT_FILTER_EVENT_ID sd_eid = (PEVENT_FILTER_EVENT_ID)sd_fbuf;
+    sd_eid->FilterIn = TRUE; sd_eid->Reserved = 0; sd_eid->Count = 6;
+    USHORT sd_ids[6] = { 202, 203, 204, 205, 206, 207 };
+    memcpy(sd_eid->Events, sd_ids, sizeof(sd_ids));
+    EVENT_FILTER_DESCRIPTOR sd_fd = { (ULONGLONG)(uintptr_t)sd_eid, (ULONG)sd_fsz, EVENT_FILTER_TYPE_EVENT_ID };
+    ENABLE_TRACE_PARAMETERS sd_ep; memset(&sd_ep, 0, sizeof(sd_ep));
+    sd_ep.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+    sd_ep.EnableFilterDesc = &sd_fd; sd_ep.FilterDescCount = 1;
+    ULONG rcSd = (previous & 1u) ? ERROR_SUCCESS : EnableTraceEx2(hs, &ZRQ_GUID_STORDIAG, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        TRACE_LEVEL_INFORMATION, 0x07E00000ULL, 0, 0, &sd_ep);
+
+    // 2. Enable Microsoft-Windows-TCPIP with surgical kernel-level EventID filter (8 metadata IDs ONLY!)
+    size_t tc_fsz = FIELD_OFFSET(EVENT_FILTER_EVENT_ID, Events) + 8 * sizeof(USHORT);
+    uint8_t tc_fbuf[sizeof(EVENT_FILTER_EVENT_ID) + 8 * sizeof(USHORT)];
+    PEVENT_FILTER_EVENT_ID tc_eid = (PEVENT_FILTER_EVENT_ID)tc_fbuf;
+    tc_eid->FilterIn = TRUE; tc_eid->Reserved = 0; tc_eid->Count = 8;
+    USHORT tc_ids[8] = { 1017, 1033, 1038, 1074, 1169, 1170, 1300, 1332 };
+    memcpy(tc_eid->Events, tc_ids, sizeof(tc_ids));
+    EVENT_FILTER_DESCRIPTOR tc_fd = { (ULONGLONG)(uintptr_t)tc_eid, (ULONG)tc_fsz, EVENT_FILTER_TYPE_EVENT_ID };
+    ENABLE_TRACE_PARAMETERS tc_ep; memset(&tc_ep, 0, sizeof(tc_ep));
+    tc_ep.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+    tc_ep.EnableFilterDesc = &tc_fd; tc_ep.FilterDescCount = 1;
+    ULONG rcTc = (previous & 2u) ? ERROR_SUCCESS : EnableTraceEx2(hs, &ZRQ_GUID_TCPIP, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+        TRACE_LEVEL_INFORMATION, 0xFFFFFFFFFFFFFFFFULL, 0, 0, &tc_ep);
+
+    providers=(rcSd==ERROR_SUCCESS?1u:0u)|(rcTc==ERROR_SUCCESS?2u:0u);
+    // Trigger immediate TCP connection rundown (Event 1300) so pre-existing sockets map to PIDs!
+    if (!(previous & 2u) && rcTc == ERROR_SUCCESS) {
+        EnableTraceEx2(hs, &ZRQ_GUID_TCPIP, EVENT_CONTROL_CODE_CAPTURE_STATE,
+            TRACE_LEVEL_INFORMATION, 0xFFFFFFFFFFFFFFFFULL, 0, 0, &tc_ep);
+    }
+
+    if (rcSd == ERROR_ACCESS_DENIED || rcTc == ERROR_ACCESS_DENIED) return ERROR_ACCESS_DENIED;
+    return rcSd ? rcSd : rcTc;
+}
+
+static void retry_missing(uint64_t now) {
+    if (providers != 3 && g_h_session && now >= next_provider_attempt)
+        g_etw_last_err = enable_missing(g_h_session, now);
+}
+
 int32_t zrq_etw_start(void) {
     ensure_cs();
     if (g_etw_state == ZRQ_ETW_ACTIVE || g_etw_state == ZRQ_ETW_HELPER) return 0;
@@ -500,49 +549,14 @@ int32_t zrq_etw_start(void) {
         return -(int32_t)rc;
     }
 
-    // 1. Enable Microsoft-Windows-StorDiag with surgical kernel-level EventID filter (202..207 ONLY!)
-    size_t sd_fsz = FIELD_OFFSET(EVENT_FILTER_EVENT_ID, Events) + 6 * sizeof(USHORT);
-    uint8_t sd_fbuf[sizeof(EVENT_FILTER_EVENT_ID) + 6 * sizeof(USHORT)];
-    PEVENT_FILTER_EVENT_ID sd_eid = (PEVENT_FILTER_EVENT_ID)sd_fbuf;
-    sd_eid->FilterIn = TRUE; sd_eid->Reserved = 0; sd_eid->Count = 6;
-    USHORT sd_ids[6] = { 202, 203, 204, 205, 206, 207 };
-    memcpy(sd_eid->Events, sd_ids, sizeof(sd_ids));
-    EVENT_FILTER_DESCRIPTOR sd_fd = { (ULONGLONG)(uintptr_t)sd_eid, (ULONG)sd_fsz, EVENT_FILTER_TYPE_EVENT_ID };
-    ENABLE_TRACE_PARAMETERS sd_ep; memset(&sd_ep, 0, sizeof(sd_ep));
-    sd_ep.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
-    sd_ep.EnableFilterDesc = &sd_fd; sd_ep.FilterDescCount = 1;
-    ULONG rcSd = EnableTraceEx2(hs, &ZRQ_GUID_STORDIAG, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-        TRACE_LEVEL_INFORMATION, 0x07E00000ULL, 0, 0, &sd_ep);
-
-    // 2. Enable Microsoft-Windows-TCPIP with surgical kernel-level EventID filter (8 metadata IDs ONLY!)
-    size_t tc_fsz = FIELD_OFFSET(EVENT_FILTER_EVENT_ID, Events) + 8 * sizeof(USHORT);
-    uint8_t tc_fbuf[sizeof(EVENT_FILTER_EVENT_ID) + 8 * sizeof(USHORT)];
-    PEVENT_FILTER_EVENT_ID tc_eid = (PEVENT_FILTER_EVENT_ID)tc_fbuf;
-    tc_eid->FilterIn = TRUE; tc_eid->Reserved = 0; tc_eid->Count = 8;
-    USHORT tc_ids[8] = { 1017, 1033, 1038, 1074, 1169, 1170, 1300, 1332 };
-    memcpy(tc_eid->Events, tc_ids, sizeof(tc_ids));
-    EVENT_FILTER_DESCRIPTOR tc_fd = { (ULONGLONG)(uintptr_t)tc_eid, (ULONG)tc_fsz, EVENT_FILTER_TYPE_EVENT_ID };
-    ENABLE_TRACE_PARAMETERS tc_ep; memset(&tc_ep, 0, sizeof(tc_ep));
-    tc_ep.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
-    tc_ep.EnableFilterDesc = &tc_fd; tc_ep.FilterDescCount = 1;
-    ULONG rcTc = EnableTraceEx2(hs, &ZRQ_GUID_TCPIP, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-        TRACE_LEVEL_INFORMATION, 0xFFFFFFFFFFFFFFFFULL, 0, 0, &tc_ep);
-
-    providers=(rcSd==ERROR_SUCCESS?1u:0u)|(rcTc==ERROR_SUCCESS?2u:0u);
-    g_etw_last_err=rcSd?rcSd:rcTc;
+    providers = 0;
+    g_etw_last_err = enable_missing(hs, GetTickCount64());
     if (!providers) {
         init_trace_props(pbuf, sizeof(pbuf));
         ControlTraceW(hs, g_sess_name, (PEVENT_TRACE_PROPERTIES)pbuf, EVENT_TRACE_CONTROL_STOP);
-        ULONG err = (rcSd == ERROR_ACCESS_DENIED || rcTc == ERROR_ACCESS_DENIED) ? ERROR_ACCESS_DENIED : (rcSd!=ERROR_SUCCESS?rcSd:rcTc);
-        g_etw_last_err = err;
+        ULONG err = g_etw_last_err;
         g_etw_state = (err == ERROR_ACCESS_DENIED) ? ZRQ_ETW_DENIED : ZRQ_ETW_ERROR;
         return -(int32_t)err;
-    }
-
-    // Trigger immediate TCP connection rundown (Event 1300) so pre-existing sockets map to PIDs!
-    if (rcTc == ERROR_SUCCESS) {
-        EnableTraceEx2(hs, &ZRQ_GUID_TCPIP, EVENT_CONTROL_CODE_CAPTURE_STATE,
-            TRACE_LEVEL_INFORMATION, 0xFFFFFFFFFFFFFFFFULL, 0, 0, &tc_ep);
     }
 
     memset(g_tcb_map, 0, sizeof(g_tcb_map));
@@ -671,6 +685,8 @@ static int32_t harvest_direct(ZrqEtwSnapshot* out) {
     }
     reset_accum_locked();
     LeaveCriticalSection(&g_etw_cs);
+    // Publish newly enabled counters only after the next sampling interval.
+    retry_missing(now_ms);
     return 0;
 }
 

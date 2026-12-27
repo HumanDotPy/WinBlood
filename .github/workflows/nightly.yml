@@ -86,7 +86,7 @@ jobs:
           if($LASTEXITCODE){throw 'Audio test build failed'}
           ./.blood/test-audio.exe
           if($LASTEXITCODE){throw 'Audio readback failed'}
-          foreach($fixture in 'display','rollback'){
+          foreach($fixture in 'display','rollback','providers'){
             clang "scripts/test-$fixture.c" -o ".blood/test-$fixture.exe" -Xlinker user32.lib -Xlinker advapi32.lib
             if($LASTEXITCODE){throw "$fixture fixture build failed"}
             & "./.blood/test-$fixture.exe"

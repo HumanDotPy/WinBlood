@@ -22,7 +22,7 @@ Rechecked the 36 findings from the December 26 review against WinBlood 67bf409 a
 | M07 | Partial | Tray selects metric leaders and ancestors from the snapshot before serialization. Blood correlates observed metrics by PID and creation time. No process accusation on freeze or thermal alone. Correlation cannot prove causation. CLI snapshots and old logs can lack witnesses. |
 | M08 | Fixed | Prefer WDDM utilization and most pressured adapter memory, fall back to available NVML fields. Unknown GPU blocks heavy work. Confirm on non-NVIDIA hardware. |
 | M09 | Fixed | Suppress consumed frames, pause gaps and paused samples. Classify with the longer of tray and configured cadence. |
-| M10 | Partial | Provider mask survives helper transfer. Missing process columns display n/a and skip metric comparisons. Startup errors retry after 30 seconds. A partial active set requires restart for the missing provider. Verify forced failures. |
+| M10 | Fixed | Provider mask survives helper transfer. Missing process columns display n/a and skip metric comparisons. Transient startup errors and missing providers retry after 30 seconds. Simulated busy network and denied disk providers recover without re-enabling the healthy provider. |
 | M11 | Fixed | The v2 query carries local exclusion rules to the worker. Prospective winners are checked before insertion. UI filtering and bounded refill remain for hidden files and older services. Test includes 200 excluded hits ahead of a visible one. |
 | M12 | Fixed | Visible partial status. Stream 64 KiB blocks with overlap, UTF-8 and BOM UTF-16, ordinal case matching and deadline checks between reads. Up to 8 MiB per file, 256 candidates and 2.5 seconds. Fixture covers a 5 MiB tail, UTF-16 and a Unicode match spanning blocks. |
 | M13 | Fixed | Reject over-limit terms, extensions and content in Search and binary service. No less restrictive v1 retry. Parser test includes ninth term and oversized inputs. |
@@ -56,7 +56,7 @@ $p = 'artifacts/WinBlood-0.3.0-Nightly-local/payload'
 ./scripts/test-search-review.ps1
 clang scripts/test-audio.c -o .blood/test-audio.exe -Xlinker user32.lib -Xlinker ole32.lib -Xlinker runtimeobject.lib
 ./.blood/test-audio.exe
-foreach($fixture in 'display','rollback') {
+foreach($fixture in 'display','rollback','providers') {
     clang "scripts/test-$fixture.c" -o ".blood/test-$fixture.exe" -Xlinker user32.lib -Xlinker advapi32.lib
     & "./.blood/test-$fixture.exe"
 }
