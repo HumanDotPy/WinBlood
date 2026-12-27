@@ -1,0 +1,53 @@
+namespace wb_files
+
+priv fn photo_type(ext: str) -> bool {
+    let formats: Vec<str> = [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff"]
+    formats.contains(ext)
+}
+
+priv fn gallery(entries: [FileEntry], requested: str) -> Vec<str> {
+    let files: Vec<str> = []
+    for e in entries {
+        if !e.is_dir && !e.is_hidden && photo_type(e.ext) { files.push(e.full_path.clone()) }
+    }
+    // An explicit path still opens if its directory could not be enumerated.
+    if !files.contains(requested) { files.push(requested.clone()) }
+    files
+}
+
+pub fn run_photos(initial: str) -> u8 needs { WbFilesWin, std.sys.Clock, std.sys.Fs } {
+    let path = initial.clone()
+    loop {
+        if path.is_empty() {
+            path = read_win_str(8192) { buf => WbFilesWin.pick_photo(mut buf) }
+            if path.is_empty() { return 0 }
+        }
+        let dir = parent_path(path)
+        let files = if dir.is_empty() { gallery([], path) } else {
+            let listing = list_directory_fast(dir)
+            gallery(listing.entries, path)
+        }
+        let index: u64 = 0
+        while index + 1 < files.len() && files[index] != path { index += 1 }
+        loop {
+            let result = WbFilesWin.photo(files[index], index + 1, files.len())
+            if result == 0 { return 0 }
+            if result == 3 { path = ""; break }
+            if result < 0 { return 1 }
+            if result == 1 { index = if index == 0 { files.len() - 1 } else { index - 1 } }
+            else { index = (index + 1) % files.len() }
+        }
+    }
+}
+
+test "gallery retains file ordering and skips directories and hidden photos" {
+    let entries: Vec<FileEntry> = [
+        FileEntry { full_path: "photo2.JPG", ext: ext_lower("photo2.JPG") },
+        FileEntry { full_path: "private.png", ext: ".png", is_hidden: true },
+        FileEntry { full_path: "folder.jpg", ext: ".jpg", is_dir: true },
+        FileEntry { full_path: "photo10.gif", ext: ".gif" }
+    ]
+    let expected: Vec<str> = ["photo2.JPG", "photo10.gif"]
+    assert gallery(entries, "photo2.JPG") == expected
+    assert gallery(entries, "private.png").len() == 3
+}

@@ -1,0 +1,231 @@
+/// Desktop policy and command routing. The Win32 boundary owns handles and messages.
+namespace wb_bar
+
+pub extern service Desktop {
+    fn open(mode: u8) -> i32 = "wb_bar_session_open"
+    fn supervise(attempt: u32, mut elapsed: [u64]) -> i32 = "wb_bar_session_run"
+    fn finish() -> i32 = "wb_bar_session_close"
+    fn back() -> i32 = "wb_bar_back"
+    fn add(label: [u8], target: [u8], args: [u8], glyph: u32) -> i32 = "wb_bar_add"
+    fn init(parent: u32, mode: u8) -> i32 = "wb_bar_host_init"
+    fn pin(path: [u8]) -> i32 = "wb_bar_pin"
+    fn selected_path(mut out_buf: [u8]) -> u64 = "wb_bar_selected_path"
+    fn next() -> u32 = "wb_bar_host_next"
+    fn execute(id: u32) -> i32 = "wb_bar_execute"
+    fn windows() -> u64 = "wb_bar_windows"
+    fn window_key(index: u64) -> u64 = "wb_bar_window_key"
+    fn foreground(index: u64) -> u8 = "wb_bar_foreground"
+    fn button(index: u64, count: u64) -> i32 = "wb_bar_button"
+    fn count() -> u64 = "wb_bar_task_count"
+    fn place(index: u64, left: u64, top: u64, right: u64, bottom: u64) -> i32 = "wb_bar_place"
+    fn shutdown() -> i32 = "wb_bar_host_close"
+}
+
+priv struct Entry {
+    label: str
+    target: str
+    args: str = ""
+    glyph: u32 = 0xE713
+}
+
+priv fn desktop_entries() -> Vec<Entry> {
+    [
+        Entry { label: "Files", target: "wb-files.exe", glyph: 0xE8B7 },
+        Entry { label: "Search", target: "zrq-ui.exe", args: "--preview", glyph: 0xE721 },
+        Entry { label: "Task Manager", target: "zrq-gov-tray.exe", args: "--show --instance WinBloodDesktop", glyph: 0xE9D9 },
+        Entry { label: "Disk usage", target: "wb-disk.exe", glyph: 0xEDA2 },
+        Entry { label: "Personalization", target: "wb-setup.exe", args: "--personalize", glyph: 0xE790 },
+        Entry { label: "Terminal", target: "system:cmd.exe", glyph: 0xE756 },
+        Entry { label: "Display", target: "ms-settings:display", glyph: 0xE7F4 },
+        Entry { label: "Sound", target: "ms-settings:sound", glyph: 0xE767 },
+        Entry { label: "Volume mixer", target: "system:sndvol.exe", glyph: 0xE9E9 },
+        Entry { label: "Wi-Fi", target: "ms-settings:network-wifi", glyph: 0xE701 },
+        Entry { label: "Bluetooth", target: "ms-settings:bluetooth", glyph: 0xE702 },
+        Entry { label: "Power", target: "ms-settings:powersleep", glyph: 0xE945 },
+        Entry { label: "Network", target: "ms-settings:network-status", glyph: 0xE774 },
+        Entry { label: "Installed apps", target: "ms-settings:appsfeatures", glyph: 0xE71D },
+        Entry { label: "Startup apps", target: "ms-settings:startupapps", glyph: 0xE7E8 },
+        Entry { label: "Notifications", target: "ms-settings:notifications", glyph: 0xE7F4 },
+        Entry { label: "Accessibility", target: "ms-settings:easeofaccess", glyph: 0xE776 },
+        Entry { label: "Windows Update", target: "ms-settings:windowsupdate", glyph: 0xE895 },
+        Entry { label: "Photos", target: "wb-files.exe", args: "photo", glyph: 0xE91B },
+        Entry { label: "Notepad", target: "system:notepad.exe", glyph: 0xE70B },
+        Entry { label: "Calculator", target: "system:calc.exe", glyph: 0xE8EF },
+        Entry { label: "Event Viewer", target: "system:mmc.exe", args: "eventvwr.msc", glyph: 0xE9D9 },
+        Entry { label: "Device Manager", target: "system:mmc.exe", args: "devmgmt.msc" },
+        Entry { label: "Disk Management", target: "system:mmc.exe", args: "diskmgmt.msc", glyph: 0xEDA2 },
+        Entry { label: "Registry Editor", target: "windows:regedit.exe" },
+        Entry { label: "Date and time", target: "ms-settings:dateandtime", glyph: 0xE823 },
+        Entry { label: "Storage", target: "ms-settings:storagesense", glyph: 0xEDA2 },
+        Entry { label: "Lock screen", target: "ms-settings:lockscreen", glyph: 0xE72E },
+        Entry { label: "Default apps", target: "ms-settings:defaultapps" }
+    ]
+}
+
+@derive(Eq, Show)
+priv struct Cell {
+    left: u64
+    top: u64
+    right: u64
+    bottom: u64
+}
+
+/// Fractions of the monitor work rectangle. A short last row uses the full width.
+priv fn tile(index: u64, count: u64) -> Cell {
+    let cols: u64 = 1
+    while cols * cols < count { cols += 1 }
+    let rows = (count + cols - 1) / cols
+    let y = index / cols
+    let x = index % cols
+    let width = std.num.min(cols, count - y * cols)
+    Cell { left: x * 10000 / width, top: y * 10000 / rows,
+        right: (x + 1) * 10000 / width, bottom: (y + 1) * 10000 / rows }
+}
+
+/// Pinned identities must resolve against the current catalog before launch.
+priv fn toggle_pin(pins: Vec<str>, key: str) -> Vec<str> {
+    let updated: Vec<str> = []
+    let found = false
+    for p in pins {
+        if p == key { found = true }
+        else if updated.len() < 64 { updated.push(p.clone()) }
+    }
+    if !found && !key.is_empty() && updated.len() < 64 { updated.push(key.clone()) }
+    updated
+}
+
+priv fn apply_pins(pins: Vec<str>) needs { Desktop } {
+    let _ = Desktop.pin("")
+    for i in 0..std.num.min(pins.len(), 64) {
+        if !pins[i].is_empty() { let _ = Desktop.pin(pins[i]) }
+    }
+}
+
+priv fn read_pins(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => [] }
+}
+
+priv fn change_pins(path: str, pins: Vec<str>) -> Vec<str> needs { Desktop, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..4096 { bytes.push_byte(0) }
+    let n = Desktop.selected_path(mut bytes.slice_mut(0, 4096))
+    let key = std.text.from_utf8_slice(bytes.view_of()[0..std.num.min(n, 4096)]) catch {
+        std.Malformed { .. } => return pins.clone()
+    }
+    let updated = toggle_pin(pins, key)
+    let result = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode<Vec<str>>(updated)))
+    if result.is_err() { return pins.clone() }
+    updated
+}
+
+test "pin toggle retains order and drops duplicates" {
+    assert toggle_pin(["a", "b", "a"], "a") == ["b"]
+    assert toggle_pin(["a"], "b") == ["a", "b"]
+}
+
+/// References are valid only until the next native message dispatch.
+priv fn group_tasks() needs { Desktop } {
+    let tasks: Vec<TaskWindow> = []
+    for i in 0..Desktop.windows() {
+        let key = Desktop.window_key(i)
+        tasks.push(TaskWindow { hwnd: i + 1, exe_key: "$key", active: Desktop.foreground(i) == 1 })
+    }
+    for button in group_windows_into_buttons([], tasks) {
+        let _ = Desktop.button(button.primary_hwnd - 1, button.win_count)
+    }
+}
+
+priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appearance, std.sys.Env, std.sys.Fs } {
+    wb_native.apply_theme()
+    for e in desktop_entries() {
+        if Desktop.add(e.label, e.target, e.args, e.glyph) != 0 { return 3 }
+    }
+    if Desktop.init(parent, test_mode) != 0 { return 4 }
+    let dir = wb_core.winblood_data_dir()
+    let path = "$dir\\desktop-pins.json"
+    let pins = read_pins(path)
+    apply_pins(pins)
+    loop {
+        let id = Desktop.next()
+        if id == 0 { break }
+        if id == 1 {
+            let count = Desktop.count()
+            for i in 0..count {
+                let c = tile(i, count)
+                let _ = Desktop.place(i, c.left, c.top, c.right, c.bottom)
+            }
+        } else if id == 4 {
+            group_tasks()
+        } else if id == 2 {
+            wb_native.apply_theme()
+            let _ = Desktop.execute(id)
+            apply_pins(pins)
+        } else if id == 3 && test_mode == 0 {
+            pins = change_pins(path, pins)
+            apply_pins(pins)
+            let _ = Desktop.execute(id)
+        } else {
+            let _ = Desktop.execute(id)
+        }
+    }
+    if Desktop.shutdown() == 0 { 0 } else { 5 }
+}
+
+priv fn supervise(mode: u8) -> u8 needs { Desktop, std.sys.Stdio } {
+    let opened = Desktop.open(mode)
+    if opened == 1 { return 0 }
+    if opened != 0 { return 6 }
+    let state = WatchdogState {}
+    let elapsed: Vec<u64> = [0]
+    let attempt: u32 = 0
+    let result: u8 = 0
+    loop {
+        let code = Desktop.supervise(attempt, mut elapsed)
+        if code == 0 { break }
+        if code < 0 { result = 7; break }
+        if elapsed[0] >= 60000 { state = WatchdogState {} }
+        attempt += 1
+        if watchdog_on_exit(mut state, .Unknown) == WatchdogDecision.GiveUpKeepStock {
+            result = 8
+            break
+        }
+    }
+    if Desktop.finish() != 0 { return 9 }
+    if mode == 1 && attempt != 1 { return 10 }
+    if mode == 2 && attempt == 4 && result == 8 { result = 0 }
+    if mode == 2 && attempt != 4 { return 11 }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"attempts_after_failure\":$attempt,\"result\":$result}\n"))
+    result
+}
+
+pub fn desktop_main(args: [str]) -> u8 needs { Desktop, wb_native.Appearance, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if args[0] == "--return" { return if Desktop.back() == 0 { 0 } else { 1 } }
+    if args[0] == "--host" {
+        if args.len() != 3 { return 2 }
+        let pid = std.num.parse_u64(args[1]) ?? 0
+        let mode = std.num.parse_u64(args[2]) ?? 99
+        if pid == 0 || pid > 4294967295 || mode > 2 { return 2 }
+        return host(pid.to_u32(), mode.to_u8())
+    }
+    supervise(if args[0] == "--desktop-test" { 1 } else if args[0] == "--recovery-test" { 2 } else { 0 })
+}
+
+test "desktop tiler partitions every active window count without overlap" {
+    for count in 1..=64u64 {
+        let area: u64 = 0
+        for i in 0..count {
+            let a = tile(i, count)
+            assert a.left < a.right && a.right <= 10000 && a.top < a.bottom && a.bottom <= 10000
+            area += (a.right - a.left) * (a.bottom - a.top)
+            if i > 0 {
+                let prev = tile(i - 1, count)
+                assert (prev.right == a.left && prev.top == a.top) || (prev.bottom == a.top && a.left == 0)
+            }
+        }
+        assert area == 100000000
+    }
+}

@@ -13,9 +13,29 @@ Native desktop utilities for Windows x64 built with [Blood](https://github.com/a
 - Browse folders in tabs, inspect disk usage and try a desktop bar alongside Explorer. Bar clipboard history is off by default. Enable it from Clipboard for the current session.
 - Personalization starts with the Blood palette. Choose Mint for the previous dark palette. Custom and Windows accents carry across presets. Bar is optional, starts at the bottom when explicitly launched and has no sign-in requirement.
 
+## Desktop trial
+
+**WinBlood Desktop Trial** (`wb-bar.exe --desktop`) opens a separate Windows desktop with a bottom taskbar on each display. Explorer stays on the original desktop. Neither the trial nor the older optional Bar changes sign-in. The [parity matrix](PARITY.md) lists open gaps and validation requirements.
+
+**Press Ctrl+Alt+Backspace to return to Windows.** You can also select Return to Windows in Start, use the gear menu, or run `wb-bar.exe --return` from another process in the same Windows session. The guardian requires the return chord and a responsive host before switching. If startup fails, Windows remains active. It retries a failed host up to three times.
+
+Save work and close trial apps before leaving. The trial does not terminate user apps. Reopen the trial to reach apps that remain on that desktop. The two desktops share a user account, files, settings and clipboard. Some single-instance apps, Windows Settings pages and packaged apps may activate on the original desktop. Use a disposable VM for logon and recovery testing.
+
+| Keys | Trial action |
+|---|---|
+| Ctrl+Esc or Ctrl+Alt+Space | Open Start. Type words, use arrows or Page Up/Down and press Enter. Right-click an app or press Ctrl+P to pin or unpin. |
+| Ctrl+Alt+E / F / M / I | Files / Search / Task Manager / Personalization |
+| Ctrl+Alt+Left / Right | Snap the active window to half the display |
+| Ctrl+Alt+Up / Down / N | Fill the available area / minimize / move to the next display |
+| Ctrl+Alt+T / D | Tile windows on the pointer's display / show or restore the desktop |
+| Ctrl+Alt+Backspace | Return to the original desktop |
+
+Shortcuts other than Return are best effort. Use the gear for audio, power and networking. Choose Reload theme and apps after changing the palette or installing new shortcuts. Right-click a task to move or close it. Click the clock to open the calendar.
+
 ## Everyday controls
 
-- **Files** — Click a column to sort, then click again to reverse. Modified appears in wider windows. Use F2 to rename, Ctrl+C/X/V to copy, cut or paste and Alt+Enter for Properties. Ctrl+Tab cycles tabs. Ctrl+Shift+T restores a closed folder. Disk usage opens a map of the active folder. The sidebar follows Windows known folder locations and opens the Windows Recycle Bin.
+- **Files** — Click a column to sort, then click again to reverse. Modified appears in wider windows. Use F2 to rename, Ctrl+C/X/V to copy, cut or paste and Alt+Enter for Properties. Ctrl+Tab cycles tabs. Ctrl+Shift+T restores a closed folder. Disk usage opens a map of the active folder. The sidebar follows Windows known folder locations and opens the Windows Recycle Bin. Right-click a folder for Create ZIP archive. The built-in ZIP32 writer stores files without compression, refuses existing destinations, and stops on links, unreadable items and ZIP64 sizes.
+- **Photos** — Open WinBlood Photos or right-click a supported image in Files. Use the arrows to browse, O to open, the wheel to zoom, drag to pan, 0 to fit, 1 for original size, R to rotate and F11 for full screen. Changes affect only the view.
 - **Disk** — The map shows up to 36 of the largest entries. The list ranks up to 128. Percentages use the total across scanned entries. Reparse points, inaccessible paths and folders deeper than 16 levels are skipped. Press F5 to rescan or Backspace to go up.
 - **Search** — Use `text:needle *.rs` for the existing content and extension filters. To hide file and folder results, create `%LOCALAPPDATA%\WinBlood\search-exclude.txt` in UTF-8 with one drive, path or folder name per line. Examples include `W:`, `D:\Builds` and `node_modules`. The next query picks up changes. Use up to 256 rules in a file of at most 32 KiB. Matching ignores case and respects path boundaries. Exclusions apply even with Include hidden. The index and its counts are unchanged. This display filter does not restrict file access.
 

@@ -232,6 +232,7 @@ int32_t wb_files_parallel_copy(const uint8_t* src_u8, size_t slen, const uint8_t
 // 3. Fast Native ZIP Packer (Zero PowerShell Overhead, Standard ZIP + CRC-32!)
 // ============================================================================
 
+static volatile LONG cancel_archive;
 static uint32_t g_crc_tbl[256];
 static int g_crc_ready = 0;
 static void init_crc32(void) {
@@ -243,122 +244,141 @@ static void init_crc32(void) {
     }
     g_crc_ready = 1;
 }
-static uint32_t calc_crc32(const uint8_t* p, size_t n) {
-    init_crc32();
-    uint32_t c = 0xFFFFFFFFU;
-    for (size_t i = 0; i < n; ++i) c = g_crc_tbl[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFU;
-}
-
 typedef struct {
-    char*    rel;
-    uint32_t crc;
-    uint32_t size;
-    uint32_t lfh_off;
-} ZipCdRec;
+    char *name;
+    uint32_t crc,size,offset;
+    WORD date,time;
+    BOOL directory;
+} ZipEntry;
+typedef struct {
+    HANDLE file;
+    uint32_t offset,count,files,capacity;
+    ZipEntry *entries;
+    uint8_t buffer[262144];
+} Zip;
 
-static void zip_pack_walk(const WCHAR* root, const char* rel_prefix, HANDLE hOut, ZipCdRec** cds, size_t* cd_cnt, size_t* cd_cap, uint32_t* cur_off, int depth) {
-    if (depth > 24) return;
-    WCHAR pat[1100]; _snwprintf(pat, 1099, L"%ls\\*", root); pat[1099] = L'\0';
-    WIN32_FIND_DATAW fd;
-    HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
-    if (hf == INVALID_HANDLE_VALUE) return;
-    do {
-        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
-            continue;
-        char un[512];
-        if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, un, sizeof(un) - 1, NULL, NULL) <= 0) continue;
-        char rel[1024];
-        if (rel_prefix[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, un);
-        else snprintf(rel, sizeof(rel), "%s", un);
-        WCHAR child[1100]; _snwprintf(child, 1099, L"%ls\\%ls", root, fd.cFileName); child[1099] = L'\0';
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            zip_pack_walk(child, rel, hOut, cds, cd_cnt, cd_cap, cur_off, depth + 1);
-        } else {
-            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-            if (fsz > 64ULL * 1024ULL * 1024ULL) continue; // cap single store entry in fast packer at 64 MiB
-            HANDLE hIn = CreateFileW(child, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-            if (hIn == INVALID_HANDLE_VALUE) continue;
-            uint8_t* data = fsz ? (uint8_t*)malloc((size_t)fsz) : NULL;
-            DWORD rd = 0;
-            BOOL ok = (fsz == 0) || (data && ReadFile(hIn, data, (DWORD)fsz, &rd, NULL) && rd == (DWORD)fsz);
-            CloseHandle(hIn);
-            if (ok) {
-                uint32_t crc = data ? calc_crc32(data, (size_t)fsz) : 0;
-                uint16_t nlen = (uint16_t)strlen(rel);
-                uint8_t lfh[30]; memset(lfh, 0, sizeof(lfh));
-                uint32_t sig = 0x04034b50U; uint16_t ver = 20, flags = 0x0800; // UTF-8 flag
-                memcpy(lfh + 0, &sig, 4); memcpy(lfh + 4, &ver, 2); memcpy(lfh + 6, &flags, 2);
-                memcpy(lfh + 14, &crc, 4); uint32_t sz32 = (uint32_t)fsz;
-                memcpy(lfh + 18, &sz32, 4); memcpy(lfh + 22, &sz32, 4); memcpy(lfh + 26, &nlen, 2);
-                DWORD bw = 0;
-                uint32_t my_off = *cur_off;
-                WriteFile(hOut, lfh, 30, &bw, NULL);
-                WriteFile(hOut, rel, nlen, &bw, NULL);
-                if (data && sz32 > 0) WriteFile(hOut, data, sz32, &bw, NULL);
-                *cur_off += 30U + nlen + sz32;
-                if (*cd_cnt >= *cd_cap) {
-                    size_t nc = *cd_cap ? (*cd_cap * 2) : 256;
-                    ZipCdRec* nr = (ZipCdRec*)realloc(*cds, nc * sizeof(ZipCdRec));
-                    if (nr) { *cds = nr; *cd_cap = nc; }
-                }
-                if (*cd_cnt < *cd_cap) {
-                    (*cds)[*cd_cnt].rel = _strdup(rel);
-                    (*cds)[*cd_cnt].crc = crc;
-                    (*cds)[*cd_cnt].size = sz32;
-                    (*cds)[*cd_cnt].lfh_off = my_off;
-                    (*cd_cnt)++;
-                }
-            }
-            free(data);
-        }
-    } while (FindNextFileW(hf, &fd));
-    FindClose(hf);
+static BOOL zip_write(Zip *z,const void *p,DWORD length) {
+    DWORD wrote;
+    if(InterlockedCompareExchange(&cancel_archive,0,0)) return FALSE;
+    if(length>=UINT32_MAX-z->offset||!WriteFile(z->file,p,length,&wrote,NULL)||wrote!=length) return FALSE;
+    z->offset+=length;
+    return TRUE;
 }
-
-int32_t wb_files_pack_zip(const uint8_t* src_u8, size_t slen, const uint8_t* out_u8, size_t olen, uint8_t* out_buf, size_t out_cap) {
-    char s[1024], o[1024];
-    copy_u8_z(src_u8, slen, s, sizeof(s));
-    copy_u8_z(out_u8, olen, o, sizeof(o));
-    WCHAR ws[1060], wo[1060];
-    if (!utf8_to_wide_ext(s, ws, 1060) || !utf8_to_wide_ext(o, wo, 1060)) return 0;
-
-    ULONGLONG t0 = GetTickCount64();
-    HANDLE hOut = CreateFileW(wo, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hOut == INVALID_HANDLE_VALUE) return 0;
-
-    ZipCdRec* cds = NULL; size_t cd_cnt = 0, cd_cap = 0; uint32_t cur_off = 0;
-    zip_pack_walk(ws, "", hOut, &cds, &cd_cnt, &cd_cap, &cur_off, 0);
-
-    uint32_t cd_start = cur_off, cd_size = 0;
-    for (size_t i = 0; i < cd_cnt; ++i) {
-        uint8_t cdh[46]; memset(cdh, 0, sizeof(cdh));
-        uint32_t sig = 0x02014b50U; uint16_t ver = 20, flags = 0x0800;
-        uint16_t nlen = (uint16_t)strlen(cds[i].rel);
-        memcpy(cdh + 0, &sig, 4); memcpy(cdh + 4, &ver, 2); memcpy(cdh + 6, &ver, 2);
-        memcpy(cdh + 8, &flags, 2); memcpy(cdh + 16, &cds[i].crc, 4);
-        memcpy(cdh + 20, &cds[i].size, 4); memcpy(cdh + 24, &cds[i].size, 4);
-        memcpy(cdh + 28, &nlen, 2); memcpy(cdh + 42, &cds[i].lfh_off, 4);
-        DWORD bw = 0;
-        WriteFile(hOut, cdh, 46, &bw, NULL);
-        WriteFile(hOut, cds[i].rel, nlen, &bw, NULL);
-        cd_size += 46U + nlen;
-        free(cds[i].rel);
+static BOOL zip_entry(Zip *z,const WCHAR *path,const char *name,BOOL directory,FILETIME timestamp) {
+    if(z->count>=65534) return FALSE; // Stop before the ZIP64 count marker.
+    if(z->count==z->capacity) {
+        unsigned cap=z->capacity?2*z->capacity:256;
+        ZipEntry *entries=realloc(z->entries,cap*sizeof(ZipEntry));
+        if(!entries) return FALSE;
+        z->entries=entries; z->capacity=cap;
     }
-    free(cds);
-
-    uint8_t eocd[22]; memset(eocd, 0, sizeof(eocd));
-    uint32_t esig = 0x06054b50U; uint16_t cnt16 = (uint16_t)(cd_cnt > 65535 ? 65535 : cd_cnt);
-    memcpy(eocd + 0, &esig, 4); memcpy(eocd + 8, &cnt16, 2); memcpy(eocd + 10, &cnt16, 2);
-    memcpy(eocd + 12, &cd_size, 4); memcpy(eocd + 16, &cd_start, 4);
-    DWORD bw = 0; WriteFile(hOut, eocd, 22, &bw, NULL);
-    CloseHandle(hOut);
-
-    ULONGLONG el = GetTickCount64() - t0;
-    int n = snprintf((char*)out_buf, out_cap,
-        "{\"files_packed\":%llu,\"out_bytes\":%u,\"elapsed_ms\":%llu}",
-        (unsigned long long)cd_cnt, (unsigned)(cd_start + cd_size + 22U), (unsigned long long)el);
-    return n > 0 ? n : 0;
+    ZipEntry *e=&z->entries[z->count++];
+    *e=(ZipEntry){.name=_strdup(name),.offset=z->offset,.directory=directory};
+    if(!e->name) return FALSE;
+    FILETIME local;
+    if(!FileTimeToLocalFileTime(&timestamp,&local)||!FileTimeToDosDateTime(&local,&e->date,&e->time))
+        e->date=33;
+    WORD length=(WORD)strlen(name);
+    BYTE header[30]={0x50,0x4b,3,4,20,0,8,8}; // UTF-8, stored, sizes follow the stream
+    memcpy(header+10,&e->time,2); memcpy(header+12,&e->date,2); memcpy(header+26,&length,2);
+    if(!zip_write(z,header,30)||!zip_write(z,name,length)) return FALSE;
+    if(!directory) {
+        HANDLE f=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,NULL);
+        if(f==INVALID_HANDLE_VALUE) return FALSE;
+        BY_HANDLE_FILE_INFORMATION info;
+        BOOL ok=GetFileInformationByHandle(f,&info)&&!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)
+            &&!info.nFileSizeHigh&&info.nFileSizeLow<UINT32_MAX-z->offset;
+        uint32_t crc=UINT32_MAX;
+        while(ok) {
+            DWORD n=0;
+            ok=ReadFile(f,z->buffer,sizeof(z->buffer),&n,NULL);
+            if(!ok||!n) break;
+            for(DWORD i=0;i<n;i++) crc=g_crc_tbl[(crc^z->buffer[i])&255]^(crc>>8);
+            ok=zip_write(z,z->buffer,n);
+            e->size+=n;
+        }
+        CloseHandle(f);
+        if(!ok||e->size!=info.nFileSizeLow) return FALSE;
+        e->crc=~crc;
+        z->files++;
+    }
+    DWORD descriptor[]={0x08074b50,e->crc,e->size,e->size};
+    return zip_write(z,descriptor,sizeof(descriptor));
+}
+static BOOL zip_tree(Zip *z,const WCHAR *root,const char *prefix,int depth) {
+    if(depth>48) return FALSE;
+    WCHAR path[1400];
+    if(swprintf(path,1400,L"%ls\\*",root)<0) return FALSE;
+    WIN32_FIND_DATAW fd;
+    HANDLE find=FindFirstFileExW(path,FindExInfoBasic,&fd,FindExSearchNameMatch,NULL,FIND_FIRST_EX_LARGE_FETCH);
+    if(find==INVALID_HANDLE_VALUE) return GetLastError()==ERROR_FILE_NOT_FOUND;
+    BOOL ok=TRUE;
+    do {
+        if(!wcscmp(fd.cFileName,L".")||!wcscmp(fd.cFileName,L"..")) continue;
+        char name[1024],rel[4096];
+        BOOL dir=!!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY);
+        if((fd.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||
+           !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,fd.cFileName,-1,name,sizeof(name),NULL,NULL)||
+           snprintf(rel,sizeof(rel),"%s%s%s",prefix,name,dir?"/":"")>=(int)sizeof(rel)||
+           swprintf(path,1400,L"%ls\\%ls",root,fd.cFileName)<0||
+           !zip_entry(z,path,rel,dir,fd.ftLastWriteTime)||
+           (dir&&!zip_tree(z,path,rel,depth+1))) { ok=FALSE; break; }
+    } while(FindNextFileW(find,&fd));
+    ok=ok&&GetLastError()==ERROR_NO_MORE_FILES;
+    FindClose(find);
+    return ok;
+}
+static BOOL zip_finish(Zip *z) {
+    DWORD start=z->offset;
+    for(unsigned i=0;i<z->count;i++) {
+        ZipEntry *e=&z->entries[i];
+        WORD len=(WORD)strlen(e->name);
+        BYTE h[46]={0x50,0x4b,1,2,20,0,20,0,8,8};
+        memcpy(h+12,&e->time,2); memcpy(h+14,&e->date,2);
+        memcpy(h+16,&e->crc,4); memcpy(h+20,&e->size,4); memcpy(h+24,&e->size,4);
+        memcpy(h+28,&len,2); memcpy(h+42,&e->offset,4);
+        if(e->directory) h[38]=FILE_ATTRIBUTE_DIRECTORY;
+        if(!zip_write(z,h,46)||!zip_write(z,e->name,len)) return FALSE;
+    }
+    DWORD size=z->offset-start;
+    BYTE end[22]={0x50,0x4b,5,6};
+    memcpy(end+8,&z->count,2); memcpy(end+10,&z->count,2);
+    memcpy(end+12,&size,4); memcpy(end+16,&start,4);
+    return zip_write(z,end,22)&&FlushFileBuffers(z->file);
+}
+static int pack_folder(const WCHAR *root,const WCHAR *dest,char *report,size_t capacity) {
+    DWORD attr=GetFileAttributesW(root);
+    if(attr==INVALID_FILE_ATTRIBUTES||!(attr&FILE_ATTRIBUTE_DIRECTORY)||(attr&FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    Zip *z=calloc(1,sizeof(*z));
+    if(!z) return 0;
+    ULONGLONG then=GetTickCount64();
+    int result=0;
+    init_crc32();
+    z->file=CreateFileW(dest,GENERIC_WRITE|DELETE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(z->file!=INVALID_HANDLE_VALUE) {
+        if(zip_tree(z,root,"",0)&&zip_finish(z))
+            result=snprintf(report,capacity,"{\"files_packed\":%u,\"out_bytes\":%u,\"elapsed_ms\":%llu}",
+                z->files,z->offset,GetTickCount64()-then);
+        else {
+            // Delete only the object created by this operation, never a replacement path.
+            FILE_DISPOSITION_INFO disposition={TRUE};
+            SetFileInformationByHandle(z->file,FileDispositionInfo,&disposition,sizeof(disposition));
+        }
+        CloseHandle(z->file);
+    }
+    for(unsigned i=0;i<z->count;i++) free(z->entries[i].name);
+    free(z->entries); free(z);
+    return result;
+}
+int32_t wb_files_pack_zip(const uint8_t* src,size_t slen,const uint8_t* dest,size_t len,uint8_t* buf,size_t cap) {
+    char s[1024],o[1024];
+    WCHAR root[1060],out[1060];
+    if(slen>=sizeof(s)||len>=sizeof(o)) return 0;
+    copy_u8_z(src,slen,s,sizeof(s));
+    copy_u8_z(dest,len,o,sizeof(o));
+    if(!utf8_to_wide_ext(s,root,1060)||!utf8_to_wide_ext(o,out,1060)) return 0;
+    return pack_folder(root,out,(char*)buf,cap);
 }
 
 // ============================================================================
@@ -391,6 +411,9 @@ typedef struct {
 
 typedef struct { RECT rc; int id; } FmHit;
 
+static HANDLE archive_worker;
+static WCHAR archive_source[1400];
+static BOOL close_after_archive;
 static HWND   g_fm_hwnd = NULL, g_fm_addr = NULL, g_fm_find = NULL;
 static int    g_fm_dpi = 96;
 static HFONT  g_fm_fb = NULL, g_fm_fn = NULL, g_fm_fs = NULL;
@@ -977,8 +1000,43 @@ static void fm_disk_usage(HWND hwnd) {
         MessageBoxW(hwnd,L"Could not launch WinBlood Disk.",L"WinBlood Files",MB_ICONWARNING);
 }
 
+static DWORD WINAPI archive_folder(void *unused) {
+    WCHAR out[1410];
+    char report[256];
+    swprintf(out,1410,L"%ls.zip",archive_source);
+    return pack_folder(archive_source,out,report,sizeof(report))>0;
+}
+
+static void start_archive(void) {
+    if(archive_worker||!fm_item_path(archive_source,1400)) return;
+    InterlockedExchange(&cancel_archive,0);
+    archive_worker=CreateThread(NULL,0,archive_folder,NULL,0,NULL);
+    if(archive_worker) SetTimer(g_fm_hwnd,27,150,NULL);
+    strcpy(g_status,archive_worker?"Creating ZIP archive…":"Unable to start the archive worker.");
+    InvalidateRect(g_fm_hwnd,NULL,FALSE);
+}
+
 static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_CLOSE:
+            if(archive_worker) {
+                close_after_archive=TRUE;
+                InterlockedExchange(&cancel_archive,1);
+                return 0;
+            }
+            break;
+        case WM_TIMER:
+            if(wp==27&&archive_worker&&WaitForSingleObject(archive_worker,0)==WAIT_OBJECT_0) {
+                DWORD ok=0;
+                KillTimer(hwnd,27);
+                GetExitCodeThread(archive_worker,&ok);
+                CloseHandle(archive_worker); archive_worker=NULL;
+                if(close_after_archive) { DestroyWindow(hwnd); return 0; }
+                if(!address_mode) fm_load_dir(g_tabs[g_tab_cur].path);
+                strcpy(g_status,ok?"ZIP created beside the source folder.":"ZIP not created. Check for an existing archive, inaccessible files, links or ZIP64 sizes.");
+                InvalidateRect(hwnd,NULL,FALSE);
+            }
+            return 0;
         case WM_GETMINMAXINFO:
             ((MINMAXINFO*)lp)->ptMinTrackSize=(POINT){fsc(720),fsc(380)};
             return 0;
@@ -1005,6 +1063,14 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU menu=CreatePopupMenu();
             if(valid) {
                 AppendMenuW(menu,MF_STRING,1,L"Open");
+                if(g_rows[g_vis[g_tabs[g_tab_cur].sel_idx]].is_dir)
+                    AppendMenuW(menu,MF_STRING|(archive_worker?MF_GRAYED:0),10,L"Create ZIP archive");
+                else {
+                    const char *ext=g_rows[g_vis[g_tabs[g_tab_cur].sel_idx]].ext;
+                    const char *formats[]={"png","jpg","jpeg","bmp","gif","tiff","tif"};
+                    for(int j=0;j<ARRAYSIZE(formats);j++) if(!_stricmp(ext,formats[j]))
+                        AppendMenuW(menu,MF_STRING,11,L"Open in WinBlood Photos");
+                }
                 AppendMenuW(menu,MF_STRING,5,L"Rename\tF2");
                 AppendMenuW(menu,MF_STRING,6,L"Copy\tCtrl+C");
                 AppendMenuW(menu,MF_STRING,7,L"Cut\tCtrl+X");
@@ -1026,6 +1092,15 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(id==7) fm_verb("cut");
             if(id==8) fm_verb("properties");
             if(id==9) fm_verb("paste");
+            if(id==10) start_archive();
+            if(id==11) {
+                WCHAR file[1400],exe[1024],args[1420];
+                DWORD n=GetModuleFileNameW(NULL,exe,1024);
+                if(n&&n<1024&&fm_item_path(file,1400)) {
+                    swprintf(args,1420,L"photo \"%ls\"",file);
+                    ShellExecuteW(hwnd,L"open",exe,args,NULL,SW_SHOWNORMAL);
+                }
+            }
             return 0;
         }
         case WM_SIZE: fm_layout(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0;

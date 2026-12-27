@@ -324,12 +324,47 @@ static void load_startup_key(HKEY root, const char* sub, const char* src) {
     RegCloseKey(hk);
 }
 
+#include <shlobj.h>
+static void startup_folder(int id,const char *source) {
+    WCHAR folder[MAX_PATH],pattern[MAX_PATH+4];
+    if(FAILED(SHGetFolderPathW(NULL,id,NULL,0,folder))) return;
+    swprintf(pattern,ARRAYSIZE(pattern),L"%ls\\*",folder);
+    WIN32_FIND_DATAW fd;
+    HANDLE search=FindFirstFileW(pattern,&fd);
+    if(search==INVALID_HANDLE_VALUE) return;
+    do {
+        if(g_start_cnt==MAX_INV_ROWS) break;
+        if((fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||!_wcsicmp(fd.cFileName,L"desktop.ini")) continue;
+        InvRow *item=&g_start_rows[g_start_cnt++];
+        ZeroMemory(item,sizeof(*item));
+        if(!WideCharToMultiByte(CP_UTF8,0,fd.cFileName,-1,item->col0,sizeof(item->col0),NULL,NULL))
+            strcpy(item->col0,"Long filename");
+        strcpy(item->col1,source);
+        WideCharToMultiByte(CP_UTF8,0,folder,-1,item->col4,sizeof(item->col4),NULL,NULL);
+    } while(FindNextFileW(search,&fd));
+    FindClose(search);
+}
+
 static void load_startup_lazy(void) {
     g_start_cnt = 0;
     g_start_loaded = 1;
+    startup_folder(CSIDL_STARTUP,"User startup");
+    startup_folder(CSIDL_COMMON_STARTUP,"All users");
+    load_startup_key(HKEY_CURRENT_USER,"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce","HKCU\\RunOnce");
+    load_startup_key(HKEY_LOCAL_MACHINE,"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce","HKLM\\RunOnce");
     load_startup_key(HKEY_CURRENT_USER,  "Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKCU\\Run");
     load_startup_key(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM\\Run");
     load_startup_key(HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM\\Run32");
+    load_services_lazy();
+    for(int i=0;i<g_svc_cnt&&g_start_cnt<MAX_INV_ROWS;i++) {
+        const InvRow *svc=&g_svc_rows[i];
+        if(strcmp(svc->col3,"Auto")) continue;
+        InvRow *item=&g_start_rows[g_start_cnt++];
+        ZeroMemory(item,sizeof(*item));
+        strcpy(item->col0,svc->col0);
+        strcpy(item->col1,"Auto service");
+        snprintf(item->col4,sizeof(item->col4),"%s  ·  %s",svc->col2,svc->col1);
+    }
 }
 
 static void tm_sample_now(void) {
@@ -1491,17 +1526,27 @@ static void paint_tm(HWND hwnd) {
         char flo[128]; lower_str(g_vm.filter, flo, sizeof(flo));
         RECT hdr_rc = { sc(8), body_top, W - sc(8), body_top + sc(28) };
         FillRect(mem, &hdr_rc, g_br_card);
-        draw_txt(mem, g_f_bold, wb.text, sc(14), body_top, W - sc(28), sc(28),
-            g_tab == 2 ? "Service Name                  State      Start     PID     Display Name (Read-Only — use services.msc to modify)"
-                       : "Startup Entry                 Source          Command (Read-Only — use Startup Settings to enable/disable)",
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if(g_tab==2) draw_txt(mem,g_f_bold,wb.text,sc(14),body_top,W-sc(28),sc(28),
+            "Service Name                  State      Start     PID     Display Name (Read-Only — use services.msc to modify)",
+            DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+        else {
+            draw_txt(mem,g_f_bold,wb.text,sc(14),body_top,sc(218),sc(28),"Startup entry",DT_VCENTER|DT_SINGLELINE);
+            draw_txt(mem,g_f_bold,wb.text,sc(240),body_top,sc(142),sc(28),"Source",DT_VCENTER|DT_SINGLELINE);
+            draw_txt(mem,g_f_bold,wb.text,sc(390),body_top,W-sc(408),sc(28),"Command, folder or service status (read-only)",DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        }
         int y = body_top + sc(30), rh = sc(24), skipped = 0;
         for (int i = 0; i < total && y + rh < body_bot; ++i) {
             if (flo[0] && !ci_contains(arr[i].col0, flo) && !ci_contains(arr[i].col1, flo) && !ci_contains(arr[i].col4, flo)) continue;
             if (skipped < g_inv_scroll) { skipped++; continue; }
             char line[360];
             if (g_tab == 2) snprintf(line, sizeof(line), "%-28.28s  %-9s  %-8s  %-6s  %s", arr[i].col0, arr[i].col2, arr[i].col3, arr[i].col4, arr[i].col1);
-            else snprintf(line, sizeof(line), "%-28.28s  %-14s  %s", arr[i].col0, arr[i].col1, arr[i].col4);
+            else {
+                draw_txt(mem,g_f_ui,wb.text,sc(14),y,sc(218),rh,arr[i].col0,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+                draw_txt(mem,g_f_ui,wb.accent,sc(240),y,sc(142),rh,arr[i].col1,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+                draw_txt(mem,g_f_ui,wb.muted,sc(390),y,W-sc(408),rh,arr[i].col4,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+                y+=rh;
+                continue;
+            }
             COLORREF col = (g_tab == 2 && strcmp(arr[i].col2, "Running") == 0) ? wb.ok : wb.text;
             draw_txt(mem, g_f_ui, col, sc(14), y, W - sc(28), rh, line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += rh;
@@ -1992,7 +2037,13 @@ static void show_context_menu(HWND hwnd) {
     }
 }
 
+static UINT taskbar_created;
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if(taskbar_created&&msg==taskbar_created&&g_has_tray&&g_nid.hWnd) {
+        g_nid.uFlags=NIF_MESSAGE|NIF_TIP|NIF_ICON;
+        Shell_NotifyIconW(NIM_ADD,&g_nid);
+        return 0;
+    }
     if (msg == WM_TRAY_ICON) {
         UINT ev = LOWORD(lp);
         if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) { show_context_menu(hwnd); return 0; }
@@ -2047,6 +2098,7 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; g_nid.uCallbackMessage = WM_TRAY_ICON;
         g_nid.hIcon = g_icons[0];
         wcsncpy(g_nid.szTip, L"Requiem Task Manager", 127);
+        taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
         Shell_NotifyIconW(NIM_ADD, &g_nid);
     }
 

@@ -38,6 +38,10 @@ pub fn run_watchdog_loop(preview_top: u8) -> u8 needs { WbBarWin, std.sys.Stdio 
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
+    let modes: Vec<str> = ["--desktop", "--desktop-test", "--recovery-test", "--return", "--host"]
+    if args.len() > 0 && modes.contains(args[0]) {
+        provide { Desktop, wb_native.Appearance } { return desktop_main(args) }
+    }
     provide { WbBarWin } {
         if args.len() > 0 && args[0] == "--restore" {
             let _ = WbBarWin.restore_stock_taskbar()

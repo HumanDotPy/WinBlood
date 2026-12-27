@@ -29,7 +29,7 @@ function Assert-Installed {
     $service=Get-CimInstance Win32_Service -Filter "Name='ZrqFindSvc'"
     if($service.State -ne 'Running' -or !$service.PathName.Contains("--user-sid $sid") -or
         (Get-ItemPropertyValue $key Owner) -ne $sid){throw 'Search service or owner mismatch'}
-    if(@(Get-ChildItem $menu -Filter '*.lnk').Count -ne 7){throw 'Unexpected Start menu entries'}
+    if(@(Get-ChildItem $menu -Filter '*.lnk').Count -ne 10){throw 'Unexpected Start menu entries'}
     $settings=Get-Content "$folder\updates.ini"
     if("Version=$Version" -notin $settings -or 'Repository=HumanDotPy/WinBlood' -notin $settings -or
         'Nightly=1' -notin $settings -or !(Test-Path "$folder\automatic.ini")){throw 'Incorrect update settings'}

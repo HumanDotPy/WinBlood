@@ -48,8 +48,11 @@
           <RegistryValue Root="HKLM" Key="Software\HumanDotPy\WinBlood" Name="Owner" Value="[UserSID]" Type="string" KeyPath="yes"/>
           <Shortcut Id="SearchLink" Name="WinBlood Search" Target="[#Ui]" Arguments="--show" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="FilesLink" Name="WinBlood Files" Target="[#Files]" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="PhotosLink" Name="WinBlood Photos" Target="[#Files]" Arguments="photo" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="DiskLink" Name="WinBlood Disk" Target="[#Disk]" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="TaskLink" Name="WinBlood Task Manager" Target="[#TaskManager]" Arguments="--show" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="DesktopTrial" Name="WinBlood Desktop Trial" Target="[#Bar]" Arguments="--desktop" WorkingDirectory="INSTALLFOLDER"/>
+          <Shortcut Id="DesktopReturn" Name="Return to Windows" Target="[#Bar]" Arguments="--return" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="BarLink" Name="WinBlood Bar" Target="[#Bar]" Arguments="--watchdog" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="Preferences" Name="WinBlood Personalization" Target="[#Setup]" Arguments="--personalize" WorkingDirectory="INSTALLFOLDER"/>
           <Shortcut Id="CheckUpdates" Name="Check for WinBlood updates" Target="[#Setup]" Arguments="--check-updates" WorkingDirectory="INSTALLFOLDER"/>
