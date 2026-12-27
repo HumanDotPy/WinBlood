@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include "zrq_proto.h"
 #include "zrqs2_engine.h"
+#include "exclusions.h"
 
 #define SVC_VERSION_STR          "2.0.1"
 #define ZRQ_SVC_FLAG_STANDALONE  1u
@@ -1161,6 +1162,14 @@ static uint32_t handle_query_v2(const uint8_t* req, uint32_t req_len, uint8_t* r
     sp.sort_mode = req[3];
     sp.limit = limit;
     sp.offset = offset;
+    SearchExclusions rules;
+    if(req[2]&ZRQ_QFLAG_EXCLUSIONS) {
+        size_t used=40u+scope_len+ext_len+toks_len+content_len;
+        if(req_len<=used||req_len-used>32768) { resp[0]=ZRQ_ST_ERR;return 1; }
+        parse_exclusions(&rules,(const char*)req+used,(int)(req_len-used));
+        if(!rules.count) { resp[0]=ZRQ_ST_ERR;return 1; }
+        sp.exclusions=&rules;
+    }
     sp.min_size = zrq_get_u64(req + 16);
     sp.max_size = zrq_get_u64(req + 24);
     sp.min_mtime = zrq_get_u32(req + 32);
@@ -1589,13 +1598,14 @@ static void serve_client_pipe(HANDLE hp, HANDLE io_ev, uint8_t* frame_buf) {
         return;
     }
     uint32_t rlen = zrq_get_u32(hdr);
-    if (rlen == 0 || rlen > ZRQ_MAX_REQ_BYTES) return;
-    uint8_t req[ZRQ_MAX_REQ_BYTES];
+    if (rlen == 0 || rlen > ZRQ_MAX_QUERY_BYTES) return;
+    uint8_t req[ZRQ_MAX_QUERY_BYTES];
     if (!pipe_read_exact_deadline(hp, io_ev, req, rlen, g_svc.read_timeout_ms, &timed_out)) {
         if (timed_out) InterlockedIncrement64(&g_svc.timed_out_clients);
         return;
     }
 
+    if(rlen>ZRQ_MAX_REQ_BYTES&&req[0]!=ZRQ_OP_QUERY_V2) return;
     // STRICTLY FAIL-CLOSED caller token capture: NEVER proceed with NULL, Anonymous, or Identification tokens!
     HANDLE caller_tok = NULL;
     int token_ok = 0;

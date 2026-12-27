@@ -11,6 +11,10 @@ try {
     }
     [IO.File]::WriteAllText("$root\data\content-a.txt",('x'*5MB)+"tailtext")
     [IO.File]::WriteAllText("$root\data\content-b.txt",'tailtext',[Text.Encoding]::Unicode)
+    [IO.File]::WriteAllText("$root\data\content-c.txt",('x'*65533)+"Éclair")
+    [IO.Directory]::CreateDirectory("$root\data\blocked") | Out-Null
+    foreach($i in 0..199){ [IO.File]::WriteAllText("$root\data\blocked\filter$i.txt",'x') }
+    [IO.File]::WriteAllText("$root\data\visible-filter.txt",'x')
     & $test "$root\data" "$root\fixture.snap" ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
     if($LASTEXITCODE){throw 'Search regression'}
 } finally {

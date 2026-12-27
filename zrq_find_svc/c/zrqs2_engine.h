@@ -197,6 +197,7 @@ typedef struct {
     uint8_t  dirs_only;
     uint8_t  boost_apps;
     uint8_t  sort_mode;
+    const struct SearchExclusions *exclusions;
     uint8_t  enforce_perms;
     HANDLE   caller_token;   // Impersonation token for kernel NTFS ACL filtering (NULL = no impersonation)
     uint32_t limit;

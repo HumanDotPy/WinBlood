@@ -169,7 +169,8 @@ static ReqRichPreview g_rich_prev;
 static RECT   g_cat_rects[5];
 static RECT   g_btn_sort_rc, hidden_button;
 static int include_hidden;
-#include "exclusions.h"
+#include "../../zrq_find_svc/c/exclusions.h"
+static char exclusion_bytes[32769];
 static SearchExclusions exclusions;
 static ReqVisibility visibility;
 
@@ -542,7 +543,7 @@ static void run_live_query(void) {
     size_t len = strlen(p);
     while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) p[--len] = '\0';
 
-    load_exclusions(&exclusions);
+    int rule_bytes=load_exclusions(&exclusions,exclusion_bytes);
     visibility.parent[0]=0;
     g_row_count = 0;
     g_selected = 0;
@@ -854,7 +855,7 @@ static void run_live_query(void) {
     uint16_t elen = (uint16_t)strlen(ext);
     uint16_t tlen = (uint16_t)strlen(toks_tab);
     uint16_t clen = (uint16_t)strlen(content);
-    uint8_t req[ZRQ_MAX_REQ_BYTES];
+    uint8_t req[ZRQ_MAX_QUERY_BYTES];
     int got_v2 = 0;
     int max_file_rows = g_row_count+48<MAX_UI_ITEMS?g_row_count+48:MAX_UI_ITEMS;
 
@@ -872,6 +873,11 @@ static void run_live_query(void) {
         if (tlen) { memcpy(req + pos, toks_tab, tlen); pos += tlen; }
         if (clen) { memcpy(req + pos, content, clen); pos += clen; }
 
+        if(rule_bytes) {
+            req[2]|=ZRQ_QFLAG_EXCLUSIONS;
+            memcpy(req+pos,exclusion_bytes,rule_bytes);
+            pos+=rule_bytes;
+        }
         for(unsigned offset=0;offset<512 && g_row_count<max_file_rows;offset+=48) {
         zrq_put_u16(req+6,(uint16_t)offset);
         uint32_t rlen = 0;

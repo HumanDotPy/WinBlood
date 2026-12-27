@@ -35,6 +35,8 @@
 #define ZRQ_SORT_PATH_ASC   4u
 
 #define ZRQ_MAX_REQ_BYTES   8192u
+#define ZRQ_MAX_QUERY_BYTES (ZRQ_MAX_REQ_BYTES+32768u)
+#define ZRQ_QFLAG_EXCLUSIONS 0x80u
 #define ZRQ_MAX_RESP_BYTES  (512u * 1024u)
 
 static inline void zrq_put_u16(uint8_t* p, uint16_t v) {
@@ -108,7 +110,7 @@ static inline int zrq_pipe_transact_named(
     const uint8_t* req, uint32_t req_len,
     uint8_t* resp_buf, uint32_t resp_cap, uint32_t* resp_len_out
 ) {
-    if (!pipe_name || !req || req_len == 0 || req_len > ZRQ_MAX_REQ_BYTES || !resp_buf || !resp_len_out) return -1;
+    if (!pipe_name || !req || req_len == 0 || req_len > ZRQ_MAX_QUERY_BYTES || !resp_buf || !resp_len_out) return -1;
     *resp_len_out = 0;
 
     HANDLE hp = INVALID_HANDLE_VALUE;

@@ -23,8 +23,8 @@ Rechecked the 36 findings from the December 26 review against WinBlood 67bf409 a
 | M08 | Fixed | Prefer WDDM utilization and most pressured adapter memory, fall back to available NVML fields. Unknown GPU blocks heavy work. Confirm on non-NVIDIA hardware. |
 | M09 | Fixed | Suppress consumed frames, pause gaps and paused samples. Classify with the longer of tray and configured cadence. |
 | M10 | Partial | Provider mask survives helper transfer. Missing process columns display n/a and skip metric comparisons. Startup errors retry after 30 seconds. A partial active set requires restart for the missing provider. Verify forced failures. |
-| M11 | Partial | Refill filtered file pages until full or the 512-candidate service ceiling. Content scans remain one bounded page. Heavy exclusions beyond the pool need a server-side filter. |
-| M12 | Partial | Partial label, 8 MiB file ceiling, BOM UTF-16 and UTF-8, 256 candidates and 2.5 seconds between files. Tests include a 5 MiB tail match. Still buffers each file and folds ASCII case only. |
+| M11 | Fixed | The v2 query carries local exclusion rules to the worker. Prospective winners are checked before insertion. UI filtering and bounded refill remain for hidden files and older services. Test includes 200 excluded hits ahead of a visible one. |
+| M12 | Fixed | Visible partial status. Stream 64 KiB blocks with overlap, UTF-8 and BOM UTF-16, ordinal case matching and deadline checks between reads. Up to 8 MiB per file, 256 candidates and 2.5 seconds. Fixture covers a 5 MiB tail, UTF-16 and a Unicode match spanning blocks. |
 | M13 | Fixed | Reject over-limit terms, extensions and content in Search and binary service. No less restrictive v1 retry. Parser test includes ninth term and oversized inputs. |
 | M14 | Fixed | Left click checks painted row count and result bounds. |
 | M15 | Fixed | Filtered inventories and flight history clamp at last page during paint. Performance ignores scroll. |

@@ -3,6 +3,7 @@
 #endif
 #define _CRT_SECURE_NO_WARNINGS
 #include "zrqs2_engine.h"
+#include "exclusions.h"
 #include "../../wb_native/c/path.h"
 #include "zrq_proto.h"
 #include <sddl.h>
@@ -1861,7 +1862,8 @@ static int content_match_file(
     HANDLE caller_token,
     int enforce_perms,
     char* snippet_out,
-    size_t snippet_cap
+    size_t snippet_cap,
+    ULONGLONG deadline
 ) {
     if (snippet_out && snippet_cap > 0) snippet_out[0] = '\0';
     if (enforce_perms && !zrqs2_token_is_usable_impersonation(caller_token)) return 0;
@@ -1882,57 +1884,53 @@ static int content_match_file(
         CloseHandle(hf);
         return 0;
     }
-    size_t to_read = (size_t)fsz.QuadPart;
-    uint8_t* buf = (uint8_t*)malloc(to_read + 1);
-    if (!buf) { CloseHandle(hf); return 0; }
-    DWORD br = 0;
-    BOOL ok = ReadFile(hf, buf, (DWORD)to_read, &br, NULL);
-    CloseHandle(hf);
-    if (!ok || br == 0) { free(buf); return 0; }
-    buf[br] = '\0';
-
-    if(br>=2 && ((buf[0]==255&&buf[1]==254)||(buf[0]==254&&buf[1]==255))) {
-        if(buf[0]==254) for(DWORD i=2;i+1<br;i+=2) { BYTE x=buf[i];buf[i]=buf[i+1];buf[i+1]=x; }
-        int units=(int)(br/2)-1;
-        char *u=malloc(3*units+1);
-        int n=u?WideCharToMultiByte(CP_UTF8,0,(WCHAR*)buf+1,units,u,3*units,NULL,NULL):0;
-        free(buf);
-        if(!n) { free(u);return 0; }
-        buf=(uint8_t*)u;br=n;buf[n]=0;
-    }
-    // Skip binary files (NUL byte in first 4 KB)
-    size_t check_n = br < 4096 ? br : 4096;
-    if (memchr(buf, 0, check_n) != NULL) { free(buf); return 0; }
-
-    int found = 0;
-    uint32_t line_no = 1;
-    size_t line_start = 0;
-    for (size_t i = 0; i <= br; ++i) {
-        if (i == br || buf[i] == '\n') {
-            size_t llen = i - line_start;
-            if (llen > 0 && buf[line_start + llen - 1] == '\r') llen--;
-            if (llen >= nlen && zrqs2_contains_ci(buf + line_start, llen, needle_lo, nlen)) {
-                found = 1;
-                if (snippet_out && snippet_cap > 16) {
-                    const char* lp = (const char*)(buf + line_start);
-                    while (llen > 0 && (*lp == ' ' || *lp == '\t')) { lp++; llen--; }
-                    size_t take = llen > (snippet_cap - 20) ? (snippet_cap - 20) : llen;
-                    int pre = snprintf(snippet_out, snippet_cap, "L%u: ", line_no);
-                    if (pre > 0 && (size_t)pre + take + 1 <= snippet_cap) {
-                        for (size_t k = 0; k < take; ++k) {
-                            unsigned char c = (unsigned char)lp[k];
-                            snippet_out[pre + k] = (c < 32) ? ' ' : (char)c;
-                        }
-                        snippet_out[pre + take] = '\0';
-                    }
-                }
-                break;
-            }
-            line_start = i + 1;
-            line_no++;
+    // A 127-byte UTF-8 query needs at most 254 bytes in UTF-16.
+    // Re-decode the overlap so a split scalar or surrogate cannot lose a match.
+    enum { CHUNK=65536, OVERLAP=512 };
+    WCHAR term[128];
+    int chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char*)needle_lo,(int)nlen,term,128);
+    BYTE *bytes=malloc(CHUNK+OVERLAP);
+    WCHAR *wide=malloc((CHUNK+OVERLAP)*sizeof(WCHAR));
+    int found=0,encoding=0;
+    DWORD carry=0,left=(DWORD)fsz.QuadPart;
+    unsigned line=1;
+    while(chars&&bytes&&wide&&left&&GetTickCount64()<deadline) {
+        DWORD got=0;
+        if(!ReadFile(hf,bytes+carry,left<CHUNK?left:CHUNK,&got,NULL)||!got) break;
+        left-=got;
+        DWORD size=carry+got;
+        if(!carry) {
+            if(size>=2&&bytes[0]==255&&bytes[1]==254) encoding=1;
+            else if(size>=2&&bytes[0]==254&&bytes[1]==255) encoding=2;
+            else if(memchr(bytes,0,size<4096?size:4096)) break;
         }
+        int n;
+        if(encoding) {
+            n=(int)(size/2);
+            for(int j=0;j<n;j++) wide[j]=encoding==1?
+                (bytes[2*j]|bytes[2*j+1]<<8):(bytes[2*j]<<8|bytes[2*j+1]);
+        } else n=MultiByteToWideChar(CP_UTF8,0,(const char*)bytes,size,wide,CHUNK+OVERLAP);
+        if(!n) break;
+        int at=FindStringOrdinal(FIND_FROMSTART,wide,n,term,chars,TRUE);
+        if(at>=0) {
+            found=1;
+            if(snippet_out&&snippet_cap>=180) {
+                for(int j=0;j<at;j++) if(wide[j]=='\n') line++;
+                int start=at>16?at-16:0,end=n<at+36?n:at+36;
+                for(int j=start;j<end;j++) if(wide[j]<32) wide[j]=' ';
+                int prefix=snprintf(snippet_out,snippet_cap,"L%u: ",line);
+                int len=WideCharToMultiByte(CP_UTF8,0,wide+start,end-start,snippet_out+prefix,(int)snippet_cap-prefix-1,NULL,NULL);
+                snippet_out[prefix+len]=0;
+            }
+            break;
+        }
+        carry=size<OVERLAP?size:OVERLAP;
+        if(encoding&&((size-carry)&1)) carry++;
+        for(DWORD j=0;j<size-carry;j+=encoding?2:1)
+            if(encoding?wide[j/2]=='\n':bytes[j]=='\n') line++;
+        memmove(bytes,bytes+size-carry,carry);
     }
-    free(buf);
+    free(wide);free(bytes);CloseHandle(hf);
     return found;
 }
 
@@ -2195,7 +2193,6 @@ static void task_consider_node(
     char* path_buf,
     size_t path_cap
 ) {
-    (void)path_buf; (void)path_cap;
     const Zrqs2Volume* v = t->vol;
     const Zrqs2QuerySpec* sp = t->spec;
 
@@ -2283,6 +2280,9 @@ static void task_consider_node(
 
     CandHit cand = { score, score, sz, mt, t->vol_idx, node_idx, is_dir, v };
     if (t->hit_count < cap || cand_better(&cand, &t->hits[t->hit_count - 1], sp->sort_mode)) {
+        // Only materialize paths for prospective winners. Apply display rules
+        // before admission so excluded hits can never displace visible ones.
+        if(sp->exclusions&&(!zrqs2_build_path(v,node_idx,path_buf,path_cap)||excluded_path(sp->exclusions,path_buf))) return;
         size_t k = t->hit_count < cap ? t->hit_count++ : cap - 1;
         t->hits[k] = cand;
         while (k > 0 && cand_better(&t->hits[k], &t->hits[k - 1], sp->sort_mode)) {
@@ -2659,7 +2659,7 @@ void zrqs2_query_volumes(
             if (c->is_dir) continue;
             if (stats_out->content_scanned >= 256 || GetTickCount64() >= content_deadline_ms) break;
             stats_out->content_scanned++;
-            if (!content_match_file(pbuf, content_lo, spec->content_len, spec->caller_token, spec->enforce_perms, snip, sizeof(snip))) {
+            if (!content_match_file(pbuf, content_lo, spec->content_len, spec->caller_token, spec->enforce_perms, snip, sizeof(snip),content_deadline_ms)) {
                 continue;
             }
             content_hits++;

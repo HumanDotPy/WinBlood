@@ -3,7 +3,7 @@
 #include <wchar.h>
 
 // A display filter only. The service still enforces its own access checks.
-typedef struct {
+typedef struct SearchExclusions {
     WCHAR text[32769];
     struct { int start, length, absolute; } rules[256];
     int count;
@@ -47,18 +47,19 @@ static int excluded_path(const SearchExclusions *list,const char *path) {
     return 0;
 }
 
-static void load_exclusions(SearchExclusions *list) {
+static int load_exclusions(SearchExclusions *list,char *buf) {
     WCHAR file[1024];
     list->count=0;
     DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",file,960);
-    if(!n||n>=960) return;
+    if(!n||n>=960) return 0;
     wcscat_s(file,1024,L"\\WinBlood\\search-exclude.txt");
     HANDLE h=CreateFileW(file,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                          NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
-    if(h==INVALID_HANDLE_VALUE) return;
-    char buf[32769];
+    if(h==INVALID_HANDLE_VALUE) return 0;
+
     DWORD size=0;
-    if(ReadFile(h,buf,sizeof(buf),&size,NULL)&&size&&size<sizeof(buf))
+    if(ReadFile(h,buf,32769,&size,NULL)&&size&&size<=32768)
         parse_exclusions(list,buf,(int)size);
     CloseHandle(h);
+    return list->count?(int)size:0;
 }
