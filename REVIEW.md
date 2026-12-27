@@ -1,6 +1,6 @@
 # WinBlood review and Skydive handoff
 
-Rechecked the 36 findings from the December 26 review against WinBlood 67bf409 and [WinRust c0e43e7](https://github.com/HuhDept/WinRust/tree/c0e43e7e3265e25e5a0f1e798599c0c5d8b65306), still upstream HEAD on recheck. See [PARITY.md](PARITY.md) for broader roadmap items. Fixed means the reported code path changed or the claim was disproved. Partial means known behavior remains. Hardware and sign-in approval are separate.
+Rechecked the 36 findings from the December 26 review against WinBlood 67bf409 and [WinRust c0e43e7](https://github.com/HuhDept/WinRust/tree/c0e43e7e3265e25e5a0f1e798599c0c5d8b65306). The matrix also covers the subsequent 14 upstream commits through 2f8823a. See [PARITY.md](PARITY.md) for broader roadmap items. Fixed means the reported code path changed or the claim was disproved. Partial means known behavior remains. Hardware and sign-in approval are separate.
 
 | ID | Status | Evidence and limits |
 |---|---|---|

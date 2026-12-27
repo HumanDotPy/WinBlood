@@ -1038,6 +1038,15 @@ static void fm_fonts(void) {
     for(int i=0;i<3;i++) if(old[i]) DeleteObject(old[i]);
 }
 
+static void fm_new_tab(int duplicate) {
+    if(g_tab_cnt>=MAX_FM_TABS) return;
+    const char *path=g_tabs[g_tab_cur].path;
+    if(!duplicate && g_nav_total && !strcmp(g_nav_labels[0],"Home")) path=g_nav_paths[0];
+    g_tab_cur=g_tab_cnt++;
+    ZeroMemory(&g_tabs[g_tab_cur],sizeof(FmTab));
+    fm_load_dir(path);
+}
+
 static void fm_close_tab(int index) {
     if(g_tab_cnt<=1) return;
     if(g_closed_cnt==8) {
@@ -1252,7 +1261,7 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'T' && g_tab_cnt < MAX_FM_TABS) {
-                g_tabs[g_tab_cnt] = g_tabs[g_tab_cur]; g_tab_cur = g_tab_cnt++; fm_load_dir(g_tabs[g_tab_cur].path); return 0;
+                fm_new_tab(0); return 0;
             }
             if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'W' && g_tab_cnt > 1) {
                 fm_close_tab(g_tab_cur); return 0;
@@ -1267,10 +1276,9 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (msg == WM_LBUTTONDOWN) {
                 for (int i = 0; i < g_tab_hit_cnt; ++i) {
                     if (!PtInRect(&g_tab_hits[i].rc, pt)) continue;
-                    if (g_tab_hits[i].id == 100 && g_tab_cnt < MAX_FM_TABS) {
-                        g_tabs[g_tab_cnt] = g_tabs[g_tab_cur]; g_tab_cur = g_tab_cnt++;
-                        fm_load_dir(g_tabs[g_tab_cur].path);
-                    } else {
+                    if (g_tab_hits[i].id == 100) {
+                        fm_new_tab((wp & MK_SHIFT)!=0);
+                    } else if(g_tab_hits[i].id<g_tab_cnt) {
                         if(g_tab_cnt>1&&pt.x>g_tab_hits[i].rc.right-fsc(28)) {
                             fm_close_tab(i);
                             return 0;

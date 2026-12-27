@@ -1,6 +1,10 @@
 # WinBlood desktop parity
 
-Reference baseline [WinRust main at c0e43e7](https://github.com/HuhDept/WinRust/tree/c0e43e7e3265e25e5a0f1e798599c0c5d8b65306). The [review checklist and Skydive tests](REVIEW.md) track the 36 findings against WinBlood 67bf409. Compare behavior, including recovery, before declaring a feature complete. A handoff opens an existing Windows or third-party surface. It does not count as a native replacement.
+Reference baseline [WinRust main at 2f8823a](https://github.com/HuhDept/WinRust/tree/2f8823a0e900e64c2d295ff2504c4416e36c9b4d). The [review checklist and Skydive tests](REVIEW.md) track the 36 findings against WinBlood 67bf409. Compare behavior, including recovery, before declaring a feature complete. A handoff opens an existing Windows or third-party surface. It does not count as a native replacement.
+
+## Changes since the review
+
+[Upstream comparison](https://github.com/HuhDept/WinRust/compare/c0e43e7...2f8823a) covers 14 commits. Files opens new tabs at Home and retains Shift-click for the current folder. Its OLE fixture covers successful transfers. Exercise cancellation, provider-specific sharing, thumbnail responsiveness and copy repaint separately. WinBlood uses a menu for window switching. Two-dimensional Alt+Tab previews, drag-resize snap exclusions, desktop fences, wallpaper placement and capture uploads remain outside the current implementation. Test prompt selection, localized resource labels and desktop painting under resource pressure separately.
 
 ## Shell readiness
 

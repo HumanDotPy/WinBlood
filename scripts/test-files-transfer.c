@@ -10,6 +10,17 @@ int main(int argc,char **argv) {
     fm_load_dir(argv[2]);
     REQUIRE(!g_vis_cnt&&!strncmp(g_status,"0 items",7));
     fm_load_dir(argv[1]);
+    g_tab_cnt=g_nav_total=1;
+    strcpy(g_nav_labels[0],"Home");
+    strcpy(g_nav_paths[0],argv[2]);
+    fm_new_tab(0);
+    REQUIRE(g_tab_cur==1&&g_tabs[1].count==1&&!strcmp(g_tabs[1].path,argv[2]));
+    fm_close_tab(1);
+    fm_new_tab(1);
+    REQUIRE(g_tab_cur==1&&g_tabs[1].count==1&&!strcmp(g_tabs[1].path,argv[1]));
+    g_tab_cnt=MAX_FM_TABS;
+    fm_new_tab(0);
+    REQUIRE(g_tab_cur==1&&g_tab_cnt==MAX_FM_TABS);
     int a=0,b=1;
     g_rows[0].is_dir=1;
     for(g_sort_desc=0;g_sort_desc<2;g_sort_desc++) REQUIRE(fm_cmp(&a,&b)<0);
