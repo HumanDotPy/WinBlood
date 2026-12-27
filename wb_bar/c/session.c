@@ -109,7 +109,10 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
         DWORD pid=0;
         if(control) GetWindowThreadProcessId(control,&pid);
         if(pid!=pi.dwProcessId||!SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) goto done;
-        if(mode) {
+        int simulate_hang=mode==3&&!attempt;
+        if(simulate_hang) {
+            if(!PostMessageW(control,WM_APP+97,0,0)) goto done;
+        } else if(mode) {
             // A real process loss, followed by a fresh desktop host or breaker.
             if(mode==2||!attempt) {
                 if(TerminateProcess(pi.hProcess,0xC0000005)&&WaitForSingleObject(pi.hProcess,3000)==WAIT_OBJECT_0) result=1;
@@ -121,15 +124,19 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
             visible=1;
         }
         for(;;) {
-            wait=WaitForMultipleObjects(2,waits,FALSE,mode?6000:3000);
+            wait=WaitForMultipleObjects(2,waits,FALSE,mode&&!simulate_hang?6000:3000);
             if(wait==WAIT_OBJECT_0) {
                 DWORD code=1;
                 if(GetExitCodeProcess(pi.hProcess,&code)&&code==0) result=0;
                 break;
             }
             if(wait==WAIT_OBJECT_0+1) { result=0; break; }
-            if(mode||wait!=WAIT_TIMEOUT||
-               !SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) break;
+            if((mode&&!simulate_hang)||wait!=WAIT_TIMEOUT) break;
+            if(!SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) {
+                if(simulate_hang&&WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT) result=1;
+                break;
+            }
+            if(simulate_hang) break;
         }
     } else if(wait==WAIT_OBJECT_0+1) result=0;
 done:

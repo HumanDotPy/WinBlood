@@ -28,7 +28,10 @@ Save work and close trial apps before leaving. The trial does not terminate user
 | Ctrl+Alt+Left / Right | Snap the active window to half the display |
 | Ctrl+Alt+Up / Down / N | Fill the available area / minimize / move to the next display |
 | Ctrl+Alt+T / D | Tile windows on the pointer's display / show or restore the desktop |
+| Ctrl+Alt+V | Open text history, enable it for this trial, pin a copy or copy it back to the clipboard. |
 | Ctrl+Alt+Backspace | Return to the original desktop |
+
+Clipboard history starts off. When enabled it keeps up to 16 recent text copies and eight pins in memory. Only items with an owner on the trial desktop are eligible. Large items and items marked for exclusion or special history or cloud handling are skipped. Apps can copy sensitive text without those markers. Choose Stop and clear text history before copying secrets. Leaving the trial clears the list. The Windows clipboard itself remains shared.
 
 Shortcuts other than Return are best effort. Use the gear for audio, power and networking. Choose Reload theme and apps after changing the palette or installing new shortcuts. Right-click a task to move or close it. Click the clock to open the calendar.
 

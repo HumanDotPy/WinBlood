@@ -18,6 +18,10 @@ pub extern service Desktop {
     fn button(index: u64, count: u64) -> i32 = "wb_bar_button"
     fn count() -> u64 = "wb_bar_task_count"
     fn place(index: u64, left: u64, top: u64, right: u64, bottom: u64) -> i32 = "wb_bar_place"
+    fn clip_read(mut buf: [u8]) -> u64 = "wb_bar_clip_read"
+    fn clip_item(text: [u8], pinned: u8) -> i32 = "wb_bar_clip_item"
+    fn clip_menu() -> u32 = "wb_bar_clip_menu"
+    fn clip_copy(text: [u8]) -> i32 = "wb_bar_clip_copy"
     fn shutdown() -> i32 = "wb_bar_host_close"
 }
 
@@ -139,6 +143,42 @@ priv fn group_tasks() needs { Desktop } {
     }
 }
 
+priv fn toggle_clip(mut history: ClipboardHistory, index: u64) {
+    if index >= history.items.len() { return }
+    let count: u64 = 0
+    for entry in history.items {
+        if entry.pinned { count += 1 }
+    }
+    if history.items[index].pinned || count < 8 {
+        history.items[index].pinned = !history.items[index].pinned
+    }
+}
+
+test "clipboard session keeps eight pins and sixteen recent copies" {
+    let history = ClipboardHistory { max_unpinned: 16 }
+    for i in 0..35 {
+        clipboard_push(mut history, "copy $i", 0)
+        toggle_clip(mut history, 0)
+    }
+    assert history.items.len() == 24
+    assert !history.items[0].pinned
+    assert history.items[23].text == "copy 0"
+    toggle_clip(mut history, 23)
+    clipboard_push(mut history, "copy 34", 0)
+    assert history.items.len() == 23
+}
+
+priv fn remember_copy(mut history: ClipboardHistory) needs { Desktop } {
+    let bytes = std.bytes.Bytes.with_capacity(8192)
+    for _ in 0..8192 { bytes.push_byte(0) }
+    let n = Desktop.clip_read(mut bytes.slice_mut(0, 8192))
+    if n == 0 || n > 8192 { return }
+    let text = std.text.from_utf8_slice(bytes.view_of()[0..n]) catch {
+        std.Malformed { .. } => return
+    }
+    clipboard_push(mut history, text, 0)
+}
+
 priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appearance, std.sys.Env, std.sys.Fs } {
     wb_native.apply_theme()
     for e in desktop_entries() {
@@ -147,8 +187,9 @@ priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appear
     if Desktop.init(parent, test_mode) != 0 { return 4 }
     let dir = wb_core.winblood_data_dir()
     let path = "$dir\\desktop-pins.json"
-    let pins = read_pins(path)
+    let pins: Vec<str> = if test_mode == 0 { read_pins(path) } else { [] }
     apply_pins(pins)
+    let history = ClipboardHistory { max_unpinned: 16 }
     loop {
         let id = Desktop.next()
         if id == 0 { break }
@@ -157,6 +198,20 @@ priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appear
             for i in 0..count {
                 let c = tile(i, count)
                 let _ = Desktop.place(i, c.left, c.top, c.right, c.bottom)
+            }
+        } else if id == 10 {
+            remember_copy(mut history)
+        } else if id == 9 {
+            for entry in history.items {
+                let _ = Desktop.clip_item(entry.text, if entry.pinned { 1 } else { 0 })
+            }
+            let action = Desktop.clip_menu().to_u64()
+            if action == 1 {
+                history = ClipboardHistory { max_unpinned: 16 }
+            } else if action >= 200 {
+                toggle_clip(mut history, action - 200)
+            } else if action >= 100 && action - 100 < history.items.len() {
+                let _ = Desktop.clip_copy(history.items[action - 100].text)
             }
         } else if id == 4 {
             group_tasks()
@@ -195,7 +250,7 @@ priv fn supervise(mode: u8) -> u8 needs { Desktop, std.sys.Stdio } {
         }
     }
     if Desktop.finish() != 0 { return 9 }
-    if mode == 1 && attempt != 1 { return 10 }
+    if (mode == 1 || mode == 3) && attempt != 1 { return 10 }
     if mode == 2 && attempt == 4 && result == 8 { result = 0 }
     if mode == 2 && attempt != 4 { return 11 }
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("{\"attempts_after_failure\":$attempt,\"result\":$result}\n"))
@@ -208,10 +263,10 @@ pub fn desktop_main(args: [str]) -> u8 needs { Desktop, wb_native.Appearance, st
         if args.len() != 3 { return 2 }
         let pid = std.num.parse_u64(args[1]) ?? 0
         let mode = std.num.parse_u64(args[2]) ?? 99
-        if pid == 0 || pid > 4294967295 || mode > 2 { return 2 }
+        if pid == 0 || pid > 4294967295 || mode > 3 { return 2 }
         return host(pid.to_u32(), mode.to_u8())
     }
-    supervise(if args[0] == "--desktop-test" { 1 } else if args[0] == "--recovery-test" { 2 } else { 0 })
+    supervise(if args[0] == "--desktop-test" { 1 } else if args[0] == "--recovery-test" { 2 } else if args[0] == "--hang-test" { 3 } else { 0 })
 }
 
 test "desktop tiler partitions every active window count without overlap" {

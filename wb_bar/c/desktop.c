@@ -22,7 +22,7 @@ int32_t wb_bar_place(uint64_t index,uint64_t x,uint64_t y,uint64_t r,uint64_t b)
 uint64_t wb_bar_task_count(void);
 
 enum { MAX_DISPLAYS=16, MAX_TASKS=256, MAX_ENTRIES=4096, MAX_ICONS=32,
-       CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_ENTRY=100 };
+       CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_CLIP_MENU=9,CMD_CLIP_READ=10,CMD_ENTRY=100 };
 typedef struct {
     HMONITOR monitor;
     HWND desk,rail;
@@ -92,11 +92,7 @@ static void label(HDC dc,HFONT f,RECT r,COLORREF c,const WCHAR *text,int align) 
     DrawTextW(dc,text,-1,&r,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX|align);
     SelectObject(dc,old);
 }
-static int convert(const char *p,size_t n,WCHAR *out,int cap) {
-    int len=n?MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,p,(int)n,out,cap-1):0;
-    out[len]=0;
-    return len||!n;
-}
+#include "desktop_util.h"
 int32_t wb_bar_add(const char *s,size_t len,const char *path,size_t n,const char *args,size_t a,uint32_t glyph) {
     if(!entries) entries=calloc(MAX_ENTRIES,sizeof(*entries));
     if(!entries||nentries>=MAX_ENTRIES) return -1;
@@ -576,13 +572,6 @@ typedef struct {
 _Static_assert(sizeof(TrayWire)==964,"notification wire layout");
 static WCHAR notices[8][328];
 static int nnotices;
-static int same_desktop(HWND owner,DWORD *pid) {
-    DWORD tid=GetWindowThreadProcessId(owner,pid),size;
-    WCHAR mine[96],other[96];
-    return tid&&GetUserObjectInformationW(GetThreadDesktop(tid),UOI_NAME,other,sizeof(other),&size)&&
-        GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,mine,sizeof(mine),&size)&&
-        !_wcsicmp(mine,other);
-}
 static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
     if(!copy||copy->dwData!=1||copy->cbData<sizeof(TrayWire)||!copy->lpData) return FALSE;
     TrayWire data;
@@ -643,6 +632,7 @@ static void notify_click(int i,UINT event,POINT pt) {
         PostMessageW(item->owner,item->message,MAKEWPARAM(pt.x,pt.y),MAKELPARAM(event,item->id));
     } else PostMessageW(item->owner,item->message,item->id,event);
 }
+#include "desktop_clipboard.h"
 static void quick_menu(Display *d,POINT p) {
     HMENU menu=CreatePopupMenu();
     SYSTEM_POWER_STATUS power={0};
@@ -673,6 +663,7 @@ static void quick_menu(Display *d,POINT p) {
     }
     for(int i=4;i<=12&&i<builtin;i++) AppendMenuW(menu,MF_STRING,CMD_ENTRY+i,entries[i].name);
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING,CMD_CLIP_MENU,L"Clipboard history\tCtrl+Alt+V");
     AppendMenuW(menu,MF_STRING,1,L"Tile windows\tCtrl+Alt+T");
     AppendMenuW(menu,MF_STRING,2,L"Reload theme and apps");
     AppendMenuW(menu,MF_STRING,3,L"Show desktop\tCtrl+Alt+D");
@@ -862,6 +853,8 @@ static Display *cursor_display(void) {
     return &displays[primary];
 }
 static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
+    // Block only a disposable test host, never the interactive desktop.
+    if(testing==3&&m==WM_APP+97) { Sleep(15000); return 0; }
     if(testing&&m==WM_APP+99) {
         int groups=0;
         for(int i=0;i<ntasks;i++) if(tasks[i].group_size) groups++;
@@ -871,6 +864,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     if(shell_msg&&m==shell_msg) { queue_tasks(); return 0; }
     switch(m) {
     case WM_DISPLAYCHANGE: request_rebuild(); return 0;
+    case WM_CLIPBOARDUPDATE: clip_pending=listening; return 0;
     case WM_TIMECHANGE: redraw(); return 0;
     case WM_TIMER:
         if(w==1) redraw();
@@ -895,6 +889,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
                 break;
             }
         }
+        if(w==16) command=CMD_CLIP_MENU;
         if(w==7) command=CMD_ENTRY+4;
         if(w==8) command=CMD_ENTRY+2;
         if(w==9) command=CMD_ENTRY+1;
@@ -916,6 +911,16 @@ static int register_class(LPCWSTR name,WNDPROC proc) {
     return RegisterClassExW(&wc)!=0;
 }
 static int smoke(void) {
+    const char text[]="A&B\n\xc3\xa9";
+    HGLOBAL data=clip_text(text,sizeof(text)-1);
+    WCHAR *s=data?GlobalLock(data):NULL;
+    if(!s||wcscmp(s,L"A&B\n\u00e9")) return 14;
+    GlobalUnlock(data); GlobalFree(data);
+    if(wb_bar_clip_item(text,sizeof(text)-1,1)||GetMenuItemCount(clips)!=1||
+       !(GetMenuState(clip_pins,200,MF_BYCOMMAND)&MF_CHECKED)) return 15;
+    WCHAR label[80];
+    if(!GetMenuStringW(clips,100,label,80,MF_BYCOMMAND)||wcscmp(label,L"A\uff06B \u00e9")) return 16;
+    if(wb_bar_clip_menu()||clip_count||clips||listening) return 17;
     if(ndisplays!=GetSystemMetrics(SM_CMONITORS)) return 1;
     for(int i=0;i<ndisplays;i++) {
         Display *d=&displays[i];
@@ -999,6 +1004,7 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
         RegisterHotKey(control,9,MOD_ALT|MOD_NOREPEAT,VK_SPACE);
         UINT snap[]={VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN,'N'};
         for(int i=0;i<5;i++) RegisterHotKey(control,i+10,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,snap[i]);
+        RegisterHotKey(control,16,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'V');
         RegisterHotKey(control,15,MOD_CONTROL|MOD_NOREPEAT,VK_ESCAPE);
     }
     shell_msg=RegisterWindowMessageW(L"SHELLHOOK");
@@ -1012,7 +1018,7 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
 }
 
 uint32_t wb_bar_host_next(void) {
-    while(!stopping&&!command&&!group_pending) {
+    while(!stopping&&!command&&!group_pending&&!clip_pending) {
         HANDLE handles[3]={wb_guard_handle()};
         int count=1;
         for(int i=0;i<2;i++) if(directory_watch[i]) handles[count++]=directory_watch[i];
@@ -1031,6 +1037,10 @@ uint32_t wb_bar_host_next(void) {
             if(msg.message==WM_QUIT) { stopping=1; break; }
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
+    }
+    if(clip_pending&&!command&&!stopping) {
+        clip_pending=FALSE;
+        return CMD_CLIP_READ;
     }
     if(group_pending&&!command&&!stopping) {
         group_pending=0;
@@ -1053,7 +1063,8 @@ int32_t wb_bar_execute(uint32_t id) {
 }
 int32_t wb_bar_host_close(void) {
     for(int i=0;i<5;i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
-    for(int i=1;i<=15;i++) UnregisterHotKey(control,i);
+    stop_clips();
+    for(int i=1;i<=16;i++) UnregisterHotKey(control,i);
     DeregisterShellHookWindow(control);
     for(int i=0;i<2;i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
     release_displays();
