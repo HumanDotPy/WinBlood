@@ -3,6 +3,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib,"shell32.lib")
 #include <stdio.h>
 #include <wchar.h>
 
@@ -67,6 +69,48 @@ int wmain(int argc,WCHAR **argv) {
     if(WaitForMultipleObjects(2,waits,FALSE,25000)!=WAIT_OBJECT_0) return error(6);
     HWND controller=FindWindowW(L"WinBloodControl",NULL),bar=FindWindowW(L"Shell_TrayWnd",NULL);
     if(!controller||!bar) return error(7);
+    HWND source=CreateWindowW(L"STATIC",L"Notice fixture",WS_POPUP,0,0,1,1,NULL,NULL,NULL,NULL);
+    NOTIFYICONDATAW notice={.cbSize=sizeof(notice),.hWnd=source,.uID=202,.uFlags=NIF_MESSAGE|NIF_INFO|NIF_TIP|NIF_ICON,
+        .uCallbackMessage=WM_APP+10,.hIcon=LoadIconW(NULL,MAKEINTRESOURCEW(32512))};
+    wcscpy(notice.szTip,L"WinBlood Files");
+    wcscpy(notice.szInfoTitle,L"WinBlood Files");
+    wcscpy(notice.szInfo,L"Two files copied to Documents.");
+    if(!source||!Shell_NotifyIconW(NIM_ADD,&notice)) return error(19);
+    HWND banner=await_window(L"WinBloodBanner");
+    MSG msg;
+    if(!banner||!PeekMessageW(&msg,source,WM_APP+10,WM_APP+10,PM_REMOVE)||msg.wParam!=202||
+       msg.lParam!=NIN_BALLOONSHOW) return error(20);
+    if(argc>2&&!capture(banner,L"banner.bmp")) return error(21);
+    notice.uID=203;
+    wcscpy(notice.szInfo,L"Second queued notification.");
+    if(!Shell_NotifyIconW(NIM_ADD,&notice)) return error(22);
+    SendMessageW(banner,WM_LBUTTONUP,0,MAKELPARAM(10,50));
+    if(!PeekMessageW(&msg,source,WM_APP+10,WM_APP+10,PM_REMOVE)||msg.wParam!=202||msg.lParam!=NIN_BALLOONUSERCLICK||
+       !PeekMessageW(&msg,source,WM_APP+10,WM_APP+10,PM_REMOVE)||msg.wParam!=203||msg.lParam!=NIN_BALLOONSHOW) return error(23);
+    SendMessageW(banner,WM_TIMER,1,0);
+    if(IsWindowVisible(banner)||!PeekMessageW(&msg,source,WM_APP+10,WM_APP+10,PM_REMOVE)||
+       msg.wParam!=203||msg.lParam!=NIN_BALLOONTIMEOUT) return error(24);
+    if(!Shell_NotifyIconW(NIM_DELETE,&notice)) return error(25);
+    notice.uID=202;
+    if(!Shell_NotifyIconW(NIM_DELETE,&notice)) return error(26);
+    DestroyWindow(source);
+    puts("Cross-process notification queue, click and timeout passed.");
+    // A window in another desktop must not swallow this desktop's launch.
+    HANDLE old_search=CreateMutexW(NULL,FALSE,L"Local\\ZrqUiPreviewMutex");
+    HANDLE old_task=CreateMutexW(NULL,FALSE,L"Local\\ZrqGovTraySingleInstance_WinBloodDesktop");
+    PostMessageW(controller,WM_HOTKEY,6,0);
+    HWND search=await_window(L"ZrqFindPopupClass");
+    if(!search) return error(27);
+    ShowWindowAsync(search,SW_HIDE);
+    for(int i=0;i<50&&IsWindowVisible(search);i++) Sleep(50);
+    if(IsWindowVisible(search)) return error(28);
+    PostMessageW(controller,WM_HOTKEY,6,0);
+    if(await_window(L"ZrqFindPopupClass")!=search) return error(29);
+    PostMessageW(search,WM_CLOSE,0,0);
+    for(int i=0;i<50&&IsWindow(search);i++) Sleep(50);
+    if(IsWindow(search)) return error(30);
+    if(old_search) CloseHandle(old_search);
+    puts("Search launched and reused its own window despite a different instance.");
     PostMessageW(controller,WM_HOTKEY,2,0);
     HWND menu=await_window(L"WinBloodStart");
     if(!menu) return error(8);
@@ -87,6 +131,7 @@ int wmain(int argc,WCHAR **argv) {
     PostMessageW(edit,WM_KEYDOWN,VK_RETURN,0);
     HWND task=await_window(L"ZrqTaskManagerWndClassV2");
     if(!task) return error(13);
+    if(old_task) CloseHandle(old_task);
     LRESULT state=0;
     for(int i=0;i<60;i++) {
         Sleep(100);

@@ -482,21 +482,57 @@ static int fm_cmp(const void* pa, const void* pb) {
     return g_sort_desc ? -c : c;
 }
 
+// Selection tracks source rows so resorting cannot redirect an operation.
+static BYTE picked[MAX_FM_ROWS];
+static int pick_count,anchor;
+static void fm_clear_selection(void) {
+    if(pick_count) memset(picked,0,(size_t)g_row_cnt);
+    pick_count=0;
+}
+static void fm_select(int index,int toggle,int extend) {
+    if(index<0||index>=g_vis_cnt) return;
+    if(!toggle) fm_clear_selection();
+    if(!extend||anchor<0||anchor>=g_vis_cnt) anchor=index;
+    int first=anchor<index?anchor:index,last=anchor>index?anchor:index;
+    for(int i=first;i<=last;i++) {
+        BYTE *p=&picked[g_vis[i]];
+        if(!*p) { *p=1; pick_count++; }
+        else if(toggle&&!extend) { *p=0; pick_count--; }
+    }
+    g_tabs[g_tab_cur].sel_idx=index;
+    if(pick_count&&!picked[g_vis[index]]) {
+        for(int i=0;i<g_vis_cnt;i++) if(picked[g_vis[i]]) { g_tabs[g_tab_cur].sel_idx=i; break; }
+    }
+}
 static void fm_rebuild_vis(void) {
+    int focus=g_tabs[g_tab_cur].sel_idx;
+    int row=focus>=0&&focus<g_vis_cnt?g_vis[focus]:-1;
+    int old_anchor=anchor>=0&&anchor<g_vis_cnt?g_vis[anchor]:-1;
     g_vis_cnt = 0;
     for (int i = 0; i < g_row_cnt; ++i) {
-        if (!g_show_hidden && g_rows[i].is_hidden) continue;
+        if (!g_show_hidden && g_rows[i].is_hidden) { picked[i]=0; continue; }
         if (g_find_lo[0]) {
             char lo[260]; size_t j = 0;
             for (; g_rows[i].name[j] && j < 259; ++j) lo[j] = (char)tolower((unsigned char)g_rows[i].name[j]);
             lo[j] = '\0';
-            if (!strstr(lo, g_find_lo)) continue;
+            if (!strstr(lo, g_find_lo)) { picked[i]=0; continue; }
         }
         g_vis[g_vis_cnt++] = i;
     }
     g_tabs[g_tab_cur].scroll_y=0;
     if (g_vis_cnt > 1) qsort(g_vis, (size_t)g_vis_cnt, sizeof(int), fm_cmp);
-    if (g_tabs[g_tab_cur].sel_idx >= g_vis_cnt) g_tabs[g_tab_cur].sel_idx = g_vis_cnt > 0 ? g_vis_cnt - 1 : 0;
+    int kept=0;
+    anchor=g_tabs[g_tab_cur].sel_idx=0;
+    for(int i=0;i<g_vis_cnt;i++) {
+        if(g_vis[i]==row) g_tabs[g_tab_cur].sel_idx=i;
+        if(g_vis[i]==old_anchor) anchor=i;
+        kept+=picked[g_vis[i]];
+    }
+    pick_count=kept;
+    if(!pick_count&&g_vis_cnt) fm_select(g_tabs[g_tab_cur].sel_idx,0,0);
+    else if(pick_count&&!picked[g_vis[g_tabs[g_tab_cur].sel_idx]]) {
+        for(int i=0;i<g_vis_cnt;i++) if(picked[g_vis[i]]) { g_tabs[g_tab_cur].sel_idx=i; break; }
+    }
 }
 
 static void fm_detect_git(const char* dir, char* out, size_t cap) {
@@ -558,6 +594,7 @@ static void fm_load_dir(const char* input) {
     else _snwprintf(wpat, 1079, L"%ls\\*", wdir);
     wpat[1079] = L'\0';
 
+    fm_clear_selection(); g_vis_cnt=0;
     g_row_cnt = 0;
     int limited=0;
     WIN32_FIND_DATAW fd;
@@ -595,6 +632,7 @@ static void fm_load_dir(const char* input) {
     if (g_fm_hwnd) InvalidateRect(g_fm_hwnd, NULL, FALSE);
 }
 
+#include "files_transfer.h"
 static void fm_init_nav(void) {
     g_nav_total = 0;
     const KNOWNFOLDERID *ids[]={&FOLDERID_Profile,&FOLDERID_Desktop,&FOLDERID_Downloads,
@@ -773,7 +811,7 @@ static void fm_paint(HWND hwnd) {
         if (y > ly1) break;
         const FmRow* r = &g_rows[g_vis[i]];
         RECT rr = { lx0, y, lx1, y + rh - 1 };
-        int sel = (i == g_tabs[g_tab_cur].sel_idx);
+        int sel = picked[g_vis[i]];
         if (sel) {
             HBRUSH sb = CreateSolidBrush(wb.selection); FillRect(mem, &rr, sb); DeleteObject(sb);
         } else if (i & 1) {
@@ -825,6 +863,8 @@ static void fm_paint(HWND hwnd) {
     if(!g_vis_cnt) { SetTextColor(mem,wb.muted); SelectObject(mem,g_fm_fn);
         DrawTextW(mem,g_find_lo[0]?L"No matching items":L"No items to show",-1,&g_rc_list_area,DT_SINGLELINE|DT_CENTER|DT_VCENTER); }
     if(g_find_lo[0]&&!address_mode) snprintf(fl,sizeof(fl),"%d of %d items",g_vis_cnt,g_row_cnt);
+    if(pick_count>1&&!address_mode&&!strncmp(g_status,"Could not",9)) snprintf(fl,sizeof(fl),"%s",g_status);
+    else if(pick_count>1&&!address_mode) snprintf(fl,sizeof(fl),"%d selected of %d items",pick_count,g_vis_cnt);
     WCHAR wf[320]; MultiByteToWideChar(CP_UTF8, 0, fl, -1, wf, 319);
     SelectObject(mem, g_fm_fs); SetTextColor(mem, wb.muted);
     DrawTextW(mem, wf, -1, &ft, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -866,17 +906,21 @@ static void fm_go_up(void) {
 
 // Delegate clipboard formats, collision prompts and Properties to the shell.
 static void fm_verb(const char *verb) {
-    WCHAR path[1400];
     int paste=!strcmp(verb,"paste");
-    if(paste) {
-        if(!utf8_to_wide_ext(g_tabs[g_tab_cur].path,path,1400)) return;
-    } else if(!fm_item_path(path,1400)) return;
-    IShellItem *item=NULL;
     IContextMenu *menu=NULL;
-    HRESULT result=SHCreateItemFromParsingName(path,NULL,&IID_IShellItem,(void**)&item);
-    if(SUCCEEDED(result)) {
-        result=item->lpVtbl->BindToHandler(item,NULL,&BHID_SFUIObject,&IID_IContextMenu,(void**)&menu);
-        item->lpVtbl->Release(item);
+    HRESULT result;
+    if(!paste) {
+        if(!pick_count) return;
+        result=fm_group(&IID_IContextMenu,(void**)&menu);
+    } else {
+        WCHAR path[1400];
+        if(!utf8_to_wide_ext(g_tabs[g_tab_cur].path,path,1400)) return;
+        IShellItem *item=NULL;
+        result=SHCreateItemFromParsingName(path,NULL,&IID_IShellItem,(void**)&item);
+        if(SUCCEEDED(result)) {
+            result=item->lpVtbl->BindToHandler(item,NULL,&BHID_SFUIObject,&IID_IContextMenu,(void**)&menu);
+            item->lpVtbl->Release(item);
+        }
     }
     if(SUCCEEDED(result)) {
         CMINVOKECOMMANDINFO ci={sizeof(ci)};
@@ -1017,6 +1061,10 @@ static void start_archive(void) {
 }
 
 static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if(fm_popup&&(msg==WM_INITMENUPOPUP||msg==WM_MENUCHAR||msg==WM_MEASUREITEM||msg==WM_DRAWITEM)) {
+        LRESULT result=0;
+        if(fm_popup->lpVtbl->HandleMenuMsg2(fm_popup,msg,wp,lp,&result)==S_OK) return result;
+    }
     switch (msg) {
         case WM_CLOSE:
             if(archive_worker) {
@@ -1051,17 +1099,18 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CONTEXTMENU: {
             if((HWND)wp!=hwnd) break;
             POINT pt={(short)LOWORD(lp),(short)HIWORD(lp)};
-            int valid=g_vis_cnt>0;
+            int valid=pick_count>0;
             if(lp==-1) { pt=(POINT){g_rc_list_area.left+32,g_rc_list_area.top+12}; ClientToScreen(hwnd,&pt); }
             else {
                 POINT at=pt; ScreenToClient(hwnd,&at);
                 int i=(at.y-g_rc_list_area.top+g_tabs[g_tab_cur].scroll_y)/fsc(31);
                 valid=PtInRect(&g_rc_list_area,at)&&i>=0&&i<g_vis_cnt;
-                if(valid) g_tabs[g_tab_cur].sel_idx=i;
+                if(valid&&!picked[g_vis[i]]) fm_select(i,0,0);
             }
             InvalidateRect(hwnd,NULL,FALSE);
+            if(valid&&GetKeyState(VK_SHIFT)<0) { fm_more_actions(pt); return 0; }
             HMENU menu=CreatePopupMenu();
-            if(valid) {
+            if(valid&&pick_count==1) {
                 AppendMenuW(menu,MF_STRING,1,L"Open");
                 if(g_rows[g_vis[g_tabs[g_tab_cur].sel_idx]].is_dir)
                     AppendMenuW(menu,MF_STRING|(archive_worker?MF_GRAYED:0),10,L"Create ZIP archive");
@@ -1072,8 +1121,11 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         AppendMenuW(menu,MF_STRING,11,L"Open in WinBlood Photos");
                 }
                 AppendMenuW(menu,MF_STRING,5,L"Rename\tF2");
+            }
+            if(valid) {
                 AppendMenuW(menu,MF_STRING,6,L"Copy\tCtrl+C");
                 AppendMenuW(menu,MF_STRING,7,L"Cut\tCtrl+X");
+                AppendMenuW(menu,MF_STRING,12,L"More Windows actions...");
                 AppendMenuW(menu,MF_STRING,8,L"Properties\tAlt+Enter");
             }
             AppendMenuW(menu,MF_STRING,9,L"Paste here\tCtrl+V");
@@ -1093,6 +1145,7 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(id==8) fm_verb("properties");
             if(id==9) fm_verb("paste");
             if(id==10) start_archive();
+            if(id==12) fm_more_actions(pt);
             if(id==11) {
                 WCHAR file[1400],exe[1024],args[1420];
                 DWORD n=GetModuleFileNameW(NULL,exe,1024);
@@ -1130,8 +1183,12 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(wp==VK_UP) { fm_go_up(); return 0; }
             break;
         case WM_KEYDOWN:
-            if(wp==VK_F2) { fm_address(RENAME_ITEM); return 0; }
+            if(wp==VK_F2&&pick_count==1) { fm_address(RENAME_ITEM); return 0; }
             if(GetKeyState(VK_CONTROL)<0) {
+                if(wp=='A'&&g_vis_cnt) {
+                    anchor=0; fm_select(g_vis_cnt-1,0,1);
+                    InvalidateRect(hwnd,NULL,FALSE); return 0;
+                }
                 if(wp=='C') { fm_verb("copy"); return 0; }
                 if(wp=='X') { fm_verb("cut"); return 0; }
                 if(wp=='V') { fm_verb("paste"); return 0; }
@@ -1151,14 +1208,14 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if(wp==VK_TAB) { fm_address(0); return 0; }
             if(wp=='N'&&GetKeyState(VK_CONTROL)<0&&GetKeyState(VK_SHIFT)<0) { fm_address(1); return 0; }
-            if (wp == VK_RETURN) { fm_open_selected(); return 0; }
+            if (wp == VK_RETURN) { if(pick_count==1) fm_open_selected(); return 0; }
             if (wp == VK_BACK) { fm_go_up(); return 0; }
             if (wp == VK_F5) { fm_load_dir(g_tabs[g_tab_cur].path); return 0; }
             if(wp==VK_UP || wp==VK_DOWN) {
                 FmTab *t=&g_tabs[g_tab_cur];
                 int i=t->sel_idx+(wp==VK_UP?-1:1);
                 if(i<0||i>=g_vis_cnt) return 0;
-                t->sel_idx=i;
+                fm_select(i,0,GetKeyState(VK_SHIFT)<0);
                 int rh=fsc(31), visible=g_rc_list_area.bottom-g_rc_list_area.top;
                 if(i*rh<t->scroll_y) t->scroll_y=i*rh;
                 if((i+1)*rh>t->scroll_y+visible) t->scroll_y=(i+1)*rh-visible;
@@ -1196,11 +1253,9 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if(PtInRect(&g_rc_newdir,pt)) { fm_address(1); return 0; }
                 SetFocus(hwnd);
                 for(int i=0;i<4;i++) if(PtInRect(&headers[i],pt)) {
-                    FmTab *t=&g_tabs[g_tab_cur];
                     g_sort_desc=i==g_sort_col?!g_sort_desc:i==1||i==2;
                     g_sort_col=i;
                     fm_rebuild_vis();
-                    t->sel_idx=0;
                     InvalidateRect(hwnd,NULL,FALSE);
                     return 0;
                 }
@@ -1228,16 +1283,28 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int rh = fsc(31);
                 int idx = (pt.y - g_rc_list_area.top + g_tabs[g_tab_cur].scroll_y) / rh;
                 if (idx >= 0 && idx < g_vis_cnt) {
-                    g_tabs[g_tab_cur].sel_idx = idx;
-                    InvalidateRect(hwnd, NULL, FALSE);
-                    if (msg == WM_LBUTTONDBLCLK) fm_open_selected();
+                    int mods=wp&(MK_CONTROL|MK_SHIFT);
+                    int defer=!mods&&picked[g_vis[idx]]&&pick_count>1;
+                    if(!defer) fm_select(idx,wp&MK_CONTROL,wp&MK_SHIFT);
+                    InvalidateRect(hwnd,NULL,FALSE);
+                    if(msg==WM_LBUTTONDBLCLK) {
+                        if(!mods) { fm_select(idx,0,0); fm_open_selected(); }
+                    } else if(picked[g_vis[idx]]) {
+                        POINT screen=pt; ClientToScreen(hwnd,&screen);
+                        if(DragDetect(hwnd,screen)) fm_drag();
+                        else if(defer) { fm_select(idx,0,0); InvalidateRect(hwnd,NULL,FALSE); }
+                    }
+                } else {
+                    fm_clear_selection(); InvalidateRect(hwnd,NULL,FALSE);
                 }
             }
             return 0;
         }
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: fm_paint(hwnd); return 0;
-        case WM_DESTROY: wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
+        case WM_DESTROY:
+            if(fm_registered) { RevokeDragDrop(hwnd); fm_registered=0; fm_leave(&fm_target.api); }
+            wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1288,6 +1355,7 @@ int32_t wb_files_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mod
     fm_layout(g_fm_hwnd);
 
     fm_load_dir(init_dir);
+    if(SUCCEEDED(ole)) fm_registered=SUCCEEDED(RegisterDragDrop(g_fm_hwnd,&fm_target.api));
     ShowWindow(g_fm_hwnd, SW_SHOW);
     UpdateWindow(g_fm_hwnd);
 

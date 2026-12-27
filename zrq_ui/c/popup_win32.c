@@ -2118,16 +2118,26 @@ int32_t zrq_ui_run(const char* initial_scope, size_t scope_len, uint8_t show_now
     g_preview_mode = (wcsstr(GetCommandLineW(), L"--preview") != NULL) ? 1 : 0;
     if (g_preview_mode) show_now = 1;
 
-    HANDLE hmut = CreateMutexW(NULL, FALSE, g_preview_mode ? L"Local\\ZrqUiPreviewMutex" : ZRQ_UI_MUTEX);
-    if (hmut && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!g_preview_mode) {
-            HWND existing = FindWindowW(ZRQ_UI_CLASS, NULL);
-            if (existing && (show_now || scope_z[0] != '\0')) {
-                COPYDATASTRUCT cds;
-                cds.dwData = ZRQ_COPYDATA_SHOW;
-                cds.cbData = (DWORD)(strlen(scope_z) + 1);
-                cds.lpData = scope_z;
-                SendMessageW(existing, WM_COPYDATA, 0, (LPARAM)&cds);
+    WCHAR mutex_name[320]=ZRQ_UI_MUTEX;
+    if(g_preview_mode) {
+        WCHAR desktop[256]; DWORD bytes;
+        if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,desktop,sizeof(desktop),&bytes)) {
+            CoUninitialize(); return -1;
+        }
+        swprintf(mutex_name,ARRAYSIZE(mutex_name),L"Local\\ZrqUiPreviewMutex_%ls",desktop);
+    }
+    HANDLE hmut=CreateMutexW(NULL,FALSE,mutex_name);
+    if(hmut&&GetLastError()==ERROR_ALREADY_EXISTS) {
+        if(show_now||scope_z[0]) {
+            HWND existing=NULL;
+            while((existing=FindWindowExW(NULL,existing,ZRQ_UI_CLASS,NULL))) {
+                if(!GetPropW(existing,mutex_name)) continue;
+                DWORD pid=0;
+                GetWindowThreadProcessId(existing,&pid);
+                if(pid) AllowSetForegroundWindow(pid);
+                COPYDATASTRUCT cds={ZRQ_COPYDATA_SHOW,(DWORD)(strlen(scope_z)+1),scope_z};
+                SendMessageTimeoutW(existing,WM_COPYDATA,0,(LPARAM)&cds,SMTO_ABORTIFHUNG|SMTO_BLOCK,1500,NULL);
+                break;
             }
         }
         CloseHandle(hmut);
@@ -2159,6 +2169,7 @@ int32_t zrq_ui_run(const char* initial_scope, size_t scope_len, uint8_t show_now
         NULL, NULL, hinst, NULL
     );
     if (!g_hwnd) return -2;
+    SetPropW(g_hwnd,mutex_name,(HANDLE)1);
 
     g_dpi = (int)GetDpiForWindow(g_hwnd);
     if (g_dpi < 96) g_dpi = 96;

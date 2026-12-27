@@ -28,11 +28,17 @@ Save work and close trial apps before leaving. The trial does not terminate user
 | Ctrl+Alt+Left / Right | Snap the active window to half the display |
 | Ctrl+Alt+Up / Down / N | Fill the available area / minimize / move to the next display |
 | Ctrl+Alt+T / D | Tile windows on the pointer's display / show or restore the desktop |
+| Ctrl+R in Start | Open the 20 most recent Windows document shortcuts. Ctrl+Home and Ctrl+End jump to the first and last result. |
+| Ctrl+Alt+B | Open tray applications. Right-click the taskbar chevron to pick an app for its context menu. |
 | Ctrl+Alt+W | Choose a window across all displays, including minimized apps. |
 | Ctrl+Alt+V | Open text history, enable it for this trial, pin a copy or copy it back to the clipboard. |
 | Ctrl+Alt+Backspace | Return to the original desktop |
 
 Click a desktop icon and use the arrow keys, Enter or Alt+Enter. Drag a shortcut onto a free cell on any display or swap two items. This changes the WinBlood layout only. Right-click for Open and Properties. F5 refreshes the desktop. A borderless fullscreen app can cover its monitor’s bar. Resizable maximized windows are fitted above the bar without changing Windows’ global work area.
+
+The gear menu controls master volume, per-session app volume on the default output, and microphone level and mute on the default multimedia input. These apply across Windows. Quiet mode suppresses WinBlood notification banners for this session. The latest eight tray messages remain in Notifications until cleared or the host exits. Click a banner to activate its app, or use the close button to dismiss it.
+
+Search Start for Lock this PC, Sign out, Restart this PC or Shut down. Each opens a confirmation menu. These actions affect the entire Windows session. To leave just WinBlood, choose Return to Windows.
 
 Clipboard history starts off. When enabled it keeps up to 16 recent text copies and eight pins in memory. Only items with an owner on the trial desktop are eligible. Large items and items marked for exclusion or special history or cloud handling are skipped. Apps can copy sensitive text without those markers. Choose Stop and clear text history before copying secrets. Leaving the trial clears the list. The Windows clipboard itself remains shared.
 
@@ -56,7 +62,7 @@ To cancel before signing out or recover if Windows ignored the setting, use `./s
 
 ## Everyday controls
 
-- **Files** — Click a column to sort, then click again to reverse. Modified appears in wider windows. Use F2 to rename, Ctrl+C/X/V to copy, cut or paste and Alt+Enter for Properties. Ctrl+Tab cycles tabs. Ctrl+Shift+T restores a closed folder. Disk usage opens a map of the active folder. The sidebar follows Windows known folder locations and opens the Windows Recycle Bin. Right-click a folder for Create ZIP archive. The built-in ZIP32 writer stores files without compression, refuses existing destinations, and stops on links, unreadable items and ZIP64 sizes.
+- **Files** — Click a column to sort, then click again to reverse. Modified appears in wider windows. Ctrl-click to toggle rows, Shift-click or Shift+arrow to extend a selection, and Ctrl+A to select visible items. Sorting retains selected files. Filtering removes hidden rows from the group. Drag files into a folder or another window. Hold Ctrl to request a copy. Shift-right-click opens Windows shell actions. Use F2 to rename one item, Ctrl+C/X/V to copy, cut or paste and Alt+Enter for Properties. Ctrl+Tab cycles tabs. Ctrl+Shift+T restores a closed folder. Disk usage opens a map of the active folder. The sidebar follows Windows known folder locations and opens the Windows Recycle Bin. Right-click a folder for Create ZIP archive. The built-in ZIP32 writer stores files without compression, refuses existing destinations, and stops on links, unreadable items and ZIP64 sizes.
 - **Photos** — Open WinBlood Photos or right-click a supported image in Files. Use the arrows to browse, O to open, the wheel to zoom, drag to pan, 0 to fit, 1 for original size, R to rotate and F11 for full screen. Changes affect only the view.
 - **Disk** — The map shows up to 36 of the largest entries. The list ranks up to 128. Percentages use the total across scanned entries. Reparse points, inaccessible paths and folders deeper than 16 levels are skipped. Press F5 to rescan or Backspace to go up.
 - **Search** — Use `text:needle *.rs` for the existing content and extension filters. To hide file and folder results, create `%LOCALAPPDATA%\WinBlood\search-exclude.txt` in UTF-8 with one drive, path or folder name per line. Examples include `W:`, `D:\Builds` and `node_modules`. The next query picks up changes. Use up to 256 rules in a file of at most 32 KiB. Matching ignores case and respects path boundaries. Exclusions apply even with Include hidden. The index and its counts are unchanged. This display filter does not restrict file access.

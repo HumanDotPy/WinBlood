@@ -62,8 +62,25 @@ priv fn desktop_entries() -> Vec<Entry> {
         Entry { label: "Date and time", target: "ms-settings:dateandtime", glyph: 0xE823 },
         Entry { label: "Storage", target: "ms-settings:storagesense", glyph: 0xEDA2 },
         Entry { label: "Lock screen", target: "ms-settings:lockscreen", glyph: 0xE72E },
-        Entry { label: "Default apps", target: "ms-settings:defaultapps" }
+        Entry { label: "Default apps", target: "ms-settings:defaultapps" },
+        Entry { label: "Recent documents", target: "shell:recent", glyph: 0xE823 },
+        Entry { label: "Lock this PC", target: "session:lock", glyph: 0xE72E },
+        Entry { label: "Sign out", target: "session:power", args: "/l", glyph: 0xF3B1 },
+        Entry { label: "Restart this PC", target: "session:power", args: "/r /t 0", glyph: 0xE777 },
+        Entry { label: "Shut down", target: "session:power", args: "/s /t 0", glyph: 0xE7E8 }
     ]
+}
+
+test "session commands require the confirmation route and never force close apps" {
+    let count: u64 = 0
+    for e in desktop_entries() {
+        assert e.target != "system:shutdown.exe"
+        if e.target == "session:power" {
+            assert e.args == "/l" || e.args == "/r /t 0" || e.args == "/s /t 0"
+            count += 1
+        }
+    }
+    assert count == 3
 }
 
 @derive(Eq, Show)

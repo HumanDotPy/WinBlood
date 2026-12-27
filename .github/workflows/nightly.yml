@@ -78,6 +78,11 @@ jobs:
           if($LASTEXITCODE){throw 'Blood check failed'}
           ./scripts/build-winblood-msi.ps1 -PublicNightly -Version "0.3.$env:GITHUB_RUN_NUMBER"
           $payload="artifacts/WinBlood-0.3.$env:GITHUB_RUN_NUMBER-Nightly-prerelease/payload"
+          clang scripts/test-audio.c -o .blood/test-audio.exe -Xlinker user32.lib -Xlinker ole32.lib
+          if($LASTEXITCODE){throw 'Audio test build failed'}
+          ./.blood/test-audio.exe
+          if($LASTEXITCODE){throw 'Audio readback failed'}
+          ./scripts/test-files-transfer.ps1
           ./scripts/test-archive.ps1 -Exe "$payload/wb-files.exe"
           ./scripts/test-desktop.ps1 -Payload $payload
       - name: Exercise install, repair and removal on the disposable runner

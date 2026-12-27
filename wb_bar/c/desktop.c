@@ -12,7 +12,8 @@
 #include <math.h>
 #include <strsafe.h>
 
-int wb_audio(int step,BOOL *muted);
+int wb_audio(int capture,int step,BOOL *muted);
+void wb_mixer(HWND owner,POINT pt);
 int wb_attach(DWORD parent,int mode);
 int wb_ready(DWORD parent);
 HANDLE wb_guard_handle(void);
@@ -31,7 +32,7 @@ typedef struct {
     int dpi,h;
     HFONT regular,strong,symbol;
     RECT pinned[64];
-    RECT tasks[MAX_TASKS],clock,start,search,quick,show,notify[MAX_ICONS];
+    RECT tasks[MAX_TASKS],clock,start,search,quick,show,tray,notify[MAX_ICONS];
     int overflow;
 } Display;
 typedef struct {
@@ -42,6 +43,7 @@ typedef struct { HWND h; DWORD pid; HMONITOR monitor; WCHAR title[180],exe[MAX_P
 typedef struct {
     HWND owner;
     DWORD pid,id,message,version,state;
+    UINT serial;
     HICON image;
     GUID guid;
     WCHAR tip[128];
@@ -176,8 +178,17 @@ static int spawn(const WCHAR *exe,const WCHAR *args) {
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return 1;
 }
+#include "desktop_start.h"
 static int launch(Entry *e) {
     WCHAR path[MAX_PATH],system[MAX_PATH];
+    if(e<entries+builtin&&!wcscmp(e->path,L"shell:recent")) { recent_documents(current); return 1; }
+    if(e<entries+builtin&&!wcsncmp(e->path,L"session:",8)) {
+        if(!confirm_session(e)) return 1;
+        if(!wcscmp(e->path,L"session:lock")) return LockWorkStation();
+        DWORD n=GetSystemDirectoryW(system,MAX_PATH);
+        if(!n||n>=MAX_PATH||FAILED(StringCchPrintfW(path,MAX_PATH,L"%ls\\shutdown.exe",system))) return 0;
+        return spawn(path,e->args);
+    }
     if(!wcsncmp(e->path,L"ms-settings:",12)||e>=entries+builtin)
         return (INT_PTR)ShellExecuteW(NULL,L"open",e->path,NULL,NULL,SW_SHOWNORMAL)>32;
     if(!wcsncmp(e->path,L"system:",7)||!wcsncmp(e->path,L"windows:",8)) {
@@ -185,6 +196,13 @@ static int launch(Entry *e) {
         DWORD n=win?GetWindowsDirectoryW(system,MAX_PATH):GetSystemDirectoryW(system,MAX_PATH);
         if(!n||n>=MAX_PATH||FAILED(StringCchPrintfW(path,MAX_PATH,L"%ls\\%ls",system,e->path+(win?8:7)))) return 0;
     } else if(!wb_neighbor(path,e->path)) return 0;
+    if(e<entries+builtin&&!wcscmp(e->path,L"zrq-gov-tray.exe")) {
+        DWORD bytes;
+        WCHAR desktop[64],args[160];
+        if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,desktop,sizeof(desktop),&bytes)) return 0;
+        if(FAILED(StringCchPrintfW(args,ARRAYSIZE(args),L"%ls_%ls",e->args,desktop))) return 0;
+        return spawn(path,args);
+    }
     return spawn(path,e->args);
 }
 static int valid(Task *t) {
@@ -220,7 +238,9 @@ static BOOL CALLBACK collect(HWND h,LPARAM arg) {
 static void redraw(void) {
     for(int i=0;i<ndisplays;i++) InvalidateRect(displays[i].rail,NULL,FALSE);
 }
+static void cancel_banners(UINT serial);
 static void remove_icon(int i) {
+    cancel_banners(icons[i].serial);
     if(icons[i].image) DestroyIcon(icons[i].image);
     icons[i]=icons[--nicons];
 }
@@ -250,6 +270,7 @@ static void fit_apps(HWND foreground) {
                 SetWindowPos(task->h,NULL,r.left,r.top,r.right-r.left,edge-r.top,
                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
         }
+        if(fullscreen&&i==primary) cancel_banners(0);
         if(IsWindowVisible(d->rail)==fullscreen)
             ShowWindow(d->rail,fullscreen?SW_HIDE:SW_SHOWNOACTIVATE);
     }
@@ -407,6 +428,14 @@ static LRESULT CALLBACK search_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     if(m==WM_KEYDOWN) {
         if(w==VK_ESCAPE) { ShowWindow(start,SW_HIDE); return 0; }
         if(w==VK_RETURN) { choose(selected); return 0; }
+        if(w=='R'&&GetKeyState(VK_CONTROL)<0) {
+            for(int i=0;i<builtin;i++) if(!wcscmp(entries[i].path,L"shell:recent")) {
+                ShowWindow(start,SW_HIDE); command=CMD_ENTRY+i; break;
+            }
+            return 0;
+        }
+        if(w==VK_HOME&&GetKeyState(VK_CONTROL)<0) { move_selection(-matches); return 0; }
+        if(w==VK_END&&GetKeyState(VK_CONTROL)<0) { move_selection(matches); return 0; }
         if(w=='P'&&GetKeyState(VK_CONTROL)<0&&matches) {
             pin_choice=filtered[selected]; command=CMD_PIN; return 0;
         }
@@ -517,8 +546,14 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
     d->quick=(RECT){d->clock.left-unit,0,d->clock.left,h};
     wb_symbol(dc,d->symbol,d->quick,0xe713,wb.muted);
     int end=d->quick.left;
+    SetRectEmpty(&d->tray);
+    if(nicons) {
+        d->tray=(RECT){end-unit,0,end,h};
+        wb_symbol(dc,d->symbol,d->tray,0xe70e,wb.muted);
+        end-=unit;
+    }
     ZeroMemory(d->notify,sizeof(d->notify));
-    for(int i=0;i<nicons&&end>px(d,295);i++) {
+    for(int i=0;i<nicons&&end>px(d,295)&&end>w*2/3;i++) {
         if(icons[i].state&NIS_HIDDEN) continue;
         RECT a=d->notify[i]=(RECT){end-unit,0,end,h};
         HICON icon=icons[i].image;
@@ -656,6 +691,8 @@ typedef struct {
 _Static_assert(sizeof(TrayWire)==964,"notification wire layout");
 static WCHAR notices[8][328];
 static int nnotices;
+static void notify_click(int i,UINT event,POINT pt);
+#include "desktop_notices.h"
 static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
     if(!copy||copy->dwData!=1||copy->cbData<sizeof(TrayWire)||!copy->lpData) return FALSE;
     TrayWire data;
@@ -681,7 +718,7 @@ static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
     else if(data.action==NIM_ADD||data.action==NIM_MODIFY) {
         if(i==MAX_ICONS||(data.action==NIM_MODIFY&&i==nicons)) return FALSE;
         if(i==nicons) {
-            icons[nicons++]=(Icon){.owner=h,.id=data.id,.pid=pid,.guid=data.guid};
+            icons[nicons++]=(Icon){.owner=h,.id=data.id,.pid=pid,.serial=++next_serial,.guid=data.guid};
         }
         Icon *icon=&icons[i];
         if(data.flags&NIF_MESSAGE) icon->message=data.message;
@@ -700,7 +737,8 @@ static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
             memmove(notices+1,notices,sizeof(notices)-sizeof(notices[0]));
             swprintf(notices[0],328,L"%ls  %ls",data.title,data.body);
             if(nnotices<8) nnotices++;
-        }
+            enqueue_banner(icon,&data);
+        } else if(data.flags&NIF_INFO) cancel_banners(icon->serial);
     } else return FALSE;
     redraw();
     return TRUE;
@@ -726,19 +764,30 @@ static void quick_menu(Display *d,POINT p) {
     swprintf(status,128,L"%lu%% memory in use",mem.dwMemoryLoad);
     AppendMenuW(menu,MF_STRING|MF_GRAYED,0,status);
     BOOL muted=FALSE;
-    int volume=wb_audio(0,&muted);
+    int volume=wb_audio(0,0,&muted);
     if(volume>=0) {
         swprintf(status,128,L"%ls   %d%%",muted?L"Unmute":L"Mute",volume);
         AppendMenuW(menu,MF_STRING,6,status);
         AppendMenuW(menu,MF_STRING,7,L"Volume down   −5%");
         AppendMenuW(menu,MF_STRING,8,L"Volume up   +5%");
     }
+    AppendMenuW(menu,MF_STRING,14,L"App volumes");
+    int mic=wb_audio(1,0,&muted);
+    if(mic>=0) {
+        HMENU input=CreatePopupMenu();
+        swprintf(status,128,L"Microphone   %d%%%ls",mic,muted?L"   Muted":L"");
+        AppendMenuW(input,MF_STRING,15,muted?L"Unmute microphone":L"Mute microphone");
+        AppendMenuW(input,MF_STRING,16,L"Input down   −5%");
+        AppendMenuW(input,MF_STRING,17,L"Input up   +5%");
+        AppendMenuW(menu,MF_POPUP,(UINT_PTR)input,status);
+    }
     if(GetSystemPowerStatus(&power)&&power.BatteryLifePercent<=100) {
         swprintf(status,128,L"%u%% battery",power.BatteryLifePercent);
         AppendMenuW(menu,MF_STRING|MF_GRAYED,0,status);
     }
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
-    for(int i=0;i<nicons;i++) AppendMenuW(menu,MF_STRING,50+i,icons[i].tip[0]?icons[i].tip:L"Tray application");
+    AppendMenuW(menu,MF_STRING,12,L"Tray applications\tCtrl+Alt+B");
+    AppendMenuW(menu,MF_STRING|(quiet?MF_CHECKED:0),13,L"Quiet mode");
     if(nnotices) {
         HMENU sub=CreatePopupMenu();
         for(int i=0;i<nnotices;i++) AppendMenuW(sub,MF_STRING|MF_GRAYED,0,notices[i]);
@@ -759,9 +808,14 @@ static void quick_menu(Display *d,POINT p) {
     if(id==11) switch_window(d);
     else if(id==3) show_desktop(d);
     else if(id==4) PostMessageW(control,WM_CLOSE,0,0);
-    else if(id==5) nnotices=0;
-    else if(id>=6&&id<=8) wb_audio(id==6?1:id==7?-5:5,&muted);
-    else if(id>=50&&id<50+nicons) notify_click(id-50,WM_LBUTTONDBLCLK,p);
+    else if(id==5) { nnotices=0; SecureZeroMemory(notices,sizeof(notices)); cancel_banners(0); }
+    else if(id==12) tray_menu(d,p,0);
+    else if(id==13) { quiet=!quiet; if(quiet) cancel_banners(0); }
+    else if(id==14) wb_mixer(d->rail,p);
+    else if((id>=6&&id<=8)||(id>=15&&id<=17)) {
+        int step=id>=15?id-15:id-6;
+        if(wb_audio(id>=15,step==0?1:step==1?-5:5,&muted)<0) MessageBeep(MB_ICONWARNING);
+    }
     else command=id;
 }
 static void calendar_popup(Display *d) {
@@ -788,6 +842,7 @@ static void click_rail(Display *d,POINT pt,UINT event) {
         notify_click(i,event,p); return;
     }
     if(event==WM_LBUTTONUP||event==WM_LBUTTONDBLCLK) return;
+    if(PtInRect(&d->tray,pt)) { tray_menu(d,p,right); return; }
     for(int i=0;i<npins;i++) if(PtInRect(&d->pinned[i],pt)) {
         if(!right) command=CMD_ENTRY+pins[i];
         else {
@@ -923,6 +978,7 @@ static BOOL CALLBACK add_display(HMONITOR monitor,HDC dc,LPRECT bounds,LPARAM ar
     return TRUE;
 }
 static void release_displays(void) {
+    cancel_banners(0);
     if(start) ShowWindow(start,SW_HIDE);
     if(edit) SendMessageW(edit,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),FALSE);
     if(calendar) ShowWindow(calendar,SW_HIDE);
@@ -985,6 +1041,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
                 break;
             }
         }
+        if(w==18) tray_menu(current,(POINT){current->bounds.right-px(current,200),current->bounds.bottom-current->h},0);
         if(w==17) switch_window(current);
         if(w==16) command=CMD_CLIP_MENU;
         if(w==7) command=CMD_ENTRY+4;
@@ -1021,6 +1078,9 @@ static int smoke(void) {
     if(!GetMenuStringW(clips,100,label,80,MF_BYCOMMAND)||wcscmp(label,L"A\uff06B \u00e9")) return 16;
     if(wb_bar_clip_menu()||clip_count||clips||listening) return 17;
     if(ndisplays!=GetSystemMetrics(SM_CMONITORS)) return 1;
+    Recent recents[20]; int recent_count=0;
+    for(DWORD i=0;i<25;i++) recent_insert(recents,&recent_count,L"Example.lnk",(FILETIME){i,0});
+    if(recent_count!=20||recents[0].modified.dwLowDateTime!=24||recents[19].modified.dwLowDateTime!=5) return 32;
     // Synthetic icons exercise placement without opening or moving a user's files.
     nshortcuts=2;
     layout_items();
@@ -1072,7 +1132,21 @@ static int smoke(void) {
     MSG event;
     if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||HIWORD(event.lParam)!=41||
        LOWORD(event.lParam)!=WM_CONTEXTMENU||event.wParam!=MAKEWPARAM(19,23)) return 13;
-    if(!Shell_NotifyIconW(NIM_DELETE,&tray)||nicons) return 10;
+    tray.uFlags=NIF_INFO;
+    wcscpy(tray.szInfoTitle,L"Files");
+    wcscpy(tray.szInfo,L"Two items copied");
+    if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||!queued||!IsWindowVisible(banner)) return 27;
+    UpdateWindow(banner);
+    if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONSHOW) return 28;
+    SendMessageW(banner,WM_LBUTTONUP,0,MAKELPARAM(15,45));
+    if(queued||!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONUSERCLICK) return 29;
+    quiet=1;
+    if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||queued||!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||
+        LOWORD(event.lParam)!=NIN_BALLOONHIDE) return 30;
+    quiet=0;
+    if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||!queued) return 31;
+    if(!Shell_NotifyIconW(NIM_DELETE,&tray)||nicons||queued||IsWindowVisible(banner)) return 10;
+    nnotices=0;
     ShowWindow(sample,SW_MAXIMIZE);
     fit_apps(sample);
     if(!GetWindowRect(sample,&a)||a.bottom>current->bounds.bottom-current->h+px(current,16)) return 21;
@@ -1098,7 +1172,10 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
     InitCommonControlsEx(&ic);
     module=GetModuleHandleW(NULL);
     if(FindWindowW(L"Shell_TrayWnd",NULL)||!register_class(L"Shell_TrayWnd",surface_proc)||!register_class(L"WinBloodControl",guardian_proc)||!register_class(L"WinBloodSurface",surface_proc)||
-       !register_class(L"WinBloodStart",popup_proc)) return -1;
+       !register_class(L"WinBloodStart",popup_proc)||!register_class(L"WinBloodBanner",banner_proc)) return -1;
+    banner=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"WinBloodBanner",L"WinBlood Notification",WS_POPUP,
+        0,0,0,0,NULL,NULL,module,NULL);
+    if(!banner) return -1;
     control=CreateWindowExW(WS_EX_TOOLWINDOW,L"WinBloodControl",L"WinBlood",WS_POPUP,0,0,0,0,NULL,NULL,module,NULL);
     if(!control) return -1;
     start=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,L"WinBloodStart",L"Start",WS_POPUP|WS_CLIPCHILDREN,
@@ -1132,6 +1209,7 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
         RegisterHotKey(control,9,MOD_ALT|MOD_NOREPEAT,VK_SPACE);
         UINT snap[]={VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN,'N'};
         for(int i=0;i<5;i++) RegisterHotKey(control,i+10,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,snap[i]);
+        RegisterHotKey(control,18,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'B');
         RegisterHotKey(control,17,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'W');
         RegisterHotKey(control,16,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'V');
         RegisterHotKey(control,15,MOD_CONTROL|MOD_NOREPEAT,VK_ESCAPE);
@@ -1193,11 +1271,11 @@ int32_t wb_bar_execute(uint32_t id) {
 int32_t wb_bar_host_close(void) {
     for(int i=0;i<5;i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
     stop_clips();
-    for(int i=1;i<=17;i++) UnregisterHotKey(control,i);
+    for(int i=1;i<=18;i++) UnregisterHotKey(control,i);
     DeregisterShellHookWindow(control);
     for(int i=0;i<2;i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
     release_displays();
-    DestroyWindow(calendar); DestroyWindow(start); DestroyWindow(control);
+    DestroyWindow(banner); DestroyWindow(calendar); DestroyWindow(start); DestroyWindow(control);
     while(nicons) remove_icon(nicons-1);
     free(entries);
     wb_detach();
