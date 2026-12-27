@@ -20,6 +20,11 @@ try {
     if(!$locked){throw 'Timed out waiting for another desktop test to finish'}
     $original=Read-ShellValue
     $owners=Get-DesktopOwners
+    & "$PSScriptRoot/one-login.ps1" -Action Test -Payload $Payload
+    clang "$PSScriptRoot/test-primary.c" -o "$work/test-primary.exe" -Xlinker user32.lib
+    if($LASTEXITCODE){throw 'Primary driver compilation failed'}
+    & "$work/test-primary.exe" $bar
+    if($LASTEXITCODE){throw "Primary shell handoff failed ($LASTEXITCODE)"}
     clang "$PSScriptRoot/test-session-clipboard.c" -o "$work/test-session-clipboard.exe" -Xlinker user32.lib
     if($LASTEXITCODE){throw 'Clipboard driver compilation failed'}
     & "$work/test-session-clipboard.exe"

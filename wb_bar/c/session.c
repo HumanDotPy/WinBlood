@@ -5,11 +5,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "signin.h"
 
 static HDESK home,trial;
 static HANDLE guard,ready,leave;
 static WCHAR name[80];
+enum { PRIMARY=4, PRIMARY_TEST=5 };
 static int mode,visible;
+static int primary_mode(void) { return mode==PRIMARY||mode==PRIMARY_TEST; }
+static int fault_test(void) { return mode>=1&&mode<=3; }
 static DWORD child_pid;
 static const WCHAR stop_name[]=L"Local\\WinBloodDesktopReturn";
 
@@ -41,24 +45,79 @@ int32_t wb_bar_back(void) {
     return ok?0:-1;
 }
 
+// Run only on an unoccupied desktop. The test driver supplies a separate
+// desktop and observes the handoff without launching a second Explorer.
+static int shell_desktop(const WCHAR *s) {
+    if(mode==PRIMARY_TEST) return !wcsncmp(s,L"WinBloodShellTest_",18);
+    return mode==PRIMARY&&!_wcsicmp(s,L"Default");
+}
+static int handoff(void) {
+    WCHAR desktop[80],exe[MAX_PATH],cmd[MAX_PATH+4];
+    if(!desktop_name(GetThreadDesktop(GetCurrentThreadId()),desktop)||!shell_desktop(desktop)) return 0;
+    if(GetSystemMetrics(SM_SHUTTINGDOWN)||FindWindowW(L"Shell_TrayWnd",NULL)) return 1;
+    if(mode==PRIMARY_TEST) {
+        WCHAR key[128];
+        swprintf(key,128,L"Local\\%ls_Handoff",desktop);
+        HANDLE h=OpenEventW(EVENT_MODIFY_STATE,FALSE,key);
+        if(!h) return 0;
+        int sent=SetEvent(h); CloseHandle(h);
+        return sent;
+    }
+    DWORD n=GetWindowsDirectoryW(exe,MAX_PATH);
+    if(!n||n+14>=MAX_PATH) return 0;
+    wcscat(exe,L"\\explorer.exe");
+    swprintf(cmd,ARRAYSIZE(cmd),L"\"%ls\"",exe);
+    STARTUPINFOW si={.cb=sizeof(si),.lpDesktop=desktop};
+    PROCESS_INFORMATION pi={0};
+    if(!CreateProcessW(exe,cmd,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)) return 0;
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return 1;
+}
+
+static int release_override(void) {
+    WCHAR exe[1024];
+    DWORD n=GetModuleFileNameW(NULL,exe,ARRAYSIZE(exe));
+    HKEY key;
+    if(!n||n>=ARRAYSIZE(exe)||RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",0,KEY_QUERY_VALUE|KEY_SET_VALUE,&key)) return 0;
+    int ok=release_login(key,exe);
+    RegCloseKey(key);
+    return ok;
+}
+
 int32_t wb_bar_session_open(uint8_t test_mode) {
-    mode=test_mode;
+    mode=test_mode==6?PRIMARY:test_mode;
     home=GetThreadDesktop(GetCurrentThreadId());
     WCHAR origin[80]={0};
     if(!desktop_name(home,origin)) return -1;
-    if(!mode) {
+    if(primary_mode()) {
+        if(!shell_desktop(origin)) return -1;
+        if(test_mode==6&&!release_override()) {
+            if(!GetShellWindow()) handoff();
+            return -1;
+        }
+        if(FindWindowW(L"Shell_TrayWnd",NULL)) return -1;
+        if(mode==PRIMARY&&GetShellWindow()) return -1;
+        WCHAR mutex[128];
+        if(mode==PRIMARY) wcscpy(mutex,L"Local\\WinBloodDesktopGuardian");
+        else swprintf(mutex,128,L"Local\\WinBloodDesktopGuardian_%ls",origin);
+        guard=CreateMutexW(NULL,FALSE,mutex);
+        if(!guard) { handoff(); return -1; }
+        if(GetLastError()==ERROR_ALREADY_EXISTS) return -1;
+        wcscpy(name,origin);
+    } else if(!mode) {
         if(!_wcsicmp(origin,L"WinBloodTrial")) return wb_bar_back()==0?1:-1;
         if(_wcsicmp(origin,L"Default")||!active(origin)) return -1;
         guard=CreateMutexW(NULL,FALSE,L"Local\\WinBloodDesktopGuardian");
         if(!guard||GetLastError()==ERROR_ALREADY_EXISTS) return -1;
         wcscpy(name,L"WinBloodTrial");
     } else swprintf(name,80,L"WinBloodTest_%lu",GetCurrentProcessId());
-    trial=CreateDesktopW(name,NULL,NULL,0,GENERIC_ALL,NULL);
+    trial=primary_mode()?home:CreateDesktopW(name,NULL,NULL,0,GENERIC_ALL,NULL);
     if(!trial) return -1;
     if(GetThreadDesktop(GetCurrentThreadId())!=home&&!SetThreadDesktop(home)) return -1;
     ready=handshake(GetCurrentProcessId(),TRUE);
-    leave=CreateEventW(NULL,TRUE,FALSE,mode?NULL:stop_name);
-    if(!ready||!leave) return -1;
+    leave=CreateEventW(NULL,TRUE,FALSE,mode&&mode!=PRIMARY?NULL:stop_name);
+    if(!ready||!leave) { if(primary_mode()) handoff(); return -1; }
     ResetEvent(leave);
     return 0;
 }
@@ -101,7 +160,7 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
     CloseHandle(pi.hThread);
     HANDLE waits[]={pi.hProcess,leave,ready};
     DWORD wait=WaitForMultipleObjects(3,waits,FALSE,20000);
-    int result=mode?-1:1;
+    int result=fault_test()?-1:1;
     HWND control=NULL;
     if(wait==WAIT_OBJECT_0+2) {
         child_pid=pi.dwProcessId;
@@ -112,26 +171,26 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
         int simulate_hang=mode==3&&!attempt;
         if(simulate_hang) {
             if(!PostMessageW(control,WM_APP+97,0,0)) goto done;
-        } else if(mode) {
+        } else if(fault_test()) {
             // A real process loss, followed by a fresh desktop host or breaker.
             if(mode==2||!attempt) {
                 if(TerminateProcess(pi.hProcess,0xC0000005)&&WaitForSingleObject(pi.hProcess,3000)==WAIT_OBJECT_0) result=1;
                 goto done;
             }
             PostMessageW(control,WM_CLOSE,0,0);
-        } else {
+        } else if(!primary_mode()) {
             if(!active(L"Default")||!SwitchDesktop(trial)) { result=-1; goto done; }
             visible=1;
         }
         for(;;) {
-            wait=WaitForMultipleObjects(2,waits,FALSE,mode&&!simulate_hang?6000:3000);
+            wait=WaitForMultipleObjects(2,waits,FALSE,fault_test()&&!simulate_hang?6000:3000);
             if(wait==WAIT_OBJECT_0) {
                 DWORD code=1;
                 if(GetExitCodeProcess(pi.hProcess,&code)&&code==0) result=0;
                 break;
             }
             if(wait==WAIT_OBJECT_0+1) { result=0; break; }
-            if((mode&&!simulate_hang)||wait!=WAIT_TIMEOUT) break;
+            if((fault_test()&&!simulate_hang)||wait!=WAIT_TIMEOUT) break;
             if(!SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) {
                 if(simulate_hang&&WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT) result=1;
                 break;
@@ -155,8 +214,9 @@ int32_t wb_bar_session_close(void) {
     int ok=rollback();
     CloseHandle(leave);
     CloseHandle(ready);
+    if(primary_mode()) { if(!handoff()) ok=0; }
+    else if(!CloseDesktop(trial)) ok=0;
     if(guard) CloseHandle(guard);
-    if(!CloseDesktop(trial)) ok=0;
     return ok?0:-1;
 }
 
@@ -164,7 +224,10 @@ static HANDLE supervisor;
 static int interactive;
 int wb_attach(DWORD parent,int test_mode) {
     WCHAR expected[80],actual[80];
-    if(test_mode) swprintf(expected,80,L"WinBloodTest_%lu",parent);
+    mode=test_mode;
+    if(primary_mode()) {
+        if(!desktop_name(GetThreadDesktop(GetCurrentThreadId()),expected)||!shell_desktop(expected)) return 0;
+    } else if(test_mode) swprintf(expected,80,L"WinBloodTest_%lu",parent);
     else wcscpy(expected,L"WinBloodTrial");
     if(!desktop_name(GetThreadDesktop(GetCurrentThreadId()),actual)||wcscmp(expected,actual)) return 0;
     supervisor=OpenProcess(SYNCHRONIZE,FALSE,parent);
@@ -186,5 +249,6 @@ void wb_detach(void) {
         HDESK d=OpenDesktopW(L"Default",0,FALSE,DESKTOP_SWITCHDESKTOP);
         if(d) { SwitchDesktop(d); CloseDesktop(d); }
     }
+    if(primary_mode()&&WaitForSingleObject(supervisor,0)==WAIT_OBJECT_0) handoff();
     CloseHandle(supervisor);
 }

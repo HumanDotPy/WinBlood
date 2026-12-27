@@ -23,17 +23,36 @@ Save work and close trial apps before leaving. The trial does not terminate user
 
 | Keys | Trial action |
 |---|---|
-| Ctrl+Esc or Ctrl+Alt+Space | Open Start. Type words, use arrows or Page Up/Down and press Enter. Right-click an app or press Ctrl+P to pin or unpin. |
+| Ctrl+Esc or Ctrl+Alt+Space | Open Start. Type words, use arrows or Page Up/Down and press Enter. Right-click an app or press Ctrl+P to pin or unpin. The first pins also appear on each taskbar as space permits. |
 | Ctrl+Alt+E / F / M / I | Files / Search / Task Manager / Personalization |
 | Ctrl+Alt+Left / Right | Snap the active window to half the display |
 | Ctrl+Alt+Up / Down / N | Fill the available area / minimize / move to the next display |
 | Ctrl+Alt+T / D | Tile windows on the pointer's display / show or restore the desktop |
+| Ctrl+Alt+W | Choose a window across all displays, including minimized apps. |
 | Ctrl+Alt+V | Open text history, enable it for this trial, pin a copy or copy it back to the clipboard. |
 | Ctrl+Alt+Backspace | Return to the original desktop |
+
+Click a desktop icon and use the arrow keys, Enter or Alt+Enter. Drag a shortcut onto a free cell on any display or swap two items. This changes the WinBlood layout only. Right-click for Open and Properties. F5 refreshes the desktop. A borderless fullscreen app can cover its monitor’s bar. Resizable maximized windows are fitted above the bar without changing Windows’ global work area.
 
 Clipboard history starts off. When enabled it keeps up to 16 recent text copies and eight pins in memory. Only items with an owner on the trial desktop are eligible. Large items and items marked for exclusion or special history or cloud handling are skipped. Apps can copy sensitive text without those markers. Choose Stop and clear text history before copying secrets. Leaving the trial clears the list. The Windows clipboard itself remains shared.
 
 Shortcuts other than Return are best effort. Use the gear for audio, power and networking. Choose Reload theme and apps after changing the palette or installing new shortcuts. Right-click a task to move or close it. Click the clock to open the calendar.
+
+## Primary shell testing
+
+`wb-bar.exe --shell` hosts the inherited Default desktop and refuses an existing Explorer shell or taskbar. The guardian restarts a failing host up to three times. Return, guardian loss or exhaustion of those retries requests Explorer on the same desktop. This mode leaves the sign-in configuration alone.
+
+**Experimental one-login test for a disposable profile only.** Save work and take a VM snapshot first. Use a stable local installation path. Do not update, move or remove the payload during the test. Run these commands in PowerShell 7 from the checkout. Substitute the installed folder.
+
+```powershell
+$bin = "$env:LOCALAPPDATA\Programs\ZeroRequiem\bin"
+./scripts/one-login.ps1 -Payload $bin -Action Check
+./scripts/one-login.ps1 -Payload $bin -Action Stage
+```
+
+Stage runs the isolated suites and writes a per-user Winlogon Shell value only if absent and Explorer is the machine default. It does not sign anyone out. Windows must honor the per-user value and start the binary for automatic removal to run. WinBlood removes its exact entry before starting the desktop. This is experimental on Windows Home. It does not implement Microsoft Shell Launcher, startup app processing or a permanent sign-in switch.
+
+To cancel before signing out or recover if Windows ignored the setting, use `./scripts/one-login.ps1 -Payload $bin -Action Undo`. If the executable cannot start at login, use Ctrl+Shift+Esc or Ctrl+Alt+Delete to open Task Manager, run `explorer.exe` from the Windows folder and run Undo from the checkout. Confirm that the per-user Shell override is absent before signing out. If Task Manager is unavailable, restore the VM snapshot. Undo refuses to remove a different shell.
 
 ## Everyday controls
 

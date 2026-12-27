@@ -25,10 +25,12 @@ enum { MAX_DISPLAYS=16, MAX_TASKS=256, MAX_ENTRIES=4096, MAX_ICONS=32,
        CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_CLIP_MENU=9,CMD_CLIP_READ=10,CMD_ENTRY=100 };
 typedef struct {
     HMONITOR monitor;
+    WCHAR device[CCHDEVICENAME];
     HWND desk,rail;
     RECT bounds;
     int dpi,h;
     HFONT regular,strong,symbol;
+    RECT pinned[64];
     RECT tasks[MAX_TASKS],clock,start,search,quick,show,notify[MAX_ICONS];
     int overflow;
 } Display;
@@ -44,7 +46,7 @@ typedef struct {
     GUID guid;
     WCHAR tip[128];
 } Icon;
-typedef struct { WCHAR file[1024],label[260]; int image; RECT rect; } Shortcut;
+typedef struct { WCHAR file[1024],label[260]; int image,display,col,row; RECT rect; } Shortcut;
 
 static Display displays[MAX_DISPLAYS],*current;
 static int ndisplays,primary,ntasks,nentries,builtin,nicons,nshortcuts;
@@ -63,7 +65,7 @@ static WNDPROC old_edit;
 static HIMAGELIST images;
 static HANDLE directory_watch[2];
 static WCHAR folders[2][MAX_PATH];
-static HWND minimized[MAX_TASKS];
+static Task minimized[MAX_TASKS];
 static int minimized_count,group_pending;
 uint64_t wb_bar_windows(void) {
     for(int i=0;i<ntasks;i++) tasks[i].group_size=0;
@@ -132,6 +134,7 @@ static void catalog(void) {
     }
     qsort(entries+builtin,nentries-builtin,sizeof(Entry),compare_entries);
 }
+static void layout_items(void);
 static void refresh_desktop(void) {
     nshortcuts=0;
     for(int i=0;i<2;i++) {
@@ -158,7 +161,7 @@ static void refresh_desktop(void) {
         } while(FindNextFileW(h,&fd));
         FindClose(h);
     }
-    if(ndisplays) InvalidateRect(displays[primary].desk,NULL,FALSE);
+    if(ndisplays) layout_items();
 }
 
 static int spawn(const WCHAR *exe,const WCHAR *args) {
@@ -221,9 +224,40 @@ static void remove_icon(int i) {
     if(icons[i].image) DestroyIcon(icons[i].image);
     icons[i]=icons[--nicons];
 }
+// Keep work-area changes local to this desktop. SPI_SETWORKAREA would
+// also resize Explorer's windows on the user's original desktop.
+static void fit_apps(HWND foreground) {
+    for(int i=0;i<ndisplays;i++) {
+        Display *d=&displays[i];
+        int fullscreen=0;
+        for(int j=0;j<ntasks;j++) {
+            Task *task=&tasks[j];
+            if(task->monitor!=d->monitor||!valid(task)||IsIconic(task->h)) continue;
+            RECT r,a=d->bounds;
+            if(!GetWindowRect(task->h,&r)) continue;
+            LONG_PTR style=GetWindowLongPtrW(task->h,GWL_STYLE);
+            if(task->h==foreground&&!(style&WS_CAPTION)&&r.left<=a.left&&r.top<=a.top&&
+                r.right>=a.right&&r.bottom>=a.bottom) {
+                fullscreen=1; continue;
+            }
+            if(!IsZoomed(task->h)||!(style&WS_THICKFRAME)) continue;
+            int edge=a.bottom-d->h;
+            // Leave the invisible sizing border outside the visible frame.
+            RECT frame;
+            if(SUCCEEDED(DwmGetWindowAttribute(task->h,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame)))&&
+                r.bottom>=frame.bottom&&r.bottom-frame.bottom<=px(d,16)) edge+=r.bottom-frame.bottom;
+            if(r.bottom>edge&&edge>r.top)
+                SetWindowPos(task->h,NULL,r.left,r.top,r.right-r.left,edge-r.top,
+                    SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+        }
+        if(IsWindowVisible(d->rail)==fullscreen)
+            ShowWindow(d->rail,fullscreen?SW_HIDE:SW_SHOWNOACTIVATE);
+    }
+}
 static void refresh(void) {
     ntasks=0;
     EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()),collect,0);
+    fit_apps(GetForegroundWindow());
     group_pending=1;
     for(int i=nicons-1;i>=0;i--) if(!IsWindow(icons[i].owner)) remove_icon(i);
     redraw();
@@ -240,15 +274,41 @@ static void focus_task(Task *t) {
     SetForegroundWindow(t->h);
 }
 static void show_desktop(Display *d) {
-    if(minimized_count) {
-        while(minimized_count) {
-            HWND h=minimized[--minimized_count];
-            if(IsIconic(h)) ShowWindowAsync(h,SW_RESTORE);
-        }
-    } else for(int i=0;i<ntasks;i++) if(tasks[i].monitor==d->monitor&&!IsIconic(tasks[i].h)&&valid(&tasks[i])) {
-        minimized[minimized_count++]=tasks[i].h;
-        ShowWindowAsync(tasks[i].h,SW_MINIMIZE);
+    int restored=0;
+    for(int i=minimized_count-1;i>=0;i--) {
+        Task *t=&minimized[i];
+        if(!valid(t)||!IsIconic(t->h)) { *t=minimized[--minimized_count]; continue; }
+        if(t->monitor!=d->monitor) continue;
+        ShowWindowAsync(t->h,SW_RESTORE);
+        *t=minimized[--minimized_count]; restored=1;
     }
+    if(restored) return;
+    for(int i=0;i<ntasks&&minimized_count<MAX_TASKS;i++)
+        if(tasks[i].monitor==d->monitor&&!IsIconic(tasks[i].h)&&valid(&tasks[i])) {
+            minimized[minimized_count++]=tasks[i];
+            ShowWindowAsync(tasks[i].h,SW_MINIMIZE);
+        }
+}
+static void switch_window(Display *d) {
+    if(!ntasks) return;
+    Task *options=malloc(ntasks*sizeof(Task));
+    if(!options) return;
+    int count=ntasks;
+    memcpy(options,tasks,count*sizeof(Task));
+    HMENU menu=CreatePopupMenu();
+    for(int i=0;i<count;i++) {
+        WCHAR name[220];
+        int display=0;
+        for(int j=0;j<ndisplays;j++) if(displays[j].monitor==options[i].monitor) display=j+1;
+        swprintf(name,220,L"%d  ·  %ls%ls",display,IsIconic(options[i].h)?L"[min] ":L"",options[i].title);
+        AppendMenuW(menu,MF_STRING|(options[i].h==GetForegroundWindow()?MF_CHECKED:0),i+1,name);
+    }
+    SetForegroundWindow(d->rail);
+    int pick=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_BOTTOMALIGN,
+        d->bounds.left+px(d,10),d->bounds.bottom-d->h,0,d->rail,NULL);
+    DestroyMenu(menu);
+    if(pick>0&&pick<=count) focus_task(&options[pick-1]);
+    free(options);
 }
 uint64_t wb_bar_task_count(void) {
     int count=0;
@@ -294,7 +354,7 @@ static void entry_key(int index,WCHAR *key) {
     else wcscpy(key,e->path);
 }
 int32_t wb_bar_pin(const char *s,size_t n) {
-    if(!n) { npins=0; return 0; }
+    if(!n) { npins=0; redraw(); return 0; }
     WCHAR value[1152],key[1152];
     if(npins==64||!convert(s,n,value,1152)) return -1;
     for(int i=0;i<nentries;i++) {
@@ -405,6 +465,8 @@ static void paint_start(HDC dc,RECT r) {
     label(dc,d->strong,(RECT){px(d,20),y,w/2,r.bottom},wb.text,L"Tile windows",DT_LEFT);
     label(dc,d->strong,(RECT){w/2,y,w-px(d,20),r.bottom},wb.accent,L"Return to Windows",DT_RIGHT);
 }
+static void quick_menu(Display *d,POINT p);
+#include "desktop_items.h"
 static void paint_desktop(Display *d,HDC dc,RECT r) {
     fill(dc,r,wb.bg);
     int w=r.right,h=r.bottom-d->h;
@@ -421,15 +483,11 @@ static void paint_desktop(Display *d,HDC dc,RECT r) {
     SelectObject(dc,old);
     label(dc,d->strong,(RECT){0,px(d,25),w-px(d,34),px(d,58)},wb.accent,L"WinBlood",DT_RIGHT);
     label(dc,d->regular,(RECT){0,px(d,60),w-px(d,34),px(d,90)},wb.muted,L"Ctrl + Alt + Backspace    Return to Windows",DT_RIGHT);
-    if(d!=&displays[primary]) return;
-    int per=(h-px(d,18))/px(d,90);
-    if(per<=0) return;
     for(int i=0;i<nshortcuts;i++) {
         Shortcut *s=&shortcuts[i];
-        int x=px(d,12+(i/per)*110),y=px(d,12+(i%per)*90);
-        SetRectEmpty(&s->rect);
-        if(x+px(d,110)>w-px(d,260)) continue;
-        s->rect=(RECT){x,y,x+px(d,106),y+px(d,85)};
+        if(s->display!=(int)(d-displays)) continue;
+        int x=s->rect.left,y=s->rect.top;
+        if(i==chosen) box(dc,s->rect,wb.selection,px(d,8));
         if(images) ImageList_DrawEx(images,s->image,dc,x+px(d,37),y+px(d,6),px(d,32),px(d,32),CLR_NONE,CLR_NONE,ILD_TRANSPARENT|ILD_SCALE);
         RECT title=s->rect; title.top+=px(d,44);
         HGDIOBJ font=SelectObject(dc,d->regular);
@@ -473,7 +531,28 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
     for(int i=0;i<ntasks;i++) if(tasks[i].monitor==d->monitor&&tasks[i].group_size) count++;
     ZeroMemory(d->tasks,sizeof(d->tasks));
     d->overflow=0;
-    int x=d->search.right,space=end-x;
+    ZeroMemory(d->pinned,sizeof(d->pinned));
+    int x=d->search.right;
+    // Preserve room for the running applications and overflow on narrower displays.
+    int limit=x+(end-x)/3;
+    for(int i=0;i<npins;i++) {
+        Entry *entry=&entries[pins[i]];
+        int width=pins[i]<builtin?unit:px(d,110);
+        if(x+width>limit) break;
+        RECT a=d->pinned[i]=(RECT){x,px(d,5),x+width-px(d,4),h-px(d,5)};
+        box(dc,a,wb.panel,px(d,9));
+        if(pins[i]<builtin) wb_symbol(dc,d->symbol,a,entry->glyph,wb.accent);
+        else {
+            a.left+=px(d,7); a.right-=px(d,7);
+            label(dc,d->regular,a,wb.text,entry->name,DT_CENTER);
+        }
+        x+=width;
+    }
+    if(x>d->search.right) {
+        fill(dc,(RECT){x,px(d,10),x+1,h-px(d,10)},wb.border);
+        x+=px(d,6);
+    }
+    int space=end-x;
     if(!count||space<=0) return;
     int shown=count;
     if(count*px(d,98)>space) {
@@ -499,6 +578,11 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
             label(dc,d->strong,a,wb.accent,number,DT_RIGHT);
             a.right-=px(d,28);
         }
+        HICON icon=(HICON)GetClassLongPtrW(t->h,GCLP_HICONSM);
+        if(!icon) icon=(HICON)GetClassLongPtrW(t->h,GCLP_HICON);
+        int size=px(d,17);
+        if(icon&&a.right-a.left>px(d,62)&&DrawIconEx(dc,a.left,(h-size)/2,icon,size,size,0,NULL,DI_NORMAL))
+            a.left+=size+px(d,7);
         label(dc,d->regular,a,IsIconic(t->h)?wb.muted:wb.text,t->title,DT_LEFT);
         x+=width; shown--;
     }
@@ -522,7 +606,7 @@ static LRESULT CALLBACK popup_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
             pin_choice=filtered[first+i];
             POINT pt; GetCursorPos(&pt);
             HMENU menu=CreatePopupMenu();
-            AppendMenuW(menu,MF_STRING,1,pinned(pin_choice)?L"Unpin from Start\tCtrl+P":L"Pin to Start\tCtrl+P");
+            AppendMenuW(menu,MF_STRING,1,pinned(pin_choice)?L"Unpin from Start and taskbar\tCtrl+P":L"Pin to Start and taskbar\tCtrl+P");
             if(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,NULL)) command=CMD_PIN;
             DestroyMenu(menu);
         }
@@ -663,6 +747,7 @@ static void quick_menu(Display *d,POINT p) {
     }
     for(int i=4;i<=12&&i<builtin;i++) AppendMenuW(menu,MF_STRING,CMD_ENTRY+i,entries[i].name);
     AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING,11,L"Switch window\tCtrl+Alt+W");
     AppendMenuW(menu,MF_STRING,CMD_CLIP_MENU,L"Clipboard history\tCtrl+Alt+V");
     AppendMenuW(menu,MF_STRING,1,L"Tile windows\tCtrl+Alt+T");
     AppendMenuW(menu,MF_STRING,2,L"Reload theme and apps");
@@ -671,7 +756,8 @@ static void quick_menu(Display *d,POINT p) {
     int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,d->rail,NULL);
     DestroyMenu(menu);
     current=d;
-    if(id==3) show_desktop(d);
+    if(id==11) switch_window(d);
+    else if(id==3) show_desktop(d);
     else if(id==4) PostMessageW(control,WM_CLOSE,0,0);
     else if(id==5) nnotices=0;
     else if(id>=6&&id<=8) wb_audio(id==6?1:id==7?-5:5,&muted);
@@ -697,11 +783,23 @@ static LRESULT CALLBACK calendar_proc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR i
 static void click_rail(Display *d,POINT pt,UINT event) {
     int right=event==WM_RBUTTONUP;
     POINT p=pt; ClientToScreen(d->rail,&p);
-    if(PtInRect(&d->start,pt)&&!right) { toggle_start(d); return; }
+    if(PtInRect(&d->start,pt)&&event==WM_LBUTTONDOWN) { toggle_start(d); return; }
     for(int i=0;i<nicons;i++) if(PtInRect(&d->notify[i],pt)) {
         notify_click(i,event,p); return;
     }
     if(event==WM_LBUTTONUP||event==WM_LBUTTONDBLCLK) return;
+    for(int i=0;i<npins;i++) if(PtInRect(&d->pinned[i],pt)) {
+        if(!right) command=CMD_ENTRY+pins[i];
+        else {
+            HMENU menu=CreatePopupMenu();
+            AppendMenuW(menu,MF_STRING,1,L"Unpin from Start and taskbar");
+            if(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,d->rail,NULL)) {
+                pin_choice=pins[i]; command=CMD_PIN;
+            }
+            DestroyMenu(menu);
+        }
+        return;
+    }
     if(PtInRect(&d->show,pt)) { show_desktop(d); return; }
     if(PtInRect(&d->clock,pt)) { calendar_popup(d); return; }
     if(PtInRect(&d->search,pt)) { command=CMD_ENTRY+1; return; }
@@ -756,23 +854,19 @@ static LRESULT CALLBACK surface_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         break;
     case WM_DPICHANGED: case WM_DISPLAYCHANGE: request_rebuild(); return 0;
     case WM_CLOSE: PostMessageW(control,WM_CLOSE,0,0); return 0;
-    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEACTIVATE: return h==d->rail?MA_NOACTIVATE:MA_ACTIVATE;
+    case WM_CAPTURECHANGED: pressed=-1; return 0;
+    case WM_MOUSEMOVE:
+        if(h==d->desk&&pressed>=0&&GetCapture()==h) SetCursor(LoadCursorW(NULL,MAKEINTRESOURCEW(32646)));
+        return 0;
+    case WM_SYSKEYDOWN: if(w!=VK_RETURN) break;
+    case WM_KEYDOWN:
+        if(h==d->desk) item_key(h,(int)(d-displays),w);
+        return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_LBUTTONDBLCLK: {
         POINT p={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
         if(h==d->rail) click_rail(d,p,m);
-        else if(m==WM_RBUTTONUP) { ClientToScreen(h,&p); quick_menu(d,p); }
-        else if(m==WM_LBUTTONDBLCLK&&d==&displays[primary]) {
-            for(int i=0;i<nshortcuts;i++) if(PtInRect(&shortcuts[i].rect,p)) {
-                WCHAR *file=shortcuts[i].file;
-                DWORD attrs=GetFileAttributesW(file);
-                if(attrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_DIRECTORY)) {
-                    WCHAR path[MAX_PATH],args[1030];
-                    swprintf(args,1030,L"\"%ls\"",file);
-                    if(wb_neighbor(path,L"wb-files.exe")) spawn(path,args);
-                } else ShellExecuteW(h,L"open",file,NULL,NULL,SW_SHOWNORMAL);
-                break;
-            }
-        } else if(IsWindowVisible(start)) ShowWindow(start,SW_HIDE);
+        else item_mouse(h,d,p,m);
         return 0;
     }
     case WM_ERASEBKGND: return 1;
@@ -804,15 +898,16 @@ static LRESULT CALLBACK surface_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
 }
 static BOOL CALLBACK add_display(HMONITOR monitor,HDC dc,LPRECT bounds,LPARAM arg) {
     if(ndisplays==MAX_DISPLAYS) return FALSE;
-    MONITORINFO mi={.cbSize=sizeof(mi)};
-    if(!GetMonitorInfoW(monitor,&mi)) return FALSE;
+    MONITORINFOEXW mi={.cbSize=sizeof(mi)};
+    if(!GetMonitorInfoW(monitor,(MONITORINFO*)&mi)) return FALSE;
     if(mi.dwFlags&MONITORINFOF_PRIMARY) primary=ndisplays;
     Display *d=&displays[ndisplays++];
+    wcscpy(d->device,mi.szDevice);
     d->bounds=mi.rcMonitor;
     d->monitor=monitor;
     RECT a=d->bounds;
     int w=a.right-a.left,h=a.bottom-a.top;
-    d->desk=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"WinBloodSurface",L"WinBlood Desktop",WS_POPUP,
+    d->desk=CreateWindowExW(WS_EX_TOOLWINDOW,L"WinBloodSurface",L"WinBlood Desktop",WS_POPUP,
         a.left,a.top,w,h,NULL,NULL,module,d);
     if(!d->desk) return FALSE;
     d->dpi=GetDpiForWindow(d->desk);
@@ -843,6 +938,7 @@ static int rebuild(void) {
     release_displays();
     if(!EnumDisplayMonitors(NULL,NULL,add_display,0)||!ndisplays) return 0;
     current=&displays[primary];
+    layout_items();
     refresh();
     return 1;
 }
@@ -889,6 +985,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
                 break;
             }
         }
+        if(w==17) switch_window(current);
         if(w==16) command=CMD_CLIP_MENU;
         if(w==7) command=CMD_ENTRY+4;
         if(w==8) command=CMD_ENTRY+2;
@@ -899,7 +996,9 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         if(w==5) command=CMD_ENTRY;
         if(w==6) command=CMD_ENTRY+1;
         return 0;
-    case WM_CLOSE: case WM_ENDSESSION: EndMenu(); stopping=1; return 0;
+    case WM_QUERYENDSESSION: return TRUE;
+    case WM_ENDSESSION: if(!w) return 0;
+    case WM_CLOSE: EndMenu(); stopping=1; return 0;
     }
     return DefWindowProcW(h,m,w,l);
 }
@@ -922,6 +1021,16 @@ static int smoke(void) {
     if(!GetMenuStringW(clips,100,label,80,MF_BYCOMMAND)||wcscmp(label,L"A\uff06B \u00e9")) return 16;
     if(wb_bar_clip_menu()||clip_count||clips||listening) return 17;
     if(ndisplays!=GetSystemMetrics(SM_CMONITORS)) return 1;
+    // Synthetic icons exercise placement without opening or moving a user's files.
+    nshortcuts=2;
+    layout_items();
+    if(shortcuts[0].display!=primary||shortcuts[1].display!=primary) return 18;
+    select_item(0);
+    item_key(current->desk,primary,VK_DOWN);
+    if(chosen!=1||!place_item(1,primary,0,0,1)||shortcuts[0].row!=1) return 19;
+    int target=(primary+1)%ndisplays;
+    if(!place_item(0,target,0,2,1)||shortcuts[0].display!=target||place_item(0,target,-1,0,1)) return 20;
+    refresh_desktop();
     for(int i=0;i<ndisplays;i++) {
         Display *d=&displays[i];
         RECT desk,rail;
@@ -929,7 +1038,15 @@ static int smoke(void) {
         if(!GetWindowRect(d->desk,&desk)||!GetWindowRect(d->rail,&rail)||!EqualRect(&desk,&d->bounds)
            ||rail.bottom!=desk.bottom||rail.top!=desk.bottom-d->h||rail.left!=desk.left||rail.right!=desk.right) return 2;
     }
-    toggle_start(current);
+    POINT start_point={current->start.left+1,current->start.top+1};
+    click_rail(current,start_point,WM_LBUTTONDOWN);
+    click_rail(current,start_point,WM_LBUTTONUP);
+    if(!IsWindowVisible(start)) return 24;
+    pins[0]=0; npins=1; redraw(); UpdateWindow(current->rail);
+    if(IsRectEmpty(&current->pinned[0])) return 25;
+    click_rail(current,(POINT){current->pinned[0].left+1,current->pinned[0].top+1},WM_LBUTTONDOWN);
+    if(command!=CMD_ENTRY) return 26;
+    command=0; npins=0; redraw();
     SetWindowTextW(edit,L"manager task");
     UpdateWindow(start);
     if(!matches||filtered[0]!=2) return 3;
@@ -956,13 +1073,24 @@ static int smoke(void) {
     if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||HIWORD(event.lParam)!=41||
        LOWORD(event.lParam)!=WM_CONTEXTMENU||event.wParam!=MAKEWPARAM(19,23)) return 13;
     if(!Shell_NotifyIconW(NIM_DELETE,&tray)||nicons) return 10;
+    ShowWindow(sample,SW_MAXIMIZE);
+    fit_apps(sample);
+    if(!GetWindowRect(sample,&a)||a.bottom>current->bounds.bottom-current->h+px(current,16)) return 21;
     DestroyWindow(sample);
+    RECT area=current->bounds;
+    HWND game=CreateWindowExW(0,L"STATIC",L"Fullscreen",WS_POPUP|WS_VISIBLE,
+        area.left,area.top,area.right-area.left,area.bottom-area.top,NULL,NULL,module,NULL);
+    refresh(); fit_apps(game);
+    if(!game||IsWindowVisible(current->rail)) return 22;
+    fit_apps(NULL);
+    if(!IsWindowVisible(current->rail)) return 23;
+    DestroyWindow(game);
     if(!rebuild()) return 11;
     return 0;
 }
 
 int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
-    testing=mode;
+    testing=mode>=1&&mode<=3?mode:0;
     if(!wb_attach(parent,mode)||builtin||nentries<13) return -1;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     OleInitialize(NULL);
@@ -1004,6 +1132,7 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
         RegisterHotKey(control,9,MOD_ALT|MOD_NOREPEAT,VK_SPACE);
         UINT snap[]={VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN,'N'};
         for(int i=0;i<5;i++) RegisterHotKey(control,i+10,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,snap[i]);
+        RegisterHotKey(control,17,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'W');
         RegisterHotKey(control,16,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,'V');
         RegisterHotKey(control,15,MOD_CONTROL|MOD_NOREPEAT,VK_ESCAPE);
     }
@@ -1064,7 +1193,7 @@ int32_t wb_bar_execute(uint32_t id) {
 int32_t wb_bar_host_close(void) {
     for(int i=0;i<5;i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
     stop_clips();
-    for(int i=1;i<=16;i++) UnregisterHotKey(control,i);
+    for(int i=1;i<=17;i++) UnregisterHotKey(control,i);
     DeregisterShellHookWindow(control);
     for(int i=0;i<2;i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
     release_displays();

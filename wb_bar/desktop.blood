@@ -187,7 +187,7 @@ priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appear
     if Desktop.init(parent, test_mode) != 0 { return 4 }
     let dir = wb_core.winblood_data_dir()
     let path = "$dir\\desktop-pins.json"
-    let pins: Vec<str> = if test_mode == 0 { read_pins(path) } else { [] }
+    let pins: Vec<str> = if (test_mode == 0 || test_mode == 4) { read_pins(path) } else { [] }
     apply_pins(pins)
     let history = ClipboardHistory { max_unpinned: 16 }
     loop {
@@ -219,7 +219,7 @@ priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appear
             wb_native.apply_theme()
             let _ = Desktop.execute(id)
             apply_pins(pins)
-        } else if id == 3 && test_mode == 0 {
+        } else if id == 3 && (test_mode == 0 || test_mode == 4) {
             pins = change_pins(path, pins)
             apply_pins(pins)
             let _ = Desktop.execute(id)
@@ -263,9 +263,12 @@ pub fn desktop_main(args: [str]) -> u8 needs { Desktop, wb_native.Appearance, st
         if args.len() != 3 { return 2 }
         let pid = std.num.parse_u64(args[1]) ?? 0
         let mode = std.num.parse_u64(args[2]) ?? 99
-        if pid == 0 || pid > 4294967295 || mode > 3 { return 2 }
+        if pid == 0 || pid > 4294967295 || mode > 5 { return 2 }
         return host(pid.to_u32(), mode.to_u8())
     }
+    if args[0] == "--sign-in-once" { return supervise(6) }
+    if args[0] == "--shell" { return supervise(4) }
+    if args[0] == "--shell-test" { return supervise(5) }
     supervise(if args[0] == "--desktop-test" { 1 } else if args[0] == "--recovery-test" { 2 } else if args[0] == "--hang-test" { 3 } else { 0 })
 }
 
