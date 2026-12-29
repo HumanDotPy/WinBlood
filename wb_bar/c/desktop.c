@@ -63,7 +63,7 @@ static Shortcut shortcuts[512];
 static Entry *entries;
 static HWND control,start,edit,calendar;
 static HINSTANCE module;
-static HWINEVENTHOOK hooks[5];
+static HWINEVENTHOOK hooks[6];
 static UINT shell_msg;
 static int stopping,rebuild_pending,refresh_pending,testing;
 static uint32_t command;
@@ -213,6 +213,8 @@ static int launch(Entry *e) {
         if(FAILED(StringCchPrintfW(args,ARRAYSIZE(args),L"%ls_%ls",e->args,desktop))) return 0;
         return spawn(path,args);
     }
+    if(!_wcsicmp(e->path,L"system:Taskmgr.exe"))
+        return (INT_PTR)ShellExecuteW(NULL,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
     return spawn(path,e->args);
 }
 static int valid(Task *t) {
@@ -278,6 +280,38 @@ static void remove_icon(int i) {
     if(icons[i].image) DestroyIcon(icons[i].image);
     icons[i]=icons[--nicons];
 }
+// Convert a visible target into the outer HWND rectangle. DWM reports physical
+// pixels. Ignore stale composition bounds during a monitor or state transition.
+static RECT frame_padding(HWND h,Display *d,RECT r) {
+    RECT f,p={0};
+    if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&f,sizeof(f)))) {
+        int limit=px(d,16);
+        HMONITOR source=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
+        int scale=d->dpi;
+        for(int i=0;i<ndisplays;i++) if(displays[i].monitor==source) scale=displays[i].dpi;
+        int v[]={f.left-r.left,f.top-r.top,r.right-f.right,r.bottom-f.bottom};
+        LONG *out[]={&p.left,&p.top,&p.right,&p.bottom};
+        for(int i=0;i<4;i++) {
+            int n=MulDiv(v[i],d->dpi,scale);
+            if(n>=0&&n<=limit) *out[i]=n;
+        }
+    }
+    return p;
+}
+static RECT work_rect(Display *d) {
+    RECT a=d->bounds;
+    a.bottom-=d->h;
+    return a;
+}
+static int place_visible(HWND h,Display *d,RECT target) {
+    RECT r;
+    if(!GetWindowRect(h,&r)) return 0;
+    RECT p=frame_padding(h,d,r);
+    target.left-=p.left; target.top-=p.top;
+    target.right+=p.right; target.bottom+=p.bottom;
+    return EqualRect(&r,&target)||SetWindowPos(h,NULL,target.left,target.top,
+        target.right-target.left,target.bottom-target.top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+}
 // Keep work-area changes local to this desktop. SPI_SETWORKAREA would
 // also resize Explorer's windows on the user's original desktop.
 static void fit_apps(HWND foreground) {
@@ -301,13 +335,10 @@ static void fit_apps(HWND foreground) {
                 else if(GetTickCount64()<d->hold_until) { fullscreen=1;SetTimer(control,4,480,NULL); }
                 continue;
             }
-            if(!IsZoomed(task->h)||!(style&WS_THICKFRAME)) continue;
-            int edge=a.bottom-d->h;
-            // Leave the invisible sizing border outside the visible frame.
-            RECT frame;
-            if(SUCCEEDED(DwmGetWindowAttribute(task->h,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame)))&&
-                r.bottom>=frame.bottom&&r.bottom-frame.bottom<=px(d,16)) edge+=r.bottom-frame.bottom;
-            if(r.bottom>edge&&edge>r.top)
+            if(!IsZoomed(task->h)||!(style&(WS_CAPTION|WS_THICKFRAME))) continue;
+            RECT pad=frame_padding(task->h,d,r);
+            int edge=work_rect(d).bottom+pad.bottom;
+            if(r.bottom!=edge&&edge>r.top)
                 SetWindowPos(task->h,NULL,r.left,r.top,r.right-r.left,edge-r.top,
                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
         }
@@ -348,6 +379,7 @@ static void queue_tasks(void) {
     if(control&&!refresh_pending) { refresh_pending=1; SetTimer(control,2,65,NULL); }
 }
 static void CALLBACK changed(HWINEVENTHOOK hook,DWORD event,HWND h,LONG object,LONG child,DWORD tid,DWORD time) {
+    if(event==EVENT_OBJECT_LOCATIONCHANGE&&(object!=OBJID_WINDOW||child||!IsZoomed(h))) return;
     if(h&&object==OBJID_WINDOW&&!child&&(event==EVENT_OBJECT_DESTROY||GetAncestor(h,GA_ROOT)==h)) queue_tasks();
 }
 static void focus_task(Task *t) {
@@ -400,12 +432,12 @@ uint64_t wb_bar_task_count(void) {
 int32_t wb_bar_place(uint64_t index,uint64_t x,uint64_t y,uint64_t r,uint64_t b) {
     if(index>=MAX_TASKS||!valid(&snapshot[index])) return -1;
     HWND h=snapshot[index].h;
-    RECT a=current->bounds;
-    int w=a.right-a.left,height=a.bottom-a.top-current->h;
+    RECT a=work_rect(current);
+    int w=a.right-a.left,height=a.bottom-a.top;
     if(IsZoomed(h)||IsIconic(h)) ShowWindowAsync(h,SW_RESTORE);
-    int left=MulDiv((int)x,w,10000),top=MulDiv((int)y,height,10000);
-    return SetWindowPos(h,NULL,a.left+left,a.top+top,MulDiv((int)r,w,10000)-left,
-        MulDiv((int)b,height,10000)-top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS)?0:-1;
+    RECT target={a.left+MulDiv((int)x,w,10000),a.top+MulDiv((int)y,height,10000),
+        a.left+MulDiv((int)r,w,10000),a.top+MulDiv((int)b,height,10000)};
+    return place_visible(h,current,target)?0:-1;
 }
 static void task_menu(Display *d,int i,POINT p) {
     Task t=tasks[i];
@@ -1045,6 +1077,10 @@ static BOOL CALLBACK add_display(HMONITOR monitor,HDC dc,LPRECT bounds,LPARAM ar
     if(!d->desk) return FALSE;
     d->dpi=GetDpiForWindow(d->desk);
     d->h=px(d,wb.height);
+    // Windows caps maximized frames at rcWork even on a separate desktop.
+    // Cover any larger bottom reservation without changing Explorer's work area.
+    int reserved=a.bottom-mi.rcWork.bottom;
+    if(reserved>d->h&&reserved<h) d->h=reserved;
     d->regular=CreateFontW(-px(d,14),0,0,0,400,0,0,0,1,0,0,5,0,L"Segoe UI");
     d->strong=CreateFontW(-px(d,15),0,0,0,600,0,0,0,1,0,0,5,0,L"Segoe UI");
     d->symbol=wb_symbols(px(d,18));
@@ -1123,7 +1159,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     if(shell_msg&&m==shell_msg) { queue_tasks(); return 0; }
     switch(m) {
     case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: case 0x0320:
-        if(wb_refresh_colors()) request_rebuild();
+        if(wb_refresh_colors()||(m==WM_SETTINGCHANGE&&w==SPI_SETWORKAREA)) request_rebuild();
         return 0;
     case WM_DISPLAYCHANGE: request_rebuild(); return 0;
     case WM_CLIPBOARDUPDATE: clip_pending=listening; return 0;
@@ -1234,7 +1270,9 @@ static int smoke(void) {
     if(!sample||wb_bar_task_count()!=1||snapshot[0].h!=sample) return 5;
     if(wb_bar_place(0,0,0,5000,10000)) return 6;
     RECT a;
-    if(!GetWindowRect(sample,&a)||a.left!=current->bounds.left||a.bottom!=current->bounds.bottom-current->h) return 7;
+    if(!GetWindowRect(sample,&a)) return 7;
+    RECT pad=frame_padding(sample,current,a);
+    if(a.left+pad.left!=current->bounds.left||a.bottom-pad.bottom!=work_rect(current).bottom) return 7;
     NOTIFYICONDATAW tray={.cbSize=sizeof(tray),.hWnd=sample,.uID=41,.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP,
         .uCallbackMessage=WM_APP+17,.hIcon=LoadIconW(NULL,MAKEINTRESOURCEW(32512))};
     wcscpy(tray.szTip,L"Test");
@@ -1275,10 +1313,28 @@ static int smoke(void) {
     if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||!queued) return 31;
     if(!Shell_NotifyIconW(NIM_DELETE,&tray)||nicons||queued||IsWindowVisible(banner)) return 10;
     nnotices=0;
-    ShowWindow(sample,SW_MAXIMIZE);
-    fit_apps(sample);
-    if(!GetWindowRect(sample,&a)||a.bottom>current->bounds.bottom-current->h+px(current,16)) return 21;
     DestroyWindow(sample);
+    for(int i=0;i<ndisplays;i++) {
+        Display *d=&displays[i];
+        RECT work=work_rect(d),rail;
+        sample=CreateWindowExW(0,L"STATIC",L"Maximize test",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
+            work.left+50,work.top+50,300,200,NULL,NULL,module,NULL);
+        if(!sample||!GetWindowRect(d->rail,&rail)||GetDpiForWindow(sample)!=d->dpi) return 36;
+        ShowWindow(sample,SW_MAXIMIZE);
+        refresh();
+        for(int delta=-48;delta<=48;delta+=96) {
+            if(!GetWindowRect(sample,&a)) return 37;
+            SetWindowPos(sample,NULL,a.left,a.top,a.right-a.left,rail.top-a.top+delta,SWP_NOZORDER|SWP_NOACTIVATE);
+            DwmFlush();
+            fit_apps(sample);
+            DwmFlush();
+            if(!GetWindowRect(sample,&a)) return 38;
+            int gap=rail.top-(a.bottom-frame_padding(sample,d,a).bottom);
+            fprintf(stderr,"Monitor %d dpi=%d initial offset=%d final gap=%d px\n",i,d->dpi,delta,gap);
+            if(gap) return 21;
+        }
+        DestroyWindow(sample);
+    }
     RECT area=current->bounds;
     HWND game=CreateWindowExW(0,L"STATIC",L"Fullscreen",WS_POPUP|WS_VISIBLE,
         area.left,area.top,area.right-area.left,area.bottom-area.top,NULL,NULL,module,NULL);
@@ -1337,9 +1393,9 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
     } else if(!switchable&&mode!=5&&!bind_keys(1)) return -1;
     shell_msg=RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(control);
-    DWORD low[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZESTART,EVENT_OBJECT_DESTROY,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND};
-    DWORD high[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZEEND,EVENT_OBJECT_HIDE,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND};
-    for(int i=0;i<5;i++) hooks[i]=SetWinEventHook(low[i],high[i],NULL,changed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+    DWORD low[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZESTART,EVENT_OBJECT_DESTROY,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND,EVENT_OBJECT_LOCATIONCHANGE};
+    DWORD high[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZEEND,EVENT_OBJECT_HIDE,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND,EVENT_OBJECT_LOCATIONCHANGE};
+    for(int i=0;i<ARRAYSIZE(hooks);i++) hooks[i]=SetWinEventHook(low[i],high[i],NULL,changed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     SetTimer(control,1,30000,NULL);
     if(!testing) PostMessageW(HWND_BROADCAST,RegisterWindowMessageW(L"TaskbarCreated"),0,0);
     return wb_ready(parent)?0:-1;
@@ -1390,7 +1446,7 @@ int32_t wb_bar_execute(uint32_t id) {
     return 0;
 }
 int32_t wb_bar_host_close(void) {
-    for(int i=0;i<5;i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
+    for(int i=0;i<ARRAYSIZE(hooks);i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
     stop_clips();
     bind_keys(0);
     DeregisterShellHookWindow(control);

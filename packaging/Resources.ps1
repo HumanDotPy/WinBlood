@@ -47,7 +47,7 @@ public static class WinBloodResources {
 function Set-WinBloodResources([string]$File,[string]$Version,[string]$IconDir,[string]$Scratch) {
     $name=[IO.Path]::GetFileName($File)
     $apps=@{
-        'wb-bar.exe'='Bar'; 'wb-files.exe'='Files'; 'wb-disk.exe'='Disk'
+        'wb-login.exe'='Desktop Recovery'; 'wb-bar.exe'='Bar'; 'wb-files.exe'='Files'; 'wb-disk.exe'='Disk'
         'wb-setup.exe'='Personalization'; 'zrq-ui.exe'='Search'; 'zrq-gov-tray.exe'='Task Manager'
         'zrq-gov.exe'='Governor'; 'zrq-find.exe'='Search CLI'; 'zrq-find-svc.exe'='Search Service'
     }

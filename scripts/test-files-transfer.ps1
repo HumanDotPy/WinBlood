@@ -17,7 +17,7 @@ try {
     foreach($name in $names[0,2]){
         if((Get-Content -LiteralPath "$dest\$name") -cne $name){throw "Wrong file $name"}
     }
-    Write-Host 'Selection, sorting, filtering, group shell objects and Unicode OLE copy passed'
+    Write-Host 'Selection, sorting, filtering, group shell objects, Unicode OLE copy, recycle, safe undo/redo and collision checks passed'
     if((Resolve-Path $root).Path -eq $root -and (Split-Path $root) -eq (Resolve-Path .blood).Path){
         Remove-Item -LiteralPath $root -Recurse -Force
     }

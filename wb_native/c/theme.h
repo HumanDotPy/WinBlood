@@ -80,6 +80,12 @@ static inline int wb_layout_dpi(int w,int b,int dpi,int minw,int minh) {
     if(dpi<48) dpi=48;
     return dpi;
 }
+// WM_DPICHANGED arrives before the window has moved. Fit to the destination.
+static inline int wb_move_dpi(const RECT *target,int dpi,int minw,int minh) {
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(MonitorFromRect(target,MONITOR_DEFAULTTONEAREST),&mi)) return dpi;
+    return wb_layout_dpi(mi.rcWork.right-mi.rcWork.left,mi.rcWork.bottom-mi.rcWork.top,dpi,minw,minh);
+}
 static inline int wb_fit_dpi(HWND h,int dpi,int minw,int minh,int height) {
     MONITORINFO mi={sizeof(mi)};
     if(!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi)) return dpi;

@@ -68,6 +68,7 @@ priv fn desktop_entries() -> Vec<Entry> {
         Entry { label: "Lock this PC", target: "session:lock", glyph: 0xE72E },
         Entry { label: "Sign out", target: "session:power", args: "/l", glyph: 0xF3B1 },
         Entry { label: "Restart this PC", target: "session:power", args: "/r /t 0", glyph: 0xE777 },
+        Entry { label: "Windows Task Manager", target: "system:Taskmgr.exe", glyph: 0xE9D9 },
         Entry { label: "Shut down", target: "session:power", args: "/s /t 0", glyph: 0xE7E8 }
     ]
 }

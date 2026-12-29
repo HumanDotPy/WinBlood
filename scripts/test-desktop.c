@@ -4,6 +4,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <dwmapi.h>
+#pragma comment(lib,"dwmapi.lib")
 #pragma comment(lib,"shell32.lib")
 #include <stdio.h>
 #include <wchar.h>
@@ -46,7 +48,36 @@ static int capture(HWND h,const WCHAR *name) {
     SelectObject(dc,old); DeleteObject(bitmap); DeleteDC(dc);
     return ok;
 }
+// Move the actual companion across the attached monitors and measure the
+// composed frame, independently of the shell's placement calculations.
+static BOOL CALLBACK check_monitor(HMONITOR monitor,HDC dc,LPRECT area,LPARAM param) {
+    HWND app=(HWND)param,rail=NULL;
+    while((rail=FindWindowExW(NULL,rail,NULL,L"WinBlood Taskbar"))) {
+        if(MonitorFromWindow(rail,MONITOR_DEFAULTTONULL)==monitor) break;
+    }
+    RECT bar,frame;
+    if(!rail||!GetWindowRect(rail,&bar)||bar.bottom!=area->bottom) return FALSE;
+    ShowWindow(app,SW_RESTORE);
+    if(!SetWindowPos(app,NULL,area->left+10,area->top+10,area->right-area->left-20,
+        bar.top-area->top-20,SWP_NOACTIVATE|SWP_NOZORDER)) return FALSE;
+    ShowWindow(app,SW_MAXIMIZE);
+    int stable=0,gap=INT_MAX;
+    for(int i=0;i<60&&stable<4;i++) {
+        Sleep(50);
+        if(FAILED(DwmGetWindowAttribute(app,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame)))&&
+            !GetWindowRect(app,&frame)) return FALSE;
+        gap=bar.top-frame.bottom;
+        if(!gap&&IsZoomed(app)&&MonitorFromWindow(app,MONITOR_DEFAULTTONULL)==monitor&&
+           GetDpiForWindow(app)==GetDpiForWindow(rail)) stable++;
+        else stable=0;
+    }
+    printf("Monitor (%ld,%ld) DPI %u app %u gap %d px\n",area->left,area->top,
+        GetDpiForWindow(rail),GetDpiForWindow(app),gap);
+    ShowWindow(app,SW_RESTORE);
+    return stable==4;
+}
 int wmain(int argc,WCHAR **argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(argc<2) return 1;
     DWORD pid=GetCurrentProcessId();
     swprintf(desktop,80,L"WinBloodTest_%lu",pid);
@@ -148,6 +179,8 @@ int wmain(int argc,WCHAR **argv) {
     }
     if(LOWORD(state)!=3||SendMessageW(controller,WM_APP+99,0,0)!=2) return error(18);
     puts("Two Files processes grouped, Task Manager kept separate.");
+    if(!EnumDisplayMonitors(NULL,NULL,check_monitor,(LPARAM)files)) return error(36);
+    if(!EnumDisplayMonitors(NULL,NULL,check_monitor,(LPARAM)task)) return error(37);
     HWND tray=FindWindowW(L"ZrqGovTrayWndClassV2",NULL);
     if(!tray||!PostMessageW(tray,WM_COMMAND,2002,0)) return error(31);
     search=await_window(L"ZrqFindPopupClass");

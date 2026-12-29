@@ -1845,7 +1845,7 @@ static LRESULT CALLBACK tm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DPICHANGED: {
-            g_dpi=wb_fit_dpi(hwnd,HIWORD(wp),1080,540,0);
+            g_dpi=wb_move_dpi((RECT*)lp,HIWORD(wp),1080,540);
             const RECT* nr = (const RECT*)lp;
             if (nr) SetWindowPos(hwnd, NULL, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
             recreate_tm_fonts();

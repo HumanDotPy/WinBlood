@@ -36,6 +36,7 @@
       <Component><File Id="TaskManager" Source="$(Payload)\zrq-gov-tray.exe"/></Component>
       <Component><File Id="Files" Source="$(Payload)\wb-files.exe"/></Component>
       <Component><File Id="Disk" Source="$(Payload)\wb-disk.exe"/></Component>
+      <Component><File Id="Login" Source="$(Payload)\wb-login.exe"/></Component>
       <Component><File Id="Bar" Source="$(Payload)\wb-bar.exe"/></Component>
       <Component><File Id="Config" Source="$(Payload)\updates.ini"/></Component>
       <Component Id="Index">

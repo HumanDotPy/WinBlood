@@ -575,13 +575,16 @@ enum { ADDRESS, NEW_FOLDER, RENAME_ITEM };
 static int address_mode;
 static WCHAR rename_source[1400];
 
-static int fm_item_path(WCHAR *path,int cap) {
+static int fm_row_path(int row,WCHAR *path,int cap) {
     FmTab *t=&g_tabs[g_tab_cur];
-    if(t->sel_idx<0||t->sel_idx>=g_vis_cnt) return 0;
+    if(row<0||row>=g_vis_cnt) return 0;
     int n=utf8_to_wide_ext(t->path,path,cap);
     if(!n||n+2>=cap) return 0;
     if(path[n-1]!=L'\\') path[n++]=L'\\';
-    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_rows[g_vis[t->sel_idx]].name,-1,path+n,cap-n)>0 && wb_extend(path,cap);
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_rows[g_vis[row]].name,-1,path+n,cap-n)>0 && wb_extend(path,cap);
+}
+static int fm_item_path(WCHAR *path,int cap) {
+    return fm_row_path(g_tabs[g_tab_cur].sel_idx,path,cap);
 }
 static HICON file_icon,folder_icon;
 
@@ -981,6 +984,8 @@ static void fm_go_up(void) {
     fm_load_dir(p);
 }
 
+#include "files_history.h"
+
 // Delegate clipboard formats, collision prompts and Properties to the shell.
 static void fm_verb(const char *verb) {
     int paste=!strcmp(verb,"paste");
@@ -1011,7 +1016,7 @@ static void fm_verb(const char *verb) {
     if(FAILED(result)) {
         snprintf(g_status,sizeof(g_status),"Could not %s (0x%08lX).",verb,(unsigned long)result);
         InvalidateRect(g_fm_hwnd,NULL,FALSE);
-    } else if(paste) fm_load_dir(g_tabs[g_tab_cur].path);
+    } else if(paste) { trim_history(cursor); fm_load_dir(g_tabs[g_tab_cur].path); }
 }
 
 static void fm_address(int create) {
@@ -1042,11 +1047,12 @@ static void fm_submit(void) {
         wcscat(path,value);
         if(!wb_extend(path,1060)) goto invalid;
         int rename=address_mode==RENAME_ITEM;
-        if(!(rename?MoveFileW(rename_source,path):CreateDirectoryW(path,NULL))) {
+        if(!(rename?record_rename(rename_source,path):CreateDirectoryW(path,NULL))) {
             snprintf(g_status,sizeof(g_status),"Cannot %s (Windows error %lu). Check the name and permissions.",rename?"rename item":"create folder",GetLastError());
             goto retry;
         }
         fm_load_dir(g_tabs[g_tab_cur].path);
+        if(!rename) trim_history(cursor);
         strcpy(g_status,rename?"Item renamed.":"Folder created.");
     } else {
         DWORD n=GetFullPathNameW(value,1060,path,NULL);
@@ -1148,6 +1154,7 @@ static void start_archive(void) {
 }
 
 static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if(busy&&(msg==WM_CLOSE||msg==WM_KEYDOWN||msg==WM_CONTEXTMENU||msg==WM_LBUTTONDOWN)) return 0;
     if(fm_popup&&(msg==WM_INITMENUPOPUP||msg==WM_MENUCHAR||msg==WM_MEASUREITEM||msg==WM_DRAWITEM)) {
         LRESULT result=0;
         if(fm_popup->lpVtbl->HandleMenuMsg2(fm_popup,msg,wp,lp,&result)==S_OK) return result;
@@ -1182,7 +1189,7 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ((MINMAXINFO*)lp)->ptMinTrackSize=(POINT){fsc(720),fsc(380)};
             return 0;
         case WM_DPICHANGED: {
-            g_fm_dpi=wb_fit_dpi(hwnd,HIWORD(wp),900,460,0);
+            g_fm_dpi=wb_move_dpi((RECT*)lp,HIWORD(wp),900,460);
             RECT *r=(RECT*)lp;
             fm_fonts();
             SetWindowPos(hwnd,NULL,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
@@ -1218,9 +1225,12 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(valid) {
                 AppendMenuW(menu,MF_STRING,6,L"Copy\tCtrl+C");
                 AppendMenuW(menu,MF_STRING,7,L"Cut\tCtrl+X");
+                AppendMenuW(menu,MF_STRING,13,L"Move to Recycle Bin\tDel");
                 AppendMenuW(menu,MF_STRING,12,L"More Windows actions...");
                 AppendMenuW(menu,MF_STRING,8,L"Properties\tAlt+Enter");
             }
+            AppendMenuW(menu,MF_STRING|(cursor?0:MF_GRAYED),14,L"Undo\tCtrl+Z");
+            AppendMenuW(menu,MF_STRING|(cursor<depth?0:MF_GRAYED),15,L"Redo\tCtrl+Y");
             AppendMenuW(menu,MF_STRING,9,L"Paste here\tCtrl+V");
             AppendMenuW(menu,MF_SEPARATOR,0,NULL);
             AppendMenuW(menu,MF_STRING,2,L"New folder\tCtrl+Shift+N");
@@ -1238,6 +1248,8 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(id==8) fm_verb("properties");
             if(id==9) fm_verb("paste");
             if(id==10) start_archive();
+            if(id==13) recycle_selection();
+            if(id==14||id==15) history_action(id==15);
             if(id==12) fm_more_actions(pt);
             if(id==11) {
                 WCHAR file[1400],exe[1024],args[1420];
@@ -1279,6 +1291,11 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if(wp==VK_UP) { fm_go_up(); return 0; }
             break;
         case WM_KEYDOWN:
+            if(wp==VK_DELETE) { if(!(lp&(1L<<30))) recycle_selection(); return 0; }
+            if(GetKeyState(VK_CONTROL)<0&&(wp=='Z'||wp=='Y')) {
+                if(!(lp&(1L<<30))) history_action(wp=='Y'||GetKeyState(VK_SHIFT)<0);
+                return 0;
+            }
             if(wp==VK_F2&&pick_count==1) { fm_address(RENAME_ITEM); return 0; }
             if(GetKeyState(VK_CONTROL)<0) {
                 if(wp=='A'&&g_vis_cnt) {
@@ -1398,6 +1415,7 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: fm_paint(hwnd); return 0;
         case WM_DESTROY:
+            trim_history(0);
             if(fm_registered) { RevokeDragDrop(hwnd); fm_registered=0; fm_leave(&fm_target.api); }
             wb_drop_frame(hwnd); PostQuitMessage(0); return 0;
     }

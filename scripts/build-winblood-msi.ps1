@@ -46,6 +46,11 @@ try {
         Set-WinBloodResources $file $Version $icons "$out\resources"
         Protect-Artifact $file
     }
+    $login="$stage\wb-login.exe"
+    clang packaging/login.c -O2 -o $login -Xlinker /subsystem:windows -Xlinker user32.lib -Xlinker advapi32.lib
+    if($LASTEXITCODE){throw 'Failed to build one-login recovery'}
+    Set-WinBloodResources $login $Version $icons "$out\resources"
+    Protect-Artifact $login
     $nightly=[int]($Channel -eq 'Nightly')
     $repo=if($Release -or $PublicNightly){$Repository}else{''}
     '[Updates]',"Repository=$repo","Version=$Version","Nightly=$nightly" | Set-Content "$stage\updates.ini" -Encoding ascii
