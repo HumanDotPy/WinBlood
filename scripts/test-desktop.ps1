@@ -21,6 +21,10 @@ try {
     $original=Read-ShellValue
     $owners=Get-DesktopOwners
     & "$PSScriptRoot/one-login.ps1" -Action Test -Payload $Payload
+    clang "$PSScriptRoot/test-desktop-launch.c" -o "$work/test-desktop-launch.exe"
+    if($LASTEXITCODE){throw 'Shortcut driver compilation failed'}
+    & "$work/test-desktop-launch.exe"
+    if($LASTEXITCODE){throw "Desktop shortcut test failed ($LASTEXITCODE)"}
     clang "$PSScriptRoot/test-primary.c" -o "$work/test-primary.exe" -Xlinker user32.lib
     if($LASTEXITCODE){throw 'Primary driver compilation failed'}
     & "$work/test-primary.exe" $bar

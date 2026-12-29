@@ -186,7 +186,14 @@ static int spawn(const WCHAR *exe,const WCHAR *args) {
     return 1;
 }
 #include "desktop_start.h"
+#include "desktop_launch.h"
+static HRESULT launch_error;
 static int launch(Entry *e) {
+    launch_error=S_OK;
+    if(e>=entries+builtin) {
+        launch_error=open_shortcut(e->path,e->name);
+        return SUCCEEDED(launch_error);
+    }
     WCHAR path[MAX_PATH],system[MAX_PATH];
     if(e<entries+builtin&&!wcscmp(e->path,L"shell:recent")) { recent_documents(current); return 1; }
     if(e<entries+builtin&&!wcsncmp(e->path,L"session:",8)) {
@@ -196,7 +203,7 @@ static int launch(Entry *e) {
         if(!n||n>=MAX_PATH||FAILED(StringCchPrintfW(path,MAX_PATH,L"%ls\\shutdown.exe",system))) return 0;
         return spawn(path,e->args);
     }
-    if(!wcsncmp(e->path,L"ms-settings:",12)||e>=entries+builtin) {
+    if(!wcsncmp(e->path,L"ms-settings:",12)) {
         int ok=(INT_PTR)ShellExecuteW(NULL,L"open",e->path,NULL,NULL,SW_SHOWNORMAL)>32;
         if(ok&&!wcsncmp(e->path,L"ms-settings:",12)) wb_settings_notice();
         return ok;
@@ -315,6 +322,7 @@ static int place_visible(HWND h,Display *d,RECT target) {
 // Keep work-area changes local to this desktop. SPI_SETWORKAREA would
 // also resize Explorer's windows on the user's original desktop.
 static void fit_apps(HWND foreground) {
+    int any_fullscreen=0;
     for(int i=0;i<ndisplays;i++) {
         Display *d=&displays[i];
         int fullscreen=0;
@@ -343,10 +351,11 @@ static void fit_apps(HWND foreground) {
                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
         }
         if(!fullscreen) d->fullscreen=NULL;
-        if(fullscreen&&i==primary) cancel_banners(0);
+        if(fullscreen) any_fullscreen=1;
         if(IsWindowVisible(d->rail)==fullscreen)
             ShowWindow(d->rail,fullscreen?SW_HIDE:SW_SHOWNOACTIVATE);
     }
+    if(any_fullscreen) cancel_banners(0);
 }
 static void refresh(void) {
     previous=ntasks;
@@ -848,11 +857,16 @@ static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
     redraw();
     return TRUE;
 }
+// Only explicit clicks or keyboard selection may transfer foreground rights.
+static int tray_user_action(UINT event) {
+    return event==WM_LBUTTONDOWN||event==WM_LBUTTONUP||event==WM_RBUTTONDOWN||event==WM_RBUTTONUP||
+           event==NIN_BALLOONUSERCLICK||event==NIN_SELECT||event==WM_CONTEXTMENU;
+}
 static void notify_click(int i,UINT event,POINT pt) {
     Icon *item=&icons[i];
     DWORD pid=0;
     if(!item->message||!GetWindowThreadProcessId(item->owner,&pid)||pid!=item->pid) return;
-    AllowSetForegroundWindow(pid);
+    if(tray_user_action(event)) AllowSetForegroundWindow(pid);
     UINT events[]={event,event==WM_RBUTTONUP?WM_CONTEXTMENU:event==WM_LBUTTONUP?NIN_SELECT:0};
     for(int j=0;j<2&&events[j];j++) {
         if(j&&item->version<NOTIFYICON_VERSION) break;
@@ -1088,7 +1102,7 @@ static BOOL CALLBACK add_display(HMONITOR monitor,HDC dc,LPRECT bounds,LPARAM ar
         WS_POPUP,a.left,a.bottom-d->h,w,d->h,NULL,NULL,module,d);
     if(!d->rail) return FALSE;
     SetWindowPos(d->desk,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW|SWP_NOACTIVATE);
-    ShowWindow(d->rail,SW_SHOWNOACTIVATE);
+    // refresh shows the rail after checking for fullscreen games.
     return TRUE;
 }
 static void release_displays(void) {
@@ -1306,6 +1320,12 @@ static int smoke(void) {
     if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONSHOW) return 28;
     SendMessageW(banner,WM_LBUTTONUP,0,MAKELPARAM(15,45));
     if(queued||!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONUSERCLICK) return 29;
+    if(tray_user_action(NIN_BALLOONSHOW)||tray_user_action(NIN_BALLOONHIDE)||
+       tray_user_action(NIN_BALLOONTIMEOUT)||!tray_user_action(NIN_BALLOONUSERCLICK)) return 39;
+    displays[target].fullscreen=sample;
+    if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||queued||IsWindowVisible(banner)||
+        !PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONHIDE) return 40;
+    displays[target].fullscreen=NULL;
     quiet=1;
     if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||queued||!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||
         LOWORD(event.lParam)!=NIN_BALLOONHIDE) return 30;
@@ -1440,8 +1460,15 @@ int32_t wb_bar_execute(uint32_t id) {
         if(!rebuild()) stopping=1;
     } else if(id==CMD_PIN) filter_start();
     else if(id>=CMD_ENTRY&&id-CMD_ENTRY<(UINT)nentries) {
-        if(!launch(&entries[id-CMD_ENTRY]))
-            MessageBoxW(NULL,L"Could not open this item on the trial desktop.",L"Desktop Trial",MB_ICONWARNING);
+        Entry *e=&entries[id-CMD_ENTRY];
+        if(!launch(e)) {
+            WCHAR message[1500],detail[320]={0};
+            HRESULT hr=FAILED(launch_error)?launch_error:HRESULT_FROM_WIN32(GetLastError());
+            if(SUCCEEDED(hr)) hr=E_FAIL;
+            FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,NULL,hr,0,detail,ARRAYSIZE(detail),NULL);
+            StringCchPrintfW(message,ARRAYSIZE(message),L"Could not open %ls (0x%08lX).\n%ls\n%ls",e->name,hr,detail,e->path);
+            MessageBoxW(NULL,message,L"Start",MB_ICONWARNING);
+        }
     }
     return 0;
 }
