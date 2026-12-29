@@ -1,10 +1,20 @@
-/// WinBlood Disk — Entrypoint (Treemap Analyzer + Safe 30-Day Quarantine Cleaner + Unit Tests).
+/// WinBlood Disk — Entrypoint (Treemap Analyzer + Integrated Space Management & Disk Cleanup + App Storage).
 namespace wb_disk
 
 extern service WbDiskWin {
     fn scan_children_tsv(root: [u8], mut out_buf: [u8]) -> i32 = "wb_disk_scan_children_tsv"
     fn show_clean(count: u64, bytes: u64) -> i32 = "wb_disk_show_clean"
     fn ui_run(init_dir: [u8], preview_mode: u8) -> i32 = "wb_disk_ui_run"
+    fn ui_run_mode(init_dir: [u8], initial_tab: u8, preview_mode: u8) -> i32 = "wb_disk_ui_run_mode"
+    fn ui_continue() -> i32 = "wb_disk_ui_continue"
+    fn query_recycle_bin(mut out_buf: [u8]) -> i32 = "wb_disk_query_recycle_bin"
+    fn scan_cleanup_tsv(root: [u8], stale_days: u64, mut out_buf: [u8]) -> i32 = "wb_disk_scan_cleanup_tsv"
+    fn steam_root(mut out_buf: [u8]) -> i32 = "wb_disk_steam_root"
+    fn recycle_path(path: [u8]) -> i32 = "wb_disk_recycle_path"
+    fn dir_stats(path: [u8], mut out_bytes: [u64], mut out_files: [u64]) -> i32 = "wb_disk_dir_stats"
+    fn set_cleanup_tsv(tsv: [u8], include_games: u8) -> i32 = "wb_disk_set_cleanup_tsv"
+    fn set_app_storage_tsv(app_name: [u8], tsv: [u8]) -> i32 = "wb_disk_set_app_storage_tsv"
+    fn current_root(mut out_buf: [u8]) -> i32 = "wb_disk_current_root"
 }
 
 priv fn read_disk_str(cap: u64, f: (mut [u8]) -> i32) -> str {
@@ -60,6 +70,359 @@ priv fn now_sec() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0 } else { (ns / 1000000000).to_u64() }
 }
 
+priv fn temp_candidates() -> Vec<CleanCandidate> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cands: Vec<CleanCandidate> = []
+    let now = now_sec()
+    if std.sys.Env.var("TEMP") is .Some(td) {
+        scan_clean_dir(td, "User Temp (>24h)", now, 86400, mut cands)
+    }
+    cands
+}
+
+priv fn zrq_data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(la) => "$la\\ZeroRequiem"
+        .None => ""
+    }
+}
+
+priv fn measure_dir_native(path: str) -> (u64, u64) needs { WbDiskWin } {
+    let b: Vec<u64> = [0]
+    let f: Vec<u64> = [0]
+    let rc = WbDiskWin.dir_stats(path, mut b.items.slice_mut(0, 1), mut f.items.slice_mut(0, 1))
+    if rc > 0 { (b[0], f[0]) } else { (0, 0) }
+}
+
+priv fn add_cache_dir_cand(
+    path: str,
+    owner: str,
+    cost: str,
+    reason: str,
+    mut out: Vec<SpaceCandidate>
+) needs { WbDiskWin, std.sys.Fs } {
+    if path.is_empty() || is_protected_path(path) { return }
+    let ex = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !ex { return }
+    let (bytes, files) = measure_dir_native(path)
+    if bytes == 0 { return }
+    let id_h = wb_core.sha256_hex(std.bytes.of_str(path).view_of())
+    let short = if id_h.len() >= 10 { id_h[0..10].clone() } else { id_h }
+    out.push(SpaceCandidate {
+        id: "cache_$short",
+        category: "dependency_caches",
+        data_class: "regenerable",
+        regen_cost: cost.clone(),
+        path: path.clone(),
+        owner: owner.clone(),
+        size_bytes: bytes,
+        file_count: files,
+        age_days: 0,
+        reason: reason.clone(),
+        recommended_action: "recycle",
+        undo_supported: true,
+        selected: false
+    })
+}
+
+/// Runs a complete read-only Space Management scan combining:
+///   - User Temp (>24h)
+///   - Windows Recycle Bin (via SHQueryRecycleBinW)
+///   - Well-known user dependency caches (pip, npm, NuGet, cargo registry cache) when scanning default/system
+///   - Stale build artifacts, dependency caches, and old git worktrees under `root`
+///   - Exact SHA-256 duplicates under `root` (when `dup_min_bytes > 0` and root is non-drive-root)
+///   - Optional game hibernation candidates from existing Steam / Epic / Requiem Arcade data
+pub fn run_space_scan(
+    root: str,
+    include_games: bool,
+    stale_days: u64,
+    dup_min_bytes: u64,
+    max_dup_files: u64,
+    include_system_caches: bool
+) -> CleanupPlan needs { WbDiskWin, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = now_sec()
+    let all: Vec<SpaceCandidate> = []
+
+    // 1. Root scan for stale build artifacts, dependency caches, and old git worktrees
+    if !root.is_empty() && !is_onedrive_path(root) {
+        let tsv = read_disk_str(262144) { buf => WbDiskWin.scan_cleanup_tsv(root, stale_days, mut buf) }
+        for sc in parse_space_scan_tsv(tsv) {
+            all.push(sc.clone())
+        }
+    }
+
+    // 2. Exact duplicates under `root` (bounded for responsiveness; skips OneDrive & symlinks)
+    if !root.is_empty() && !is_protected_path(root) && max_dup_files > 0 {
+        let drep = scan_duplicates_dir(root, dup_min_bytes, max_dup_files)
+        for dc in candidates_from_duplicates(drep) {
+            all.push(dc.clone())
+        }
+    }
+
+    // 3. System/User Temp, Recycle Bin & well-known dev dependency caches (read-only estimation!)
+    if include_system_caches {
+        let tc = temp_candidates()
+        if !tc.is_empty() {
+            let tbytes: u64 = 0
+            let tcount: u64 = tc.len()
+            for item in tc { tbytes += item.bytes }
+            let td = std.sys.Env.var("TEMP") ?? ""
+            if !td.is_empty() && !is_protected_path(td) {
+                all.push(SpaceCandidate {
+                    id: "temp_user_24h",
+                    category: "temp",
+                    data_class: "regenerable",
+                    regen_cost: "instant",
+                    path: td,
+                    owner: "Windows User Temp",
+                    size_bytes: tbytes,
+                    file_count: tcount,
+                    age_days: 1,
+                    reason: "$tcount user temporary files older than 24h (instant regeneration)",
+                    recommended_action: "quarantine",
+                    undo_supported: true,
+                    selected: true
+                })
+            }
+        }
+
+        let rtsv = read_disk_str(8192) { buf => WbDiskWin.query_recycle_bin(mut buf) }
+        for rc in parse_space_scan_tsv(rtsv) {
+            if rc.size_bytes > 0 || rc.file_count > 0 { all.push(rc.clone()) }
+        }
+
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            add_cache_dir_cand("$la\\pip\\Cache", "Python pip", "low", "Downloaded Python wheel/package cache (regenerable via pip)", mut all)
+            add_cache_dir_cand("$la\\npm-cache", "Node npm", "low", "Local npm package cache (regenerable via npm)", mut all)
+            add_cache_dir_cand("$la\\NuGet\\v3-cache", ".NET NuGet", "low", "NuGet HTTP v3 package cache (regenerable via dotnet restore)", mut all)
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(up) {
+            add_cache_dir_cand("$up\\.cargo\\registry\\cache", "Rust Cargo", "low", "Cargo crate download cache (regenerable via cargo)", mut all)
+        }
+    }
+
+    // 4. Optional Game Hibernation candidates via existing local data (Steam/Epic/Arcade)
+    if include_games {
+        let sroot = read_disk_str(1024) { buf => WbDiskWin.steam_root(mut buf) }
+        let epic_dir = "C:\\ProgramData\\Epic\\EpicGamesLauncher\\Data\\Manifests"
+        let zrq_dir = zrq_data_dir()
+        let games = discover_game_hibernation(sroot, epic_dir, zrq_dir, now, 30, 536870912)
+        for gc in candidates_from_games(games.view_of()) {
+            all.push(gc.clone())
+        }
+    }
+
+    build_cleanup_plan(all.view_of(), root, true, now)
+}
+
+priv fn add_app_loc(
+    app_name: str,
+    path: str,
+    label: str,
+    dclass: str,
+    cost: str,
+    mut seen: Set<str>,
+    mut locs: Vec<SpaceCandidate>,
+    mut total: Vec<u64>
+) needs { WbDiskWin, std.sys.Fs } {
+    if path.is_empty() || is_onedrive_path(path) { return }
+    let key = path.clone()
+    if seen.contains(key) { return }
+    let ex = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !ex { return }
+    let _ = seen.insert(key)
+    let (b, fc) = measure_dir_native(path)
+    total[0] += b
+    locs.push(SpaceCandidate {
+        id: "app_${locs.len()}",
+        category: "app_storage",
+        data_class: dclass.clone(),
+        regen_cost: cost.clone(),
+        path: path.clone(),
+        owner: app_name.clone(),
+        size_bytes: b,
+        file_count: fc,
+        age_days: 0,
+        reason: label.clone(),
+        recommended_action: "review_only",
+        undo_supported: false,
+        selected: false
+    })
+}
+
+/// Discovers and measures app-associated storage (InstallLocation + AppData + ProgramData + MSIX Package Data).
+pub fn inspect_app_storage(
+    app_name: str,
+    install_dir: str,
+    publisher: str
+) -> AppStorageReport needs { WbDiskWin, std.sys.Fs, std.sys.Env } {
+    let locs: Vec<SpaceCandidate> = []
+    let seen = Set.new<str>()
+    let total: Vec<u64> = [0]
+
+    if !install_dir.is_empty() {
+        add_app_loc(app_name, install_dir, "Application installation folder", "regenerable", "high", mut seen, mut locs, mut total)
+    }
+    let probes: Vec<str> = []
+    if !app_name.is_empty() { probes.push(app_name.clone()) }
+    if !publisher.is_empty() && publisher != app_name { probes.push(publisher.clone()) }
+
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        for p in probes {
+            add_app_loc(app_name, "$la\\$p", "Local AppData cache & state ($p)", "unique", "medium", mut seen, mut locs, mut total)
+            add_app_loc(app_name, "$la\\Programs\\$p", "Per-user program install ($p)", "regenerable", "medium", mut seen, mut locs, mut total)
+        }
+    }
+    if std.sys.Env.var("APPDATA") is .Some(ra) {
+        for p in probes {
+            add_app_loc(app_name, "$ra\\$p", "Roaming AppData settings & user data ($p)", "unique", "irreplaceable", mut seen, mut locs, mut total)
+        }
+    }
+    if std.sys.Env.var("ProgramData") is .Some(pd) {
+        for p in probes {
+            add_app_loc(app_name, "$pd\\$p", "Machine ProgramData ($p)", "unique", "medium", mut seen, mut locs, mut total)
+        }
+    }
+
+    AppStorageReport {
+        app_name: app_name.clone(),
+        publisher: publisher.clone(),
+        install_location: install_dir.clone(),
+        total_bytes: total[0],
+        locations: locs
+    }
+}
+
+priv fn sanitize_tsv_cell(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
+
+priv fn encode_plan_tsv(plan: CleanupPlan) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in plan.candidates {
+        let sel = if c.selected { "1" } else { "0" }
+        let undo = if c.undo_supported { "1" } else { "0" }
+        let line = "${sanitize_tsv_cell(c.id)}\t${sanitize_tsv_cell(c.category)}\t${sanitize_tsv_cell(c.data_class)}\t${sanitize_tsv_cell(c.regen_cost)}\t${sanitize_tsv_cell(c.path)}\t${sanitize_tsv_cell(c.owner)}\t${c.size_bytes}\t${c.age_days}\t${sanitize_tsv_cell(c.recommended_action)}\t$undo\t$sel\t${sanitize_tsv_cell(c.reason)}\n"
+        b.push_str(line)
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn execute_plan_recycle_native(
+    plan: CleanupPlan,
+    dry_run: bool,
+    scope_fence: str,
+    now_unix: u64
+) -> PlanExecutionReport needs { WbDiskWin, std.sys.Fs } {
+    let entries: Vec<PlanExecutionEntry> = []
+    let succeeded: u64 = 0
+    let skipped: u64 = 0
+    let failed: u64 = 0
+    let reclaimed: u64 = 0
+
+    for c in plan.candidates {
+        if !c.selected { continue }
+        if c.recommended_action == "review_only" || c.recommended_action == "hibernation_hint" {
+            skipped += 1
+            entries.push(PlanExecutionEntry {
+                candidate_id: c.id.clone(),
+                original_path: c.path.clone(),
+                category: c.category.clone(),
+                data_class: c.data_class.clone(),
+                action_taken: "skipped",
+                bytes: 0,
+                undo_supported: false,
+                note: "Review-only or advisory item cannot be auto-removed"
+            })
+            continue
+        }
+        if is_protected_path(c.path) {
+            failed += 1
+            entries.push(PlanExecutionEntry {
+                candidate_id: c.id.clone(),
+                original_path: c.path.clone(),
+                category: c.category.clone(),
+                data_class: c.data_class.clone(),
+                action_taken: "failed",
+                bytes: 0,
+                undo_supported: false,
+                note: "Refused protected system or OneDrive path"
+            })
+            continue
+        }
+        if dry_run {
+            succeeded += 1
+            reclaimed += c.size_bytes
+            entries.push(PlanExecutionEntry {
+                candidate_id: c.id.clone(),
+                original_path: c.path.clone(),
+                category: c.category.clone(),
+                data_class: c.data_class.clone(),
+                action_taken: "dry_run",
+                bytes: c.size_bytes,
+                undo_supported: true,
+                note: "Dry-run verified for Windows Recycle Bin (FOF_ALLOWUNDO)"
+            })
+            continue
+        }
+        if !path_within_scope(c.path, scope_fence) {
+            failed += 1
+            entries.push(PlanExecutionEntry {
+                candidate_id: c.id.clone(),
+                original_path: c.path.clone(),
+                category: c.category.clone(),
+                data_class: c.data_class.clone(),
+                action_taken: "failed",
+                bytes: 0,
+                undo_supported: false,
+                note: "Refused: path outside allowed scope fence '$scope_fence'"
+            })
+            continue
+        }
+        let rc = WbDiskWin.recycle_path(c.path)
+        if rc == 0 {
+            succeeded += 1
+            reclaimed += c.size_bytes
+            entries.push(PlanExecutionEntry {
+                candidate_id: c.id.clone(),
+                original_path: c.path.clone(),
+                category: c.category.clone(),
+                data_class: c.data_class.clone(),
+                action_taken: "recycled",
+                bytes: c.size_bytes,
+                undo_supported: true,
+                note: "Moved to Windows Recycle Bin (reversible via Recycle Bin restore)"
+            })
+        } else {
+            failed += 1
+            entries.push(PlanExecutionEntry {
+                candidate_id: c.id.clone(),
+                original_path: c.path.clone(),
+                category: c.category.clone(),
+                data_class: c.data_class.clone(),
+                action_taken: "failed",
+                bytes: 0,
+                undo_supported: false,
+                note: "Recycle failed (code $rc)"
+            })
+        }
+    }
+
+    PlanExecutionReport {
+        tx_id: "tx_rec_$now_unix",
+        plan_id: plan.plan_id.clone(),
+        executed_unix: now_unix,
+        dry_run: dry_run,
+        mode: if dry_run { "dry_run" } else { "recycle" },
+        scope_fence: scope_fence.clone(),
+        succeeded: succeeded,
+        skipped: skipped,
+        failed: failed,
+        reclaimed_bytes: reclaimed,
+        undo_available: !dry_run && succeeded > 0,
+        entries: entries
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     provide { WbDiskWin } {
@@ -79,20 +442,174 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             out_ln(std.json.encode<QuarantineLedger>(led))
             return 0
         }
+        if args.len() > 0 && args[0] == "space-scan" {
+            let root = ""
+            let include_games = false
+            let include_sys = true
+            let stale_days: u64 = 14
+            let dup_min: u64 = 4096
+            let max_dup: u64 = 4096
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i].clone()
+                if a == "--include-games" { include_games = true }
+                else if a == "--no-system-caches" { include_sys = false }
+                else if a == "--stale-days" && i + 1 < args.len() {
+                    i += 1
+                    stale_days = std.num.parse_u64(args[i]) ?? 14
+                } else if a == "--dup-min-bytes" && i + 1 < args.len() {
+                    i += 1
+                    dup_min = std.num.parse_u64(args[i]) ?? 4096
+                } else if a == "--max-files" && i + 1 < args.len() {
+                    i += 1
+                    max_dup = std.num.parse_u64(args[i]) ?? 4096
+                } else if !a.starts_with("-") && root.is_empty() {
+                    root = a
+                }
+                i += 1
+            }
+            let plan = run_space_scan(root, include_games, stale_days, dup_min, max_dup, include_sys)
+            out_ln(std.json.encode<CleanupPlan>(plan))
+            return 0
+        }
+        if args.len() > 1 && args[0] == "duplicates" {
+            let root = args[1].clone()
+            let min_b: u64 = 1
+            let max_f: u64 = 8192
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--min-bytes" && i + 1 < args.len() {
+                    i += 1; min_b = std.num.parse_u64(args[i]) ?? 1
+                } else if args[i] == "--max-files" && i + 1 < args.len() {
+                    i += 1; max_f = std.num.parse_u64(args[i]) ?? 8192
+                }
+                i += 1
+            }
+            let rep = scan_duplicates_dir(root, min_b, max_f)
+            out_ln(std.json.encode<DuplicateReport>(rep))
+            return 0
+        }
+        if args.len() > 0 && args[0] == "game-hibernation" {
+            let min_days: u64 = 30
+            let min_mb: u64 = 512
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--min-days" && i + 1 < args.len() {
+                    i += 1; min_days = std.num.parse_u64(args[i]) ?? 30
+                } else if args[i] == "--min-mb" && i + 1 < args.len() {
+                    i += 1; min_mb = std.num.parse_u64(args[i]) ?? 512
+                }
+                i += 1
+            }
+            let sroot = read_disk_str(1024) { buf => WbDiskWin.steam_root(mut buf) }
+            let epic_dir = "C:\\ProgramData\\Epic\\EpicGamesLauncher\\Data\\Manifests"
+            let games = discover_game_hibernation(sroot, epic_dir, zrq_data_dir(), now_sec(), min_days, min_mb * 1048576)
+            out_ln(std.json.encode<Vec<GameHibernationCandidate>>(games))
+            return 0
+        }
+        if args.len() > 1 && args[0] == "plan-apply" {
+            let plan_path = args[1].clone()
+            let dry_run = true
+            let scope = ""
+            let qdir = ""
+            let mode = "quarantine"
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--apply" { dry_run = false }
+                else if args[i] == "--dry-run" { dry_run = true }
+                else if args[i] == "--scope" && i + 1 < args.len() { i += 1; scope = args[i].clone() }
+                else if args[i] == "--quarantine-dir" && i + 1 < args.len() { i += 1; qdir = args[i].clone() }
+                else if args[i] == "--mode" && i + 1 < args.len() { i += 1; mode = args[i].clone() }
+                i += 1
+            }
+            let raw = try { std.sys.Fs.read_text(plan_path)? } catch {
+                std.sys.IoError { .. } => { out_ln("{\"error\":\"cannot read plan\"}"); return 2 }
+                std.Malformed { .. } => { out_ln("{\"error\":\"malformed plan\"}"); return 2 }
+            }
+            let plan = try { std.json.decode<CleanupPlan>(wb_core.strip_bom(raw))? } catch {
+                std.json.Bad { .. } => { out_ln("{\"error\":\"invalid plan json\"}"); return 2 }
+            }
+            let now = now_sec()
+            let rep = if mode == "recycle" {
+                execute_plan_recycle_native(plan, dry_run, scope, now)
+            } else {
+                let qr = if qdir.is_empty() { "${wb_core.winblood_data_dir()}\\quarantine" } else { qdir.clone() }
+                let lp = "$qr\\ledger.json"
+                execute_cleanup_plan_quarantine(plan, dry_run, scope, qr, lp, now)
+            }
+            out_ln(std.json.encode<PlanExecutionReport>(rep))
+            return if rep.failed > 0 && rep.succeeded == 0 { 1 } else { 0 }
+        }
+        if args.len() > 2 && args[0] == "plan-undo" {
+            let lp = args[1].clone()
+            let tx_path = args[2].clone()
+            let raw = try { std.sys.Fs.read_text(tx_path)? } catch {
+                std.sys.IoError { .. } => { out_ln("{\"error\":\"cannot read tx\"}"); return 2 }
+                std.Malformed { .. } => { out_ln("{\"error\":\"malformed tx\"}"); return 2 }
+            }
+            let tx = try { std.json.decode<PlanExecutionReport>(wb_core.strip_bom(raw))? } catch {
+                std.json.Bad { .. } => { out_ln("{\"error\":\"invalid tx json\"}"); return 2 }
+            }
+            let (restored, failed) = undo_plan_execution(lp, tx)
+            out_ln("{\"restored\":$restored,\"failed\":$failed}")
+            return if failed > 0 { 1 } else { 0 }
+        }
+        if args.len() > 1 && args[0] == "app-storage" {
+            let app_name = args[1].clone()
+            let install_dir = if args.len() > 2 { args[2].clone() } else { "" }
+            let publisher = if args.len() > 3 { args[3].clone() } else { "" }
+            let rep = inspect_app_storage(app_name, install_dir, publisher)
+            out_ln(std.json.encode<AppStorageReport>(rep))
+            return 0
+        }
+
+        // GUI entry point (supports Treemap, --cleanup, and --app-storage)
         let preview: u8 = 0
         let init_dir = ""
-        for a in args {
+        let initial_tab: u8 = 0
+        let include_games = false
+        let app_storage_mode = false
+        let app_name = ""
+        let app_install = ""
+        let app_pub = ""
+
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i].clone()
             if a == "--preview" { preview = 1 }
-            else if !a.starts_with("-") && init_dir.is_empty() { init_dir = a.clone() }
+            else if a == "--cleanup" { initial_tab = 1 }
+            else if a == "--include-games" { include_games = true }
+            else if a == "--app-storage" {
+                app_storage_mode = true
+                initial_tab = 2
+                if i + 1 < args.len() { i += 1; app_name = args[i].clone() }
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") { i += 1; app_install = args[i].clone() }
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") { i += 1; app_pub = args[i].clone() }
+            } else if !a.starts_with("-") && init_dir.is_empty() {
+                init_dir = a
+            }
+            i += 1
         }
-        if init_dir.is_empty() { init_dir = "C:\\" }
+        if init_dir.is_empty() {
+            init_dir = if !app_install.is_empty() { app_install.clone() } else { "C:\\" }
+        }
+
         provide { wb_native.Appearance } { wb_native.apply_theme() }
-        let rc = WbDiskWin.ui_run(init_dir, preview)
-        while rc == 2 {
-            let files = temp_candidates()
-            let bytes: u64 = 0
-            for file in files { bytes += file.bytes }
-            rc = WbDiskWin.show_clean(files.len(), bytes)
+
+        if app_storage_mode && !app_name.is_empty() {
+            let srep = inspect_app_storage(app_name, app_install, app_pub)
+            let p = build_cleanup_plan(srep.locations.view_of(), app_install, true, now_sec())
+            let _ = WbDiskWin.set_app_storage_tsv(app_name, encode_plan_tsv(p))
+        }
+
+        let rc = WbDiskWin.ui_run_mode(init_dir, initial_tab, preview)
+        while rc == 2 || rc == 3 {
+            if rc == 3 { include_games = !include_games }
+            let cur = read_disk_str(4096) { buf => WbDiskWin.current_root(mut buf) }
+            let scan_root = if cur.is_empty() { init_dir.clone() } else { cur }
+            let plan = run_space_scan(scan_root, include_games, 14, 4096, 2048, true)
+            let _ = WbDiskWin.set_cleanup_tsv(encode_plan_tsv(plan), if include_games { 1 } else { 0 })
+            rc = WbDiskWin.ui_continue()
         }
         if rc == 0 { 0 } else { 1 }
     }
@@ -139,13 +656,4 @@ test "pure Blood 30-day quarantine cleaner protects fresh files, verifies SHA-25
         assert purge_expired_quarantine(lp, 100000 + (10 * 86400)) == 0
         assert purge_expired_quarantine(lp, 100000 + (31 * 86400)) == 1
     }
-}
-
-priv fn temp_candidates() -> Vec<CleanCandidate> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let cands: Vec<CleanCandidate> = []
-    let now = now_sec()
-    if std.sys.Env.var("TEMP") is .Some(td) {
-        scan_clean_dir(td, "User Temp (>24h)", now, 86400, mut cands)
-    }
-    cands
 }

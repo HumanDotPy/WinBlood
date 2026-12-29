@@ -1,4 +1,5 @@
-/// WinBlood Setup — Visual Desktop Component Picker, 15-Min Try Mode, Signed Manifest Verifier & Tests.
+/// WinBlood Setup & Settings — Visual Desktop Component Picker, Personalization,
+/// Installed Apps Inventory (Win32/MSI/MSIX), 15-Min Try Mode & Signed Manifest Verifier.
 namespace wb_setup
 
 extern service WbSetupWin {
@@ -9,10 +10,161 @@ extern service WbSetupWin {
     fn edit(family_idx: u8, legacy_idx: u8, mode: u8, swatches: [u8], custom_accent: u8, failed: u8) -> u64 = "wb_setup_edit"
     fn component(title: [u8], binary: [u8], summary: [u8], selected: u8) -> u8 = "wb_setup_component"
     fn ui_run(dist_dir: [u8], preview_mode: u8) -> i32 = "wb_setup_ui_run"
+    fn apps_fingerprint(mut out_buf: [u8]) -> i32 = "wb_setup_apps_fingerprint"
+    fn apps_scan_source_tsv(source_mask: u8, mut out_buf: [u8]) -> i32 = "wb_setup_apps_scan_source_tsv"
+    fn apps_set_ui_tsv(tsv: [u8], status: [u8]) -> i32 = "wb_setup_apps_set_ui_tsv"
+    fn apps_ui_run() -> i32 = "wb_setup_apps_ui_run"
+    fn apps_ui_continue() -> i32 = "wb_setup_apps_ui_continue"
+    fn apps_watch_idle_probe(duration_ms: u64, mut out_cpu_us: [u64], mut out_events: [u64]) -> i32 = "wb_setup_apps_watch_idle_probe"
 }
 
 priv fn out_ln(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+}
+
+priv fn now_unix_sec() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1000000000).to_u64() }
+}
+
+priv fn read_setup_str(cap: u64, f: (mut [u8]) -> i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for _ in 0..cap { b.push_byte(0) }
+    let n = f(mut b.slice_mut(0, cap))
+    if n <= 0 { return "" }
+    let len = n.to_u64()
+    let clamped = if len > cap { cap } else { len }
+    std.text.from_utf8_slice(b.view_of()[0..clamped]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn source_mask_for_name(src: str) -> u8 {
+    if src == "hklm64" { 1 }
+    else if src == "hklm32" { 2 }
+    else if src == "hkcu" { 4 }
+    else if src == "msix" { 8 }
+    else { 15 }
+}
+
+/// Computes which source bitmask (1=hklm64, 2=hklm32, 4=hkcu, 8=msix) changed between two 4-part fingerprints!
+pub fn diff_fingerprints(old_fp: str, new_fp: str) -> u8 {
+    if old_fp == new_fp { return 0 }
+    let op = old_fp.split("|")
+    let np = new_fp.split("|")
+    if op.len() != 4 || np.len() != 4 { return 15 }
+    let mask: u8 = 0
+    if op[0] != np[0] { mask |= 1 }
+    if op[1] != np[1] { mask |= 2 }
+    if op[2] != np[2] { mask |= 4 }
+    if op[3] != np[3] { mask |= 8 }
+    mask
+}
+
+/// Loads cached inventory near-instantly when fingerprint matches; refreshes ONLY changed registry sources!
+pub fn load_or_refresh_apps(
+    cache_path: str,
+    force_cold: bool
+) -> (AppInventoryCache, bool, u64) needs { WbSetupWin, std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let now = now_unix_sec()
+    let cur_fp = read_setup_str(256) { buf => WbSetupWin.apps_fingerprint(mut buf) }
+
+    if !force_cold {
+        if load_app_cache(cache_path) is .Some(cached) {
+            if !cached.apps.is_empty() && cached.fingerprint == cur_fp && !cur_fp.is_empty() {
+                let t1 = std.sys.Clock.now()
+                let ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
+                return (cached, true, ms)
+            }
+            if !cached.apps.is_empty() && !cur_fp.is_empty() {
+                let changed_mask = diff_fingerprints(cached.fingerprint, cur_fp)
+                if changed_mask > 0 && changed_mask < 15 {
+                    let cur = cached
+                    let masks: Vec<(u8, str)> = [(1, "hklm64"), (2, "hklm32"), (4, "hkcu"), (8, "msix")]
+                    for pair in masks {
+                        let (bit, name) = pair
+                        if (changed_mask & bit) != 0 {
+                            let tsv = read_setup_str(524288) { buf => WbSetupWin.apps_scan_source_tsv(bit, mut buf) }
+                            let fresh = parse_apps_tsv(tsv, now)
+                            let (next_c, _) = merge_incremental_source(cur, name, fresh.view_of(), cur_fp, now, 0)
+                            cur = next_c
+                        }
+                    }
+                    let _ = save_app_cache(cache_path, cur.clone())
+                    let t1 = std.sys.Clock.now()
+                    let ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
+                    return (cur, false, ms)
+                }
+            }
+        }
+    }
+
+    let tsv = read_setup_str(1048576) { buf => WbSetupWin.apps_scan_source_tsv(15, mut buf) }
+    let apps = parse_apps_tsv(tsv, now)
+    let inv = build_inventory_cache(apps.view_of(), cur_fp, now)
+    let _ = save_app_cache(cache_path, inv.clone())
+    let t1 = std.sys.Clock.now()
+    let ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
+    (inv, false, ms)
+}
+
+priv fn sanitize_cell(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+}
+
+priv fn encode_apps_ui_tsv(inv: AppInventoryCache) -> str {
+    let b = std.bytes.Bytes.with_capacity(inv.apps.len() * 200)
+    for a in inv.apps {
+        let ln = "${sanitize_cell(a.id)}\t${sanitize_cell(a.name)}\t${sanitize_cell(a.publisher)}\t${sanitize_cell(a.version)}\t${sanitize_cell(a.source_kind)}\t${sanitize_cell(a.registry_source)}\t${sanitize_cell(a.install_scope)}\t${sanitize_cell(a.install_location)}\t${sanitize_cell(a.install_date)}\t${a.estimated_size_kb}\t${sanitize_cell(a.icon_source)}\t${sanitize_cell(a.uninstall_cmd)}\t${sanitize_cell(a.modify_cmd)}\t${sanitize_cell(a.package_full_name)}\t${sanitize_cell(a.package_family)}\n"
+        b.push_str(ln)
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn run_installed_apps_ui() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    wb_native.apply_theme()
+    let cpath = default_app_cache_path()
+    let (inv, hit, ms) = load_or_refresh_apps(cpath, false)
+    let mode_lbl = if hit { "Cached" } else { "Scanned" }
+    let status = "${inv.total_count} apps (${inv.win32_count} Win32 · ${inv.msi_count} MSI · ${inv.msix_count} MSIX) · $mode_lbl in ${ms} ms · Live watcher active"
+    let _ = WbSetupWin.apps_set_ui_tsv(encode_apps_ui_tsv(inv.clone()), status)
+    let act = WbSetupWin.apps_ui_run()
+    while act == 2 || (act >= 11 && act <= 25) {
+        if act == 2 {
+            let (fresh_inv, _, rms) = load_or_refresh_apps(cpath, true)
+            inv = fresh_inv
+            let st = "${inv.total_count} apps (${inv.win32_count} Win32 · ${inv.msi_count} MSI · ${inv.msix_count} MSIX) · Refreshed in ${rms} ms · Live watcher active"
+            let _ = WbSetupWin.apps_set_ui_tsv(encode_apps_ui_tsv(inv.clone()), st)
+        } else {
+            let mask = (act - 10).to_u8()
+            let now = now_unix_sec()
+            let t0 = std.sys.Clock.now()
+            let fp = read_setup_str(256) { buf => WbSetupWin.apps_fingerprint(mut buf) }
+            let masks: Vec<(u8, str)> = [(1, "hklm64"), (2, "hklm32"), (4, "hkcu"), (8, "msix")]
+            let total_add: u64 = 0
+            let total_rem: u64 = 0
+            for pair in masks {
+                let (bit, sname) = pair
+                if (mask & bit) != 0 {
+                    let tsv = read_setup_str(524288) { buf => WbSetupWin.apps_scan_source_tsv(bit, mut buf) }
+                    let fresh = parse_apps_tsv(tsv, now)
+                    let (next_c, delta) = merge_incremental_source(inv, sname, fresh.view_of(), fp, now, 0)
+                    inv = next_c
+                    total_add += delta.added.len()
+                    total_rem += delta.removed.len()
+                }
+            }
+            let _ = save_app_cache(cpath, inv.clone())
+            let t1 = std.sys.Clock.now()
+            let dms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
+            let st = "${inv.total_count} apps · Event refresh (+$total_add / -$total_rem) in ${dms} ms · Live watcher active"
+            let _ = WbSetupWin.apps_set_ui_tsv(encode_apps_ui_tsv(inv.clone()), st)
+        }
+        act = WbSetupWin.apps_ui_continue()
+    }
+    if act == 3 {
+        return personalize()
+    }
+    0
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -20,6 +172,107 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     provide { WbSetupWin } {
         if args.len() > 0 && (args[0] == "--check-updates" || args[0] == "--scheduled") {
             return check_updates(args[0] == "--scheduled")
+        }
+        if args.len() > 0 && (args[0] == "--apps" || args[0] == "--settings") {
+            provide { wb_native.Appearance } { return run_installed_apps_ui() }
+        }
+        if args.len() > 0 && args[0] == "apps-list" {
+            let cpath = default_app_cache_path()
+            let cold = false
+            let query = ""
+            let kind = "all"
+            let sort_by = "name"
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--cold" { cold = true }
+                else if args[i] == "--cache" && i + 1 < args.len() { i += 1; cpath = args[i].clone() }
+                else if args[i] == "--query" && i + 1 < args.len() { i += 1; query = args[i].clone() }
+                else if args[i] == "--kind" && i + 1 < args.len() { i += 1; kind = args[i].clone() }
+                else if args[i] == "--sort" && i + 1 < args.len() { i += 1; sort_by = args[i].clone() }
+                i += 1
+            }
+            let (inv, _, _) = load_or_refresh_apps(cpath, cold)
+            if !query.is_empty() || kind != "all" || sort_by != "name" {
+                let filt = filter_apps(inv.apps.view_of(), query, kind, sort_by)
+                let out_inv = build_inventory_cache(filt.view_of(), inv.fingerprint, inv.updated_unix)
+                out_ln(std.json.encode<AppInventoryCache>(out_inv))
+            } else {
+                out_ln(std.json.encode<AppInventoryCache>(inv))
+            }
+            return 0
+        }
+        if args.len() > 0 && args[0] == "apps-refresh" {
+            let cpath = default_app_cache_path()
+            let src = "all"
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--cache" && i + 1 < args.len() { i += 1; cpath = args[i].clone() }
+                else if args[i] == "--source" && i + 1 < args.len() { i += 1; src = args[i].clone() }
+                i += 1
+            }
+            let t0 = std.sys.Clock.now()
+            let now = now_unix_sec()
+            let prev = load_app_cache(cpath) ?? AppInventoryCache {}
+            let fp = read_setup_str(256) { buf => WbSetupWin.apps_fingerprint(mut buf) }
+            let mask = source_mask_for_name(src)
+            let tsv = read_setup_str(1048576) { buf => WbSetupWin.apps_scan_source_tsv(mask, mut buf) }
+            let fresh = parse_apps_tsv(tsv, now)
+            let t1 = std.sys.Clock.now()
+            let ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
+            let (next_c, delta) = merge_incremental_source(prev, src, fresh.view_of(), fp, now, ms)
+            let _ = save_app_cache(cpath, next_c)
+            out_ln(std.json.encode<AppDeltaReport>(delta))
+            return 0
+        }
+        if args.len() > 1 && args[0] == "apps-uninstall-plan" {
+            let q = args[1].clone()
+            let cpath = default_app_cache_path()
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--cache" && i + 1 < args.len() { i += 1; cpath = args[i].clone() }
+                i += 1
+            }
+            let (inv, _, _) = load_or_refresh_apps(cpath, false)
+            let matches = filter_apps(inv.apps.view_of(), q, "all", "name")
+            if matches.is_empty() {
+                out_ln("{\"error\":\"no matching installed app\"}")
+                return 2
+            }
+            let plan = build_uninstall_plan(matches[0].clone())
+            out_ln(std.json.encode<UninstallPlan>(plan))
+            return 0
+        }
+        if args.len() > 1 && args[0] == "apps-storage" {
+            let q = args[1].clone()
+            let cpath = default_app_cache_path()
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--cache" && i + 1 < args.len() { i += 1; cpath = args[i].clone() }
+                i += 1
+            }
+            let (inv, _, _) = load_or_refresh_apps(cpath, false)
+            let matches = filter_apps(inv.apps.view_of(), q, "all", "name")
+            if matches.is_empty() {
+                out_ln("{\"error\":\"no matching installed app\"}")
+                return 2
+            }
+            let la = std.sys.Env.var("LOCALAPPDATA") ?? ""
+            let ra = std.sys.Env.var("APPDATA") ?? ""
+            let pd = std.sys.Env.var("ProgramData") ?? ""
+            let tgt = build_app_storage_target(matches[0].clone(), la, ra, pd)
+            out_ln(std.json.encode<AppStorageTarget>(tgt))
+            return 0
+        }
+        if args.len() > 0 && args[0] == "apps-watch-probe" {
+            let dur: u64 = 1500
+            if args.len() > 2 && args[1] == "--ms" {
+                dur = std.num.parse_u64(args[2]) ?? 1500
+            }
+            let cpu_us: Vec<u64> = [0]
+            let evs: Vec<u64> = [0]
+            let rc = WbSetupWin.apps_watch_idle_probe(dur, mut cpu_us.items.slice_mut(0, 1), mut evs.items.slice_mut(0, 1))
+            out_ln("{\"ok\":${rc == 0},\"duration_ms\":$dur,\"cpu_us\":${cpu_us[0]},\"events_mask\":${evs[0]}}")
+            return if rc == 0 { 0 } else { 1 }
         }
         if args.len() > 0 && args[0] == "catalog" {
             out_ln(std.json.encode<Vec<WbComponent>>(winblood_catalog()))
@@ -64,7 +317,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
 }
 
 test "wb_setup resolves transitive component dependencies and verifies SHA-256 staged manifest" {
-    // Selecting only wb_bar automatically pulls in wb_search and wb_files BEFORE wb_bar!
     let steps = resolve_install_order(["wb_bar"])
     assert steps.len() == 3
     assert steps[2].component_id == "wb_bar"
@@ -79,13 +331,12 @@ test "wb_setup resolves transitive component dependencies and verifies SHA-256 s
         let _ = try std.sys.write_text("/stage/manifest.txt", m)
         assert verify_staged_release_dir("/stage") is .Ok(rep) && rep.ok && rep.matched_files == 1
 
-        // Tampered file fails fail-closed!
         let _ = try std.sys.write_text("/stage/wb-files.exe", "tampered")
         assert verify_staged_release_dir("/stage") is .Ok(bad) && !bad.ok && bad.mismatches.len() == 1
     }
 }
 
-priv fn personalize() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.Env, std.sys.Fs } {
+priv fn personalize() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let path = wb_native.theme_path()
     let t = wb_core.load_theme(path)
     let families = wb_core.family_bases()
@@ -115,6 +366,7 @@ priv fn personalize() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.En
         let custom: u8 = if wb_core.accent_is_custom(t) { 1 } else { 0 }
         let action = WbSetupWin.edit(family_idx, legacy_idx, mode, swatches.view_of(), custom, failed)
         if action == 0 { return 0 }
+        if action == 27 { return run_installed_apps_ui() }
         if action == 1 {
             if wb_core.save_theme(path, t) { return 0 }
             failed = 1

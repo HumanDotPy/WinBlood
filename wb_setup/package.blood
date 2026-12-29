@@ -20,9 +20,9 @@ Package {
     ffi: Ffi {
         symbols: ["wb_setup_*"]
         windows: Link {
-            c_sources: ["c/setup_win32.c", "c/updates.c"]
+            c_sources: ["c/setup_win32.c", "c/updates.c", "c/apps_win32.c"]
             c_flags: ["-O3", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
-            libs: ["kernel32", "user32", "gdi32", "dwmapi", "shell32", "comdlg32", "winhttp", "advapi32"]
+            libs: ["kernel32", "user32", "gdi32", "dwmapi", "shell32", "comdlg32", "winhttp", "advapi32", "shlwapi"]
         }
     }
 }

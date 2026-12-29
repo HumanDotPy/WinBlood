@@ -479,6 +479,7 @@ uint64_t wb_setup_edit(uint8_t family_idx,uint8_t legacy_idx,uint8_t mode,const 
     editor_button(23,24,474,152,wb.hide?L"Auto-hide on":L"Auto-hide off");
     editor_button(24,184,474,152,wb.glass?L"Glass on":L"Glass off");
     editor_button(26,344,474,312,L"Windows color settings");
+    editor_button(27,24,552,180,L"Installed Apps");
     editor_button(2,344,552,152,L"Cancel");
     editor_button(1,504,552,152,L"Save");
     if(!IsWindowVisible(editor)) {
@@ -493,5 +494,6 @@ uint64_t wb_setup_edit(uint8_t family_idx,uint8_t legacy_idx,uint8_t mode,const 
         if(msg.message==WM_KEYDOWN&&msg.wParam==VK_RETURN) SendMessageW(editor,WM_COMMAND,GetDlgCtrlID(GetFocus()),0);
         else if(!IsDialogMessageW(editor,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     }
+    if(command==27 && editor) { DestroyWindow(editor); editor=NULL; }
     return command==2?0:command;
 }
