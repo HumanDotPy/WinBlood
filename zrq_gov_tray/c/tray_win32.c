@@ -96,7 +96,7 @@ static HICON g_default_app_icon = NULL;
 static IconSlot g_icon_cache[ICON_CACHE_CAP];
 static int g_pending_event = 0; // 1=report, 2=search, 3=flightlog, 4=mute, 5=exit, 6=show_tm
 static uint8_t g_muted = 0;
-static WCHAR g_menu_header[128] = L"Requiem Task Manager [HEALTHY]";
+static WCHAR g_menu_header[128] = L"Task Manager [HEALTHY]";
 
 // Lightweight Task Manager State (foreground-only refresh!)
 static int g_tm_visible = 0;
@@ -596,7 +596,7 @@ static const char* action_rc_text(int32_t rc) {
         case ZRQ_ACT_OK:             return "completed";
         case ZRQ_ACT_PROTECTED:      return "protected system process (cannot be ended)";
         case ZRQ_ACT_STALE_IDENTITY: return "process identity changed (stale PID rejected safely)";
-        case ZRQ_ACT_ACCESS_DENIED:  return "access denied (elevated or protected; Requiem Task Manager runs non-elevated)";
+        case ZRQ_ACT_ACCESS_DENIED:  return "access denied (elevated or protected; Task Manager runs non-elevated)";
         case ZRQ_ACT_EXITED:         return "process already exited";
         case ZRQ_ACT_NO_WINDOW:      return "no visible window to close gracefully (use Force End Process)";
         default:                     return "operation failed";
@@ -743,7 +743,7 @@ static void exec_process_action(HWND owner, int cmd) {
             }
             snprintf(g_status_msg, sizeof(g_status_msg), "End app %s: %u ended, %u access denied/protected, %u stale skipped", app_title, killed, denied, stale);
             if (killed == 0 && denied > 0) {
-                MessageBoxW(owner, L"Access denied: this application is protected or elevated.\nRequiem Task Manager runs non-elevated by default.", L"Cannot End App", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(owner, L"Access denied: this application is protected or elevated.\nTask Manager runs non-elevated by default.", L"Cannot End App", MB_OK | MB_ICONINFORMATION);
             }
             tm_sample_now();
             InvalidateRect(owner, NULL, FALSE);
@@ -767,7 +767,7 @@ static void exec_process_action(HWND owner, int cmd) {
                 snprintf(g_status_msg, sizeof(g_status_msg), "Cannot end %s (PID %u): protected or requires Administrator privileges", app_title, pid);
                 WCHAR wmsg[384], wapp[96];
                 MultiByteToWideChar(CP_UTF8, 0, app_title, -1, wapp, 95);
-                _snwprintf(wmsg, 383, L"Access denied: \"%ls\" (PID %u) is protected or requires Administrator privileges.\n\nRequiem Task Manager runs non-elevated by default.", wapp, pid);
+                _snwprintf(wmsg, 383, L"Access denied: \"%ls\" (PID %u) is protected or requires Administrator privileges.\n\nTask Manager runs non-elevated by default.", wapp, pid);
                 MessageBoxW(owner, wmsg, L"Permission Required", MB_OK | MB_ICONINFORMATION);
                 InvalidateRect(owner, NULL, FALSE);
                 return;
@@ -955,12 +955,16 @@ static void draw_txt(HDC hdc, HFONT f, COLORREF col, int x, int y, int w, int h,
 
 static void add_btn(HDC mem, int id, int x, int y, int w, int h, const char* label, COLORREF bg_col, COLORREF fg_col) {
     RECT r = { x, y, x + w, y + h };
-    HGDIOBJ ob=SelectObject(mem,GetStockObject(DC_BRUSH));
-    HGDIOBJ op=SelectObject(mem,GetStockObject(DC_PEN));
-    SetDCBrushColor(mem,bg_col);
-    SetDCPenColor(mem,bg_col==wb.selection?wb.accent:wb.border);
-    RoundRect(mem,r.left,r.top,r.right,r.bottom,sc(wb.radius),sc(wb.radius));
-    SelectObject(mem,ob); SelectObject(mem,op);
+    if(bg_col==wb.selection) {
+        wb_gloss_box(mem,&r,sc(wb.radius),wb.selection_hi,wb.selection,wb.accent);
+    } else {
+        HGDIOBJ ob=SelectObject(mem,GetStockObject(DC_BRUSH));
+        HGDIOBJ op=SelectObject(mem,GetStockObject(DC_PEN));
+        SetDCBrushColor(mem,bg_col);
+        SetDCPenColor(mem,wb.border);
+        RoundRect(mem,r.left,r.top,r.right,r.bottom,sc(wb.radius),sc(wb.radius));
+        SelectObject(mem,ob); SelectObject(mem,op);
+    }
     draw_txt(mem, g_f_bold, fg_col, x + sc(4), y, w - sc(8), h, label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (g_tb_btn_cnt < 16) {
         g_tb_btns[g_tb_btn_cnt].rc = r;
@@ -1090,7 +1094,7 @@ static void draw_metric_cell(HDC mem, const TmColSpec* col, int ry, int rh, cons
             } else {
                 uint64_t bps = is_group ? (g->net_tx_bps + g->net_rx_bps) : (p->net_tx_bps + p->net_rx_bps);
                 tm_fmt_bps_mbps(bps, buf, sizeof(buf));
-                c = bps >= (125000ULL) ? wb.accent : (bps > 0 ? wb.text : wb.muted);
+                c = bps >= (125000ULL) ? wb.accent_text : (bps > 0 ? wb.text : wb.muted);
             }
             break;
         }
@@ -1128,7 +1132,7 @@ static void draw_metric_cell(HDC mem, const TmColSpec* col, int ry, int rh, cons
                 } else {
                     snprintf(buf, sizeof(buf), "%u.%u%%", pm / 10, pm % 10);
                 }
-                c = pm >= 100 ? wb.accent : (pm > 0 ? wb.text : wb.muted);
+                c = pm >= 100 ? wb.accent_text : (pm > 0 ? wb.text : wb.muted);
             }
             break;
         }
@@ -1137,7 +1141,7 @@ static void draw_metric_cell(HDC mem, const TmColSpec* col, int ry, int rh, cons
             if (vb >= 1024ULL * 1024ULL) tm_fmt_bytes(vb, buf, sizeof(buf));
             else if (g_frame.gpu_pdh_state == ZRQ_GPU_STATE_WARMING) snprintf(buf, sizeof(buf), "...");
             else snprintf(buf, sizeof(buf), "-");
-            c = vb >= (256ULL * 1024 * 1024) ? wb.accent : (vb > 0 ? wb.text : wb.muted);
+            c = vb >= (256ULL * 1024 * 1024) ? wb.accent_text : (vb > 0 ? wb.text : wb.muted);
             break;
         }
         case TM_COL_THREADS:
@@ -1198,7 +1202,7 @@ static void paint_tm(HWND hwnd) {
             SetDCBrushColor(mem,wb.accent);
             FillRect(mem,&line,GetStockObject(DC_BRUSH));
         }
-        wb_symbol(mem,tm_icons,(RECT){tx,r.top,tx+sc(34),r.bottom},glyphs[i],i==g_tab?wb.accent:wb.muted);
+        wb_symbol(mem,tm_icons,(RECT){tx,r.top,tx+sc(34),r.bottom},glyphs[i],i==g_tab?wb.accent_text:wb.muted);
         draw_txt(mem,g_f_bold,i==g_tab?wb.text:wb.muted,tx+sc(35),r.top,tw-sc(35),sc(36),labels[i],DT_LEFT|DT_VCENTER|DT_SINGLELINE);
         tx+=tw+sc(4);
     }
@@ -1245,7 +1249,7 @@ static void paint_tm(HWND hwnd) {
         add_btn(mem, 102, bx, tb_y + sc(7), sc(78), sc(24), "Details", g_vm.view_mode == TM_VIEW_DETAILS ? wb.selection : wb.panel, wb.text); bx += sc(82);
         add_btn(mem, 103, bx, tb_y + sc(7), sc(64), sc(24), "Tree",    g_vm.view_mode == TM_VIEW_TREE    ? wb.selection : wb.panel, wb.text); bx += sc(74);
 
-        add_btn(mem, 104, bx, tb_y + sc(7), sc(108), sc(24), "Run new task", wb.selection, wb.accent); bx += sc(114);
+        add_btn(mem, 104, bx, tb_y + sc(7), sc(108), sc(24), "Run new task", wb.selection, wb.accent_text); bx += sc(114);
 
         // End task button reflects whether current selection is user-terminable!
         int can_end = 0;
@@ -1270,13 +1274,13 @@ static void paint_tm(HWND hwnd) {
             add_btn(mem, 109, bx, tb_y + sc(7), sc(76), sc(24), "ETW: Off", wb.panel, wb.muted);
         }
     } else if (g_tab == 2) {
-        add_btn(mem, 201, bx, tb_y + sc(7), sc(150), sc(24), "Open services.msc", wb.selection, wb.accent); bx += sc(156);
+        add_btn(mem, 201, bx, tb_y + sc(7), sc(150), sc(24), "Open services.msc", wb.selection, wb.accent_text); bx += sc(156);
         add_btn(mem, 203, bx, tb_y + sc(7), sc(84), sc(24), "Refresh", wb.panel, wb.text);
     } else if (g_tab == 3) {
-        add_btn(mem, 202, bx, tb_y + sc(7), sc(186), sc(24), "Open Startup Settings", wb.selection, wb.accent); bx += sc(192);
+        add_btn(mem, 202, bx, tb_y + sc(7), sc(186), sc(24), "Open Startup Settings", wb.selection, wb.accent_text); bx += sc(192);
         add_btn(mem, 203, bx, tb_y + sc(7), sc(84), sc(24), "Refresh", wb.panel, wb.text);
     } else if (g_tab == 4) {
-        add_btn(mem, 204, bx, tb_y + sc(7), sc(154), sc(24), "Open JSONL Log", wb.selection, wb.accent);
+        add_btn(mem, 204, bx, tb_y + sc(7), sc(154), sc(24), "Open JSONL Log", wb.selection, wb.accent_text);
     } else if (g_tab == 1) {
         add_btn(mem, 107, bx, tb_y + sc(7), sc(68), sc(24), g_tm_paused ? "Resume" : "Pause", wb.panel, wb.text); bx += sc(74);
         draw_txt(mem, g_f_small, wb.muted, bx + sc(8), tb_y, W - bx - sc(24), tb_h,
@@ -1319,17 +1323,17 @@ static void paint_tm(HWND hwnd) {
                     snprintf(nl, sizeof(nl), "%s (%d)%s", cs->label, g_vm.row_count,
                         is_sort ? (g_vm.sort_desc ? " v" : " ^") : "");
                 }
-                draw_txt(mem, g_f_bold, is_sort ? wb.accent : wb.text,
+                draw_txt(mem, g_f_bold, is_sort ? wb.accent_text : wb.text,
                     cs->x + sc(4), g_hdr_top, cs->w - sc(8), g_hdr_h, nl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             } else {
                 // Line 1: Bold System Total % (ALWAYS visible without horizontal scrolling!)
                 if (cs->total_str[0]) {
                     COLORREF tc = wb.text;
-                    if (cs->col_id == TM_COL_CPU) tc = metric_heat_color(g_frame.cpu_total_permille, wb.accent);
+                    if (cs->col_id == TM_COL_CPU) tc = metric_heat_color(g_frame.cpu_total_permille, wb.accent_text);
                     else if (cs->col_id == TM_COL_MEM) tc = wb.ok;
-                    else if (cs->col_id == TM_COL_GPU) tc = wb.accent;
+                    else if (cs->col_id == TM_COL_GPU) tc = wb.accent_text;
                     else if (cs->col_id == TM_COL_DISK) tc = wb.warn;
-                    else if (cs->col_id == TM_COL_NET) tc = wb.accent;
+                    else if (cs->col_id == TM_COL_NET) tc = wb.accent_text;
                     draw_txt(mem, g_f_tot, tc, cs->x, g_hdr_top + sc(2), cs->w - sc(4), sc(22), cs->total_str, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
                 // Line 2: Column Name + Sort Indicator (explicitly shows n/a or ... on missing GPU!)
@@ -1342,8 +1346,8 @@ static void paint_tm(HWND hwnd) {
                 } else {
                     snprintf(cl, sizeof(cl), "%s", cs->label);
                 }
-                draw_txt(mem, g_f_small, is_sort ? wb.accent : wb.muted,
-                    cs->x, g_hdr_top + sc(23), cs->w - sc(4), sc(18), cl, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                draw_txt(mem, g_f_small, is_sort ? wb.accent_text : wb.muted,
+                    cs->x, g_hdr_top + sc(23), cs->w - sc(4), sc(18), cl, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
         }
 
@@ -1362,7 +1366,7 @@ static void paint_tm(HWND hwnd) {
 
             if (row->kind == TM_ROW_SECTION) {
                 HBRUSH sb = CreateSolidBrush(wb.surface); FillRect(mem, &rrc, sb); DeleteObject(sb);
-                draw_txt(mem, g_f_bold, wb.accent, g_vm.cols[0].x + sc(4), ry, W - sc(32), g_row_h, row->section_label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                draw_txt(mem, g_f_bold, wb.accent_text, g_vm.cols[0].x + sc(4), ry, W - sc(32), g_row_h, row->section_label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 continue;
             }
 
@@ -1439,9 +1443,9 @@ static void paint_tm(HWND hwnd) {
         snprintf(c_hdr, sizeof(c_hdr), "CPU: %u.%u%% (%u logical cores)", g_frame.cpu_total_permille / 10, g_frame.cpu_total_permille % 10, g_frame.core_count);
         snprintf(c_cur, sizeof(c_cur), "Now: %u.%u%%", g_frame.cpu_total_permille / 10, g_frame.cpu_total_permille % 10);
         if(!g_frame.core_count) { strcpy(c_hdr,"CPU unavailable");strcpy(c_cur,"n/a"); }
-        draw_txt(mem, g_f_hdr, wb.accent, lx + sc(12), body_top + sc(8), col_w - sc(24), sc(22), c_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_txt(mem, g_f_hdr, wb.accent_text, lx + sc(12), body_top + sc(8), col_w - sc(24), sc(22), c_hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT sp1 = { lx + sc(12), body_top + sc(34), lx + col_w - sc(12), body_top + sc(114) };
-        draw_sparkline_axes(mem, sp1, g_hist_cpu, 1000, wb.accent, "100%", c_cur);
+        draw_sparkline_axes(mem, sp1, g_hist_cpu, 1000, wb.accent_text, "100%", c_cur);
 
         uint32_t nc = g_frame.core_count > 16 ? 16 : g_frame.core_count;
         for (uint32_t c = 0; c < nc; ++c) {
@@ -1526,9 +1530,9 @@ static void paint_tm(HWND hwnd) {
         char g_cur[40];
         if (g_frame.gpu_pdh_state == ZRQ_GPU_STATE_OK) snprintf(g_cur, sizeof(g_cur), "WDDM: %u.%u%%", g_frame.gpu_wddm_permille / 10, g_frame.gpu_wddm_permille % 10);
         else snprintf(g_cur, sizeof(g_cur), "NVML: %llu%%", (unsigned long long)g_frame.sys.gpu_util_pct);
-        draw_txt(mem, g_f_hdr, wb.accent, rx + sc(12), r2y + sc(8), col_w - sc(24), sc(22), "GPUs (WDDM Engines + NVML Board) & Network", DT_LEFT | DT_SINGLELINE);
+        draw_txt(mem, g_f_hdr, wb.accent_text, rx + sc(12), r2y + sc(8), col_w - sc(24), sc(22), "GPUs (WDDM Engines + NVML Board) & Network", DT_LEFT | DT_SINGLELINE);
         RECT sp4 = { rx + sc(12), r2y + sc(32), rx + col_w - sc(12), r2y + sc(96) };
-        draw_sparkline_axes(mem, sp4, g_hist_gpu, 1000, wb.accent, "100%", g_cur);
+        draw_sparkline_axes(mem, sp4, g_hist_gpu, 1000, wb.accent_text, "100%", g_cur);
 
         int gy = r2y + sc(102);
         for (uint32_t g = 0; g < g_frame.gpu_adapter_count && gy + sc(38) < r2y + r2h - sc(46); ++g) {
@@ -1551,7 +1555,7 @@ static void paint_tm(HWND hwnd) {
                 (unsigned long long)g_frame.sys.gpu_util_pct, (unsigned long long)g_frame.sys.gpu_vram_used_mb,
                 (unsigned long long)g_frame.sys.gpu_vram_total_mb, (unsigned long long)g_frame.sys.gpu_temp_c,
                 (unsigned long long)(g_frame.sys.gpu_power_mw / 1000ULL));
-            draw_txt(mem, g_f_small, wb.accent, rx + sc(12), gy, col_w - sc(24), sc(18), nv, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_small, wb.accent_text, rx + sc(12), gy, col_w - sc(24), sc(18), nv, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             gy += sc(20);
         }
         char rx_s[24], tx_s[24], etx_s[24], erx_s[24], elo_s[24], nl[260], nl2[240];
@@ -1566,22 +1570,43 @@ static void paint_tm(HWND hwnd) {
         if(!(g_frame.etw_providers&2)) strcpy(nl2,"ETW network unavailable");
         else snprintf(nl2, sizeof(nl2), "ETW Net: Ext TX %s · RX %s | Loopback %s | %llu ev/s · Lost %llu",
             etx_s, erx_s, elo_s, (unsigned long long)g_frame.etw_events_ps, (unsigned long long)g_frame.etw_events_lost);
-        draw_txt(mem, g_f_small, wb.accent, rx + sc(12), r2y + r2h - sc(38), col_w - sc(24), sc(18), nl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_txt(mem, g_f_small, wb.accent_text, rx + sc(12), r2y + r2h - sc(38), col_w - sc(24), sc(18), nl, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         draw_txt(mem, g_f_small, wb.muted, rx + sc(12), r2y + r2h - sc(20), col_w - sc(24), sc(18), nl2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else if (g_tab == 2 || g_tab == 3) {
         // SERVICES / STARTUP READ-ONLY INVENTORY (with clear native control handoff!)
+        // Every column owns a bounded RECT so long names ellipsize instead of
+        // spilling into the next field or relying on font-dependent spaces.
         const InvRow* arr = (g_tab == 2) ? g_svc_rows : g_start_rows;
         int total = (g_tab == 2) ? g_svc_cnt : g_start_cnt;
         char flo[128]; lower_str(g_vm.filter, flo, sizeof(flo));
         RECT hdr_rc = { sc(8), body_top, W - sc(8), body_top + sc(28) };
         FillRect(mem, &hdr_rc, g_br_card);
-        if(g_tab==2) draw_txt(mem,g_f_bold,wb.text,sc(14),body_top,W-sc(28),sc(28),
-            "Service Name                  State      Start     PID     Display Name (Read-Only — use services.msc to modify)",
-            DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-        else {
-            draw_txt(mem,g_f_bold,wb.text,sc(14),body_top,sc(218),sc(28),"Startup entry",DT_VCENTER|DT_SINGLELINE);
-            draw_txt(mem,g_f_bold,wb.text,sc(240),body_top,sc(142),sc(28),"Source",DT_VCENTER|DT_SINGLELINE);
-            draw_txt(mem,g_f_bold,wb.text,sc(390),body_top,W-sc(408),sc(28),"Command, folder or service status (read-only)",DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        int margin = sc(14), gap = sc(12);
+        int x0 = margin, w0, x1, w1, x2 = 0, w2 = 0, x3 = 0, w3 = 0, x4 = 0, w4 = 0;
+        if (g_tab == 2) {
+            int state_w = sc(86), start_w = sc(78), pid_w = sc(60);
+            int flex = W - margin * 2 - gap * 4 - state_w - start_w - pid_w;
+            if (flex < sc(300)) flex = sc(300);
+            w0 = flex * 46 / 100;
+            w1 = state_w;
+            x1 = x0 + w0 + gap;
+            x2 = x1 + w1 + gap; w2 = start_w;
+            x3 = x2 + w2 + gap; w3 = pid_w;
+            x4 = x3 + w3 + gap; w4 = W - margin - x4;
+            if (w4 < sc(120)) w4 = sc(120);
+            draw_txt(mem, g_f_bold, wb.text, x0, body_top, w0, sc(28), "Service name", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_bold, wb.text, x1, body_top, w1, sc(28), "State", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_bold, wb.text, x2, body_top, w2, sc(28), "Start", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_bold, wb.text, x3, body_top, w3, sc(28), "PID", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_bold, wb.text, x4, body_top, w4, sc(28), "Display name (read-only)", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else {
+            w0 = sc(248); w1 = sc(128);
+            x1 = x0 + w0 + gap;
+            x2 = x1 + w1 + gap; w2 = W - margin - x2;
+            if (w2 < sc(180)) w2 = sc(180);
+            draw_txt(mem, g_f_bold, wb.text, x0, body_top, w0, sc(28), "Startup entry", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_bold, wb.text, x1, body_top, w1, sc(28), "Source", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_txt(mem, g_f_bold, wb.text, x2, body_top, w2, sc(28), "Command, folder or service status (read-only)", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         int y = body_top + sc(30), rh = sc(24), skipped = 0;
         int count=0;
@@ -1591,17 +1616,18 @@ static void paint_tm(HWND hwnd) {
         for (int i = 0; i < total && y + rh < body_bot; ++i) {
             if (flo[0] && !ci_contains(arr[i].col0, flo) && !ci_contains(arr[i].col1, flo) && !ci_contains(arr[i].col4, flo)) continue;
             if (skipped < g_inv_scroll) { skipped++; continue; }
-            char line[360];
-            if (g_tab == 2) snprintf(line, sizeof(line), "%-28.28s  %-9s  %-8s  %-6s  %s", arr[i].col0, arr[i].col2, arr[i].col3, arr[i].col4, arr[i].col1);
-            else {
-                draw_txt(mem,g_f_ui,wb.text,sc(14),y,sc(218),rh,arr[i].col0,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-                draw_txt(mem,g_f_ui,wb.accent,sc(240),y,sc(142),rh,arr[i].col1,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-                draw_txt(mem,g_f_ui,wb.muted,sc(390),y,W-sc(408),rh,arr[i].col4,DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-                y+=rh;
-                continue;
+            if (g_tab == 2) {
+                int running = strcmp(arr[i].col2, "Running") == 0;
+                draw_txt(mem, g_f_ui, wb.text, x0, y, w0, rh, arr[i].col0, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_txt(mem, g_f_ui, running ? wb.ok : wb.muted, x1, y, w1, rh, arr[i].col2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_txt(mem, g_f_ui, wb.muted, x2, y, w2, rh, arr[i].col3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_txt(mem, g_f_ui, wb.muted, x3, y, w3, rh, arr[i].col4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_txt(mem, g_f_ui, wb.text, x4, y, w4, rh, arr[i].col1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            } else {
+                draw_txt(mem, g_f_ui, wb.text, x0, y, w0, rh, arr[i].col0, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_txt(mem, g_f_ui, wb.accent_text, x1, y, w1, rh, arr[i].col1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                draw_txt(mem, g_f_ui, wb.muted, x2, y, w2, rh, arr[i].col4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            COLORREF col = (g_tab == 2 && strcmp(arr[i].col2, "Running") == 0) ? wb.ok : wb.text;
-            draw_txt(mem, g_f_ui, col, sc(14), y, W - sc(28), rh, line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += rh;
         }
     } else if (g_tab == 4) {
@@ -1742,7 +1768,7 @@ static void paint_tm(HWND hwnd) {
         snprintf(status_line,sizeof(status_line),"%d processes    ·    Disk and network tracking active    ·    %s",
             g_proc_cnt,g_tab==0?"Right-click a process for actions":"Press 1–5 to switch views");
     diagnostic_toggle=(RECT){W-sc(162),H-sc(34),W-sc(14),H-sc(6)};
-    draw_txt(mem,g_f_bold,wb.accent,diagnostic_toggle.left,diagnostic_toggle.top,sc(142),sc(28),
+    draw_txt(mem,g_f_bold,wb.accent_text,diagnostic_toggle.left,diagnostic_toggle.top,sc(142),sc(28),
         show_diagnostics?"Hide diagnostics":"Diagnostics",DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
     draw_txt(mem, g_f_small, g_frame.etw_events_lost > 0 ? wb.error : wb.muted,
         sc(18), H-sc(30), W-sc(192), sc(20), status_line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2081,13 +2107,13 @@ static void show_context_menu(HWND hwnd) {
     if (!hm) return;
     AppendMenuW(hm, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_HEADER, g_menu_header);
     AppendMenuW(hm, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hm, MF_STRING, IDM_OPEN_TM,     L"Open Requiem Task Manager");
+    AppendMenuW(hm, MF_STRING, IDM_OPEN_TM,     L"Open Task Manager");
     AppendMenuW(hm, MF_STRING, IDM_OPEN_SEARCH, L"Open Instant Search (Ctrl+Alt+Space)");
     AppendMenuW(hm, MF_STRING, IDM_SHOW_REPORT, L"Show Live Health Summary");
     AppendMenuW(hm, MF_STRING, IDM_OPEN_LOG,    L"Open Flight Recorder Log");
     AppendMenuW(hm, MF_STRING | (g_muted ? MF_CHECKED : 0), IDM_TOGGLE_MUTE, L"Mute Alerts (1 Hour)");
     AppendMenuW(hm, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(hm, MF_STRING, IDM_EXIT,        L"Exit Requiem Task Manager");
+    AppendMenuW(hm, MF_STRING, IDM_EXIT,        L"Exit Task Manager");
 
     POINT pt; GetCursorPos(&pt); SetForegroundWindow(hwnd);
     UINT cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
@@ -2157,7 +2183,7 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
     WNDCLASSEXW wc; memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc); wc.lpfnWndProc = tray_wnd_proc; wc.hInstance = hinst; wc.lpszClassName = ZRQ_TRAY_CLASS;
     RegisterClassExW(&wc);
-    g_tray_hwnd = CreateWindowExW(0, ZRQ_TRAY_CLASS, L"Requiem Task Manager", 0, 0, 0, 0, 0, NULL, NULL, hinst, NULL);
+    g_tray_hwnd = CreateWindowExW(0, ZRQ_TRAY_CLASS, L"Task Manager", 0, 0, 0, 0, 0, NULL, NULL, hinst, NULL);
     if (!g_tray_hwnd) return -2;
 
     if (g_has_tray) {
@@ -2168,7 +2194,7 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
         g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = g_tray_hwnd; g_nid.uID = 1;
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; g_nid.uCallbackMessage = WM_TRAY_ICON;
         g_nid.hIcon = g_icons[0];
-        wcsncpy(g_nid.szTip, L"Requiem Task Manager", 127);
+        wcsncpy(g_nid.szTip, L"Task Manager", 127);
         taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
         Shell_NotifyIconW(NIM_ADD, &g_nid);
     }
@@ -2181,7 +2207,7 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
     RegisterClassExW(&twc);
 
     g_tm_hwnd = CreateWindowExW(
-        0, ZRQ_TM_CLASS, L"Requiem Task Manager",
+        0, ZRQ_TM_CLASS, L"Task Manager",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 700,
         NULL, NULL, hinst, NULL
     );
@@ -2303,7 +2329,7 @@ int32_t zrq_tray_poll_event(uint32_t wait_ms) {
 }
 
 void zrq_tray_show_box(const char* title, size_t tlen, const char* body, size_t blen) {
-    WCHAR wt[128] = L"Requiem Task Manager", wb[2048] = L"";
+    WCHAR wt[128] = L"Task Manager", wb[2048] = L"";
     if (title && tlen > 0) { int n = MultiByteToWideChar(CP_UTF8, 0, title, (int)tlen, wt, 127); wt[n > 0 ? n : 0] = L'\0'; }
     if (body && blen > 0) { int n = MultiByteToWideChar(CP_UTF8, 0, body, (int)blen, wb, 2047); wb[n > 0 ? n : 0] = L'\0'; }
     MessageBoxW(NULL, wb, wt, MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);

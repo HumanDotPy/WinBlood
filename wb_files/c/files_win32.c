@@ -409,6 +409,7 @@ typedef struct {
     char     ext[24];
     uint8_t  is_dir;
     uint8_t  is_hidden;
+    uint8_t  special;       // 0=ordinary, 1 Desktop, 2 Downloads, 3 Documents, 4 Pictures, 5 Music, 6 Videos
     uint64_t size_bytes;
     uint64_t mtime_unix;
 } FmRow;
@@ -464,6 +465,8 @@ static FmHit  g_nav_hits[32];              static int g_nav_hit_cnt = 0;
 static char   g_nav_paths[32][512];
 static char   g_nav_labels[32][64];
 static WCHAR nav_icon[32];
+static uint8_t nav_special[32];
+static char   g_special_paths[7][512];
 static int    g_nav_total = 0;
 static RECT   g_rc_up, g_rc_newdir, g_rc_term, disk_rc, g_rc_list_area;
 
@@ -625,6 +628,12 @@ static void fm_load_dir(const char* input) {
             if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, r->name, sizeof(r->name) - 1, NULL, NULL) <= 0) continue;
             r->is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
             r->is_hidden = (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ? 1 : 0;
+            r->special = 0;
+            if(r->is_dir) {
+                char full[4096]; size_t dl=strlen(dir);
+                snprintf(full,sizeof(full),"%s%s%s",dir,(dl&&dir[dl-1]=='\\')?"":"\\",r->name);
+                for(int k=1;k<=6;k++) if(g_special_paths[k][0]&&_stricmp(full,g_special_paths[k])==0){ r->special=(uint8_t)k; break; }
+            }
             r->size_bytes = r->is_dir ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
             r->mtime_unix = ft_to_unix(&fd.ftLastWriteTime);
             const char* dot = r->is_dir ? NULL : strrchr(r->name, '.');
@@ -653,6 +662,8 @@ static void fm_load_dir(const char* input) {
 #include "files_transfer.h"
 static void fm_init_nav(void) {
     g_nav_total = 0;
+    memset(nav_special,0,sizeof(nav_special));
+    memset(g_special_paths,0,sizeof(g_special_paths));
     const KNOWNFOLDERID *ids[]={&FOLDERID_Profile,&FOLDERID_Desktop,&FOLDERID_Downloads,
         &FOLDERID_Documents,&FOLDERID_Pictures,&FOLDERID_Music,&FOLDERID_Videos,&FOLDERID_OneDrive};
     const WCHAR symbols[]={0xe80f,0xe7f4,0xe896,0xe8a5,0xe91b,0xe8d6,0xe714,0xe753};
@@ -662,6 +673,7 @@ static void fm_init_nav(void) {
         if(SUCCEEDED(SHGetKnownFolderPath(ids[i],0,NULL,&path)) &&
            WideCharToMultiByte(CP_UTF8,0,path,-1,g_nav_paths[g_nav_total],512,NULL,NULL)) {
             nav_icon[g_nav_total]=symbols[i];
+            if(i>=1&&i<=6){ nav_special[g_nav_total]=(uint8_t)i; snprintf(g_special_paths[i],sizeof(g_special_paths[i]),"%s",g_nav_paths[g_nav_total]); }
             strcpy(g_nav_labels[g_nav_total++],labels[i]);
         }
         CoTaskMemFree(path);
@@ -685,6 +697,46 @@ static void fm_draw_box(HDC m, RECT r, int rad, COLORREF f, COLORREF b) {
     if(!wb.radius) rad=0;
     RoundRect(m, r.left, r.top, r.right, r.bottom, rad, rad);
     SelectObject(m, ob); SelectObject(m, op); DeleteObject(br); DeleteObject(pn);
+}
+
+static COLORREF fm_special_color(uint8_t kind) {
+    if(wb.dark) {
+        switch(kind) {
+            case 2: return RGB(69,184,166);   // Downloads: teal
+            case 1: return RGB(85,183,200);   // Desktop: cyan
+            case 3: return RGB(154,174,201);  // Documents: slate
+            case 4: return RGB(111,159,232);  // Pictures: blue
+            case 5: return RGB(224,124,109);  // Music: coral
+            case 6: return RGB(157,134,222);  // Videos: violet
+        }
+    } else {
+        switch(kind) {
+            case 2: return RGB(12,124,117);
+            case 1: return RGB(11,115,135);
+            case 3: return RGB(82,103,128);
+            case 4: return RGB(46,99,184);
+            case 5: return RGB(179,74,60);
+            case 6: return RGB(104,70,165);
+        }
+    }
+    return wb.muted;
+}
+// Restrained semantic outline icons for the six special folders. Ordinary
+// folders keep the stock Windows icon; only the outline carries colour.
+static void fm_draw_special_folder(HDC m, RECT box, uint8_t kind) {
+    if(kind<1||kind>6) return;
+    int w=box.right-box.left, h=box.bottom-box.top;
+    if(w<8||h<8) return;
+    int l=box.left+w/16, t=box.top+h/8, r=box.right-w/16, b=box.bottom-h/8;
+    POINT p[7]={
+        {l,t+h*2/16},{l+w*5/16,t+h*2/16},{l+w*7/16,t+h*4/16},{r,t+h*4/16},
+        {r,b},{l,b},{l,t+h*2/16}
+    };
+    int pw=fsc(1); if(pw<1) pw=1;
+    HPEN pen=CreatePen(PS_SOLID,pw,fm_special_color(kind));
+    HGDIOBJ op=SelectObject(m,pen),ob=SelectObject(m,GetStockObject(NULL_BRUSH));
+    Polyline(m,p,7);
+    SelectObject(m,ob); SelectObject(m,op); DeleteObject(pen);
 }
 
 static void fm_fmt_sz(uint64_t b, char* out, size_t cap) {
@@ -738,7 +790,7 @@ static void fm_paint(HWND hwnd) {
     if (g_tab_cnt < MAX_FM_TABS) {
         RECT nr = { tx, fsc(6), tx + fsc(28), fsc(32) };
         fm_draw_box(mem, nr, fsc(6), wb.panel, wb.border);
-        SelectObject(mem, g_fm_fb); SetTextColor(mem, wb.accent);
+        SelectObject(mem, g_fm_fb); SetTextColor(mem, wb.accent_text);
         DrawTextW(mem, L"+", -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         g_tab_hits[g_tab_hit_cnt++] = (FmHit){ nr, 100 };
     }
@@ -768,7 +820,7 @@ static void fm_paint(HWND hwnd) {
     for(int k=0;k<4;k++) {
         RECT r=actions[k];
         if(k==2&&g_show_hidden) fm_draw_box(mem,r,fsc(6),wb.selection,wb.accent);
-        wb_symbol(mem,icons,(RECT){r.left,r.top,r.left+fsc(34),r.bottom},glyphs[k],k==0?wb.accent:wb.text);
+        wb_symbol(mem,icons,(RECT){r.left,r.top,r.left+fsc(34),r.bottom},glyphs[k],k==0?wb.accent_text:wb.text);
         r.left+=fsc(36);
         DrawTextW(mem,labels[k],-1,&r,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
     }
@@ -785,7 +837,12 @@ static void fm_paint(HWND hwnd) {
         int act = (_stricmp(g_nav_paths[i], g_tabs[g_tab_cur].path) == 0);
         if (act) fm_draw_box(mem, nr, fsc(5), wb.selection, wb.accent);
         WCHAR wl[64]; MultiByteToWideChar(CP_UTF8, 0, g_nav_labels[i], -1, wl, 63);
-        wb_symbol(mem,icons,(RECT){nr.left,nr.top,nr.left+fsc(34),nr.bottom},nav_icon[i],act?wb.accent:wb.muted);
+        if(nav_special[i]) {
+            RECT ib={nr.left+fsc(9),nr.top+(fsc(32)-fsc(16))/2,nr.left+fsc(25),nr.top+(fsc(32)+fsc(16))/2};
+            fm_draw_special_folder(mem,ib,nav_special[i]);
+        } else {
+            wb_symbol(mem,icons,(RECT){nr.left,nr.top,nr.left+fsc(34),nr.bottom},nav_icon[i],act?wb.accent_text:wb.muted);
+        }
         RECT tr = { nr.left + fsc(38), nr.top, nr.right - fsc(6), nr.bottom };
         SelectObject(mem, g_fm_fn); SetTextColor(mem, act ? wb.text : wb.muted);
         DrawTextW(mem, wl, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -812,7 +869,7 @@ static void fm_paint(HWND hwnd) {
         InflateRect(&r,-fsc(9),0);
         WCHAR label[32];
         swprintf(label,32,L"%ls%ls",columns[i],i!=g_sort_col?L"":g_sort_desc?L"  ↓":L"  ↑");
-        SetTextColor(mem,i==g_sort_col?wb.accent:wb.muted);
+        SetTextColor(mem,i==g_sort_col?wb.accent_text:wb.muted);
         DrawTextW(mem,label,-1,&r,(i==1?DT_RIGHT:DT_LEFT)|DT_VCENTER|DT_SINGLELINE);
     }
 
@@ -836,7 +893,9 @@ static void fm_paint(HWND hwnd) {
             HBRUSH ab = CreateSolidBrush(wb.bg); FillRect(mem, &rr, ab); DeleteObject(ab);
         }
         int icon=fsc(16);
-        DrawIconEx(mem,lx0+fsc(8),y+(rh-icon)/2,r->is_dir?folder_icon:file_icon,icon,icon,0,NULL,DI_NORMAL);
+        RECT icon_box={lx0+fsc(8),y+(rh-icon)/2,lx0+fsc(8)+icon,y+(rh-icon)/2+icon};
+        if(r->special) fm_draw_special_folder(mem,icon_box,r->special);
+        else DrawIconEx(mem,icon_box.left,icon_box.top,r->is_dir?folder_icon:file_icon,icon,icon,0,NULL,DI_NORMAL);
         WCHAR wd[280]={0}; MultiByteToWideChar(CP_UTF8,0,r->name,-1,wd,280);
         RECT cn = { lx0 + fsc(32), y, name_end-fsc(8), y + rh };
         SelectObject(mem,g_fm_fn);
@@ -1070,7 +1129,7 @@ static void fm_disk_usage(HWND hwnd) {
     // Double the trailing backslash before the closing quote for drive roots.
     swprintf(args,1030,L"\"%ls%ls\"",path,path[wcslen(path)-1]==L'\\'?L"\\":L"");
     if((INT_PTR)ShellExecuteW(hwnd,L"open",exe,args,NULL,SW_SHOWNORMAL)<=32)
-        MessageBoxW(hwnd,L"Could not launch WinBlood Disk.",L"WinBlood Files",MB_ICONWARNING);
+        MessageBoxW(hwnd,L"Could not launch Disk.",L"Files",MB_ICONWARNING);
 }
 
 static DWORD WINAPI archive_folder(void *unused) {
@@ -1153,7 +1212,7 @@ static LRESULT CALLBACK fm_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const char *ext=g_rows[g_vis[g_tabs[g_tab_cur].sel_idx]].ext;
                     const char *formats[]={"png","jpg","jpeg","bmp","gif","tiff","tif"};
                     for(int j=0;j<ARRAYSIZE(formats);j++) if(!_stricmp(ext,formats[j]))
-                        AppendMenuW(menu,MF_STRING,11,L"Open in WinBlood Photos");
+                        AppendMenuW(menu,MF_STRING,11,L"Open in Photos");
                 }
                 AppendMenuW(menu,MF_STRING,5,L"Rename\tF2");
             }
@@ -1367,7 +1426,7 @@ int32_t wb_files_ui_run(const uint8_t* init_u8, size_t ilen, uint8_t preview_mod
     wb_class_icons(&wc);
     RegisterClassExW(&wc);
 
-    g_fm_hwnd = CreateWindowExW(0, L"WinBloodFilesClass", L"WinBlood Files",
+    g_fm_hwnd = CreateWindowExW(0, L"WinBloodFilesClass", L"Files",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 720, NULL, NULL, hi, NULL);
     if (!g_fm_hwnd) return -1;
     g_fm_dpi=wb_fit_dpi(g_fm_hwnd,GetDpiForWindow(g_fm_hwnd),900,460,720);

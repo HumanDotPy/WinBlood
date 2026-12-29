@@ -73,7 +73,7 @@ pub fn severity_code(rep: zrq_gov.Report) -> u8 {
 pub fn build_header(rep: zrq_gov.Report) -> str {
     let s = rep.snapshot
     let cpct = zrq_gov.pct_of(s.commit_used_mb, s.commit_limit_mb)
-    "Requiem Task Manager [${rep.status}] · Commit $cpct% · GPU ${s.gpu_temp_c}C"
+    "Task Manager [${rep.status}] · Commit $cpct% · GPU ${s.gpu_temp_c}C"
 }
 
 pub fn build_tooltip(rep: zrq_gov.Report) -> str {
@@ -83,7 +83,7 @@ pub fn build_tooltip(rep: zrq_gov.Report) -> str {
     let cpct = zrq_gov.pct_of(s.commit_used_mb, s.commit_limit_mb)
     let vpct = zrq_gov.pct_of(s.gpu_vram_used_mb, s.gpu_vram_total_mb)
     let pf = if s.pagefile_on_d { "D:HDD!" } else { "C:NVMe" }
-    let tip = "Requiem Task Manager [${rep.status}]\nRAM $rpct% | Commit $cpct% | VRAM $vpct% (${s.gpu_temp_c}C) | PF $pf"
+    let tip = "Task Manager [${rep.status}]\nRAM $rpct% | Commit $cpct% | VRAM $vpct% (${s.gpu_temp_c}C) | PF $pf"
     if tip.len() > 120 { tip[0..120].clone() } else { tip }
 }
 
@@ -206,7 +206,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let prev = zrq_gov.capture_live()
         let first_rep = zrq_gov.evaluate(prev.clone(), .None, zrq_gov.Thresholds {})
         let init_alerts = filter_new_alerts(mut gate, prev.uptime_sec, first_rep.findings)
-        let title0 = if init_alerts.is_empty() { "" } else { "Requiem Task Manager [${first_rep.status}]" }
+        let title0 = if init_alerts.is_empty() { "" } else { "Task Manager [${first_rep.status}]" }
         let body0 = if init_alerts.is_empty() { "" } else { init_alerts[0].message.clone() }
         let _ = append_incidents(log_path, old_path, first_rep, init_alerts)
         let _ = TrayWin.update(
@@ -283,7 +283,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
 
                 let alerts = filter_new_alerts(mut gate, prev.uptime_sec, rep.findings)
                 let is_muted: u8 = if prev.uptime_sec < gate.muted_until_sec { 1 } else { 0 }
-                let atitle = if alerts.is_empty() { "" } else { "Requiem Task Manager [${rep.status}]" }
+                let atitle = if alerts.is_empty() { "" } else { "Task Manager [${rep.status}]" }
                 let abody = if alerts.is_empty() { "" } else { alerts[0].message.clone() }
                 if instance_name == "default" {
                     let _ = append_incidents(log_path, old_path, rep, alerts)
@@ -297,7 +297,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                     abody,
                 )
                 if ev == 1 {
-                    TrayWin.show_box("Requiem Task Manager [${rep.status}]", zrq_gov.format_human(rep))
+                    TrayWin.show_box("Task Manager [${rep.status}]", zrq_gov.format_human(rep))
                 }
             }
         }

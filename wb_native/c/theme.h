@@ -3,6 +3,10 @@
 #include <windows.h>
 typedef struct {
     COLORREF bg,surface,panel,border,text,muted,accent,on_accent,selection,ok,warn,error;
+    // Shared state roles: saturated accent is for fills/borders; accent_text is
+    // the contrast-safe ink on neutral surfaces; *_hi/*_lo are restrained gloss
+    // endpoints for primary controls. Apps never hardcode a palette accent.
+    COLORREF accent_text,accent_hi,accent_lo,selection_hi;
     int dark,radius,height,centered,bottom,opacity,hide,glass,system_accent;
 } WBPalette;
 extern WBPalette wb;
@@ -12,6 +16,39 @@ static inline void wb_replace_brush(HBRUSH *brush,COLORREF color) {
     if(!next) return;
     if(*brush) DeleteObject(*brush);
     *brush=next;
+}
+
+static inline COLORREF wb_mix_color(COLORREF a,COLORREF b,int weight) {
+    if(weight<0) weight=0;
+    if(weight>16) weight=16;
+    return RGB((GetRValue(a)*(16-weight)+GetRValue(b)*weight)/16,
+               (GetGValue(a)*(16-weight)+GetGValue(b)*weight)/16,
+               (GetBValue(a)*(16-weight)+GetBValue(b)*weight)/16);
+}
+
+// Restrained top-to-bottom material for primary controls and active states.
+// Uses only GDI (no extra link dependency) and respects the configured corner radius.
+static inline void wb_gloss_box(HDC dc,const RECT *rc,int radius,COLORREF top,COLORREF bottom,COLORREF border) {
+    if(!dc||!rc||rc->right<=rc->left||rc->bottom<=rc->top) return;
+    int h=rc->bottom-rc->top;
+    int bands=h<24?h:24;
+    if(bands<1) bands=1;
+    int saved=SaveDC(dc);
+    HRGN clip=CreateRoundRectRgn(rc->left,rc->top,rc->right+1,rc->bottom+1,radius,radius);
+    if(clip){ExtSelectClipRgn(dc,clip,RGN_AND);DeleteObject(clip);}
+    for(int i=0;i<bands;i++){
+        int y0=rc->top+MulDiv(h,i,bands);
+        int y1=rc->top+MulDiv(h,i+1,bands);
+        RECT band={rc->left,y0,rc->right,y1<rc->bottom?y1+1:rc->bottom};
+        COLORREF col=wb_mix_color(top,bottom,bands>1?(i*16)/(bands-1):0);
+        HBRUSH br=CreateSolidBrush(col);
+        if(br){FillRect(dc,&band,br);DeleteObject(br);}
+    }
+    if(saved) RestoreDC(dc,saved);
+    HPEN pen=CreatePen(PS_SOLID,1,border);
+    HGDIOBJ op=SelectObject(dc,pen),ob=SelectObject(dc,GetStockObject(NULL_BRUSH));
+    RoundRect(dc,rc->left,rc->top,rc->right,rc->bottom,radius,radius);
+    SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(pen);
 }
 
 static inline void wb_settings_notice(void) {

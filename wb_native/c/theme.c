@@ -48,15 +48,41 @@ static COLORREF mix(COLORREF a,COLORREF b,int weight) {
                (GetGValue(a)*(16-weight)+GetGValue(b)*weight)/16,
                (GetBValue(a)*(16-weight)+GetBValue(b)*weight)/16);
 }
-static COLORREF readable(COLORREF c) {
+static COLORREF readable_on(COLORREF c,COLORREF base) {
     COLORREF ink=wb.dark?RGB(255,255,255):RGB(0,0,0);
-    COLORREF base=wb.dark?wb.selection:wb.border;
     for(int i=0;i<16;i++) {
         COLORREF candidate=mix(c,ink,i);
         double a=luminance(candidate)+.05,b=luminance(base)+.05;
         if(wb.dark?a>=4.5*b:b>=4.5*a) return candidate;
     }
     return ink;
+}
+static COLORREF readable(COLORREF c) {
+    return readable_on(c,wb.dark?wb.selection:wb.border);
+}
+
+// Derive every interaction state from the selected accent once. The raw
+// accent stays saturated for fills/borders; accent_text is the contrast-safe
+// ink, and hi/lo are restrained gloss endpoints for primary controls.
+static COLORREF accent_fallback(void) { return RGB(0xDC,0x1F,0x3A); }
+static void derive_palette(void) {
+    COLORREF raw=wb.accent;
+    if(wb.system_accent) {
+        DWORD value=0, size=sizeof(value);
+        raw=RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\DWM",L"AccentColor",
+            RRF_RT_REG_DWORD,NULL,&value,&size)==ERROR_SUCCESS ? value&0xffffff : accent_fallback();
+    }
+    wb.accent=raw;
+    wb.selection=mix(wb.panel,raw,wb.dark?1:2);
+    wb.selection_hi=mix(wb.selection,raw,1);
+    wb.accent_hi=mix(raw,RGB(255,255,255),1);
+    wb.accent_lo=mix(raw,RGB(0,0,0),wb.dark?4:3);
+    wb.on_accent=luminance(raw)>.179?RGB(0,0,0):RGB(255,255,255);
+    wb.accent_text=readable_on(raw,wb.dark?wb.panel:wb.bg);
+    wb.ok=readable(wb.ok);
+    wb.warn=readable(wb.warn);
+    wb.error=readable(wb.error);
+    wb.muted=readable(wb.muted);
 }
 
 uint8_t wb_native_palette(uint8_t dark,uint64_t bg,uint64_t surface,uint64_t panel,uint64_t border,
@@ -78,18 +104,8 @@ uint8_t wb_native_palette(uint8_t dark,uint64_t bg,uint64_t surface,uint64_t pan
     wb.muted=color(muted);
     wb.accent=color(accent);
     wb.system_accent=accent==0x1000000;
-    if(wb.system_accent) {
-        DWORD value=0, size=sizeof(value);
-        wb.accent=RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\DWM",L"AccentColor",
-            RRF_RT_REG_DWORD,NULL,&value,&size)==ERROR_SUCCESS ? value&0xffffff : color(0xFF5257);
-    }
-    wb.selection=mix(wb.panel,wb.accent,2);
-    wb.accent=readable(wb.accent);
-    wb.on_accent=luminance(wb.accent)>.179?RGB(0,0,0):RGB(255,255,255);
-    wb.ok=readable(color(ok));
-    wb.warn=readable(color(warn));
-    wb.error=readable(color(error));
-    wb.muted=readable(wb.muted);
+    wb.ok=color(ok); wb.warn=color(warn); wb.error=color(error); wb.muted=color(muted);
+    derive_palette();
     wb.opacity=opacity>=60&&opacity<=100?(int)opacity:100;
     wb.hide=hide;
     wb.glass=glass;
@@ -106,14 +122,7 @@ int wb_refresh_colors(void) {
     if(!following&&!wb.system_accent) return 0;
     WBPalette prior=wb;
     wb=cached[following?(wb_native_light()?1:2):0];
-    if(wb.system_accent) {
-        DWORD value=0,size=sizeof(value);
-        COLORREF accent=RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\DWM",L"AccentColor",
-            RRF_RT_REG_DWORD,NULL,&value,&size)==ERROR_SUCCESS ? value&0xffffff : color(0xFF5257);
-        wb.selection=mix(wb.panel,accent,2);
-        wb.accent=readable(accent);
-        wb.on_accent=luminance(wb.accent)>.179?RGB(0,0,0):RGB(255,255,255);
-    }
+    if(wb.system_accent) derive_palette();
     return memcmp(&prior,&wb,sizeof(wb))!=0;
 }
 uint8_t wb_native_cache(uint8_t slot) {

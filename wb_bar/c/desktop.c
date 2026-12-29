@@ -541,9 +541,9 @@ static void paint_start(HDC dc,RECT r) {
         RECT row={px(d,12),y,w-px(d,12),y+px(d,37)};
         if(selected==first+i) box(dc,row,wb.selection,px(d,9));
         wb_symbol(dc,d->symbol,(RECT){row.left,y,px(d,54),row.bottom},(WCHAR)e->glyph,
-            selected==first+i?wb.accent:wb.muted);
+            selected==first+i?wb.accent_text:wb.muted);
         if(pinned(filtered[first+i])) {
-            wb_symbol(dc,d->symbol,(RECT){row.right-px(d,36),y,row.right,row.bottom},0xe718,wb.accent);
+            wb_symbol(dc,d->symbol,(RECT){row.right-px(d,36),y,row.right,row.bottom},0xe718,wb.accent_text);
             row.right-=px(d,36);
         }
         row.left=px(d,56);
@@ -553,7 +553,7 @@ static void paint_start(HDC dc,RECT r) {
     int y=r.bottom-px(d,48);
     fill(dc,(RECT){1,y,w-1,r.bottom-1},wb.panel);
     label(dc,d->strong,(RECT){px(d,20),y,w/2,r.bottom},wb.text,L"Tile windows",DT_LEFT);
-    label(dc,d->strong,(RECT){w/2,y,w-px(d,20),r.bottom},wb.accent,L"Return to Windows",DT_RIGHT);
+    label(dc,d->strong,(RECT){w/2,y,w-px(d,20),r.bottom},wb.accent_text,L"Return to Windows",DT_RIGHT);
 }
 static void quick_menu(Display *d,POINT p);
 #include "desktop_items.h"
@@ -571,7 +571,6 @@ static void paint_desktop(Display *d,HDC dc,RECT r) {
         PolyBezier(dc,line,4);
     }
     SelectObject(dc,old);
-    label(dc,d->strong,(RECT){0,px(d,25),w-px(d,34),px(d,58)},wb.accent,L"WinBlood",DT_RIGHT);
     label(dc,d->regular,(RECT){0,px(d,60),w-px(d,34),px(d,90)},wb.muted,L"Ctrl + Alt + Backspace    Return to Windows",DT_RIGHT);
     for(int i=0;i<nshortcuts;i++) {
         Shortcut *s=&shortcuts[i];
@@ -593,7 +592,8 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
     fill(dc,(RECT){0,0,w,1},wb.border);
     int unit=px(d,42);
     d->start=(RECT){px(d,8),px(d,6),px(d,80),h-px(d,6)};
-    box(dc,d->start,wb.accent,px(d,10));
+    RECT start_box=d->start;
+    wb_gloss_box(dc,&start_box,wb.radius?wb.radius:0,wb.accent_hi,wb.accent_lo,wb.accent);
     label(dc,d->strong,d->start,wb.on_accent,L"Start",DT_CENTER);
     d->search=(RECT){d->start.right,0,d->start.right+unit,h};
     wb_symbol(dc,d->symbol,d->search,0xe721,wb.text);
@@ -620,7 +620,7 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         HICON icon=icons[i].image;
         int size=px(d,18);
         if(icon) DrawIconEx(dc,a.left+(unit-size)/2,(h-size)/2,(HICON)icon,size,size,0,NULL,DI_NORMAL);
-        else wb_symbol(dc,d->symbol,a,0xe9d9,wb.accent);
+        else wb_symbol(dc,d->symbol,a,0xe9d9,wb.accent_text);
         end-=unit;
     }
     int count=0;
@@ -637,7 +637,7 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         if(x+width>limit) break;
         RECT a=d->pinned[i]=(RECT){x,px(d,5),x+width-px(d,4),h-px(d,5)};
         box(dc,a,wb.panel,px(d,9));
-        if(pins[i]<builtin) wb_symbol(dc,d->symbol,a,entry->glyph,wb.accent);
+        if(pins[i]<builtin) wb_symbol(dc,d->symbol,a,entry->glyph,wb.accent_text);
         else {
             a.left+=px(d,7); a.right-=px(d,7);
             label(dc,d->regular,a,wb.text,entry->name,DT_CENTER);
@@ -673,7 +673,7 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         if(group_size>1) {
             WCHAR number[12];
             swprintf(number,12,L"%d",group_size);
-            label(dc,d->strong,a,wb.accent,number,DT_RIGHT);
+            label(dc,d->strong,a,wb.accent_text,number,DT_RIGHT);
             a.right-=px(d,28);
         }
         HICON icon=(HICON)GetClassLongPtrW(t->h,GCLP_HICONSM);
@@ -1385,7 +1385,7 @@ int32_t wb_bar_execute(uint32_t id) {
     } else if(id==CMD_PIN) filter_start();
     else if(id>=CMD_ENTRY&&id-CMD_ENTRY<(UINT)nentries) {
         if(!launch(&entries[id-CMD_ENTRY]))
-            MessageBoxW(NULL,L"Could not open this item on the trial desktop.",L"WinBlood",MB_ICONWARNING);
+            MessageBoxW(NULL,L"Could not open this item on the trial desktop.",L"Desktop Trial",MB_ICONWARNING);
     }
     return 0;
 }

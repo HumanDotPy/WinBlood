@@ -68,6 +68,9 @@ test "wb_setup resolves transitive component dependencies and verifies SHA-256 s
     let steps = resolve_install_order(["wb_bar"])
     assert steps.len() == 3
     assert steps[2].component_id == "wb_bar"
+    let names: Vec<str> = []
+    for c in winblood_catalog() { names.push(c.display_name.clone()) }
+    assert names == ["Search", "Task Manager", "Files", "Disk", "Bar & Watchdog"]
 
     provide { std.sys.MemFs } {
         let _ = try std.sys.Fs.make_dir_all("/stage")

@@ -153,7 +153,8 @@ static void paint_bar(HWND hwnd) {
         int width=compact?42:widths[i];
         RECT r={x,6,x+width,H-6};
         *buttons[i]=r;
-        if(i<2) bar_box(mem,r,8,i?wb.panel:wb.accent,i?wb.border:wb.accent);
+        if(i==0) wb_gloss_box(mem,&r,wb.radius?wb.radius:0,wb.accent_hi,wb.accent_lo,wb.accent);
+        else if(i==1) bar_box(mem,r,8,wb.panel,wb.border);
         COLORREF fg=i?wb.text:wb.on_accent;
         RECT icon=r;
         if(!compact) icon.right=x+35;
@@ -188,7 +189,7 @@ static void paint_bar(HWND hwnd) {
     SYSTEMTIME st; GetLocalTime(&st);
     char rtxt[128];
     if (g_gm_title[0]) snprintf(rtxt, sizeof(rtxt), "GAME MODE · RAM %d%% · %02u:%02u", g_ram_pct, st.wHour, st.wMinute);
-    else snprintf(rtxt, sizeof(rtxt), "WinBlood · RAM %d%% · %02u:%02u", g_ram_pct, st.wHour, st.wMinute);
+    else snprintf(rtxt, sizeof(rtxt), "RAM %d%% · %02u:%02u", g_ram_pct, st.wHour, st.wMinute);
     if(compact) snprintf(rtxt,sizeof(rtxt),"RAM %d%%   %02u:%02u",g_ram_pct,st.wHour,st.wMinute);
     WCHAR wr[128]; MultiByteToWideChar(CP_UTF8, 0, rtxt, -1, wr, 127);
     RECT rr = { right_zone + 6, 4, W - 38, H - 4 };
@@ -215,7 +216,7 @@ static void show_companion(BOOL search) {
 
 static void show_start(HWND hwnd,POINT pt) {
     HMENU menu=CreatePopupMenu();
-    const WCHAR *labels[]={L"Search",L"Files",L"Disk and Cleaner",L"Task Manager",L"Wallpaper",L"Personalization",L"Windows taskbar settings",L"Exit WinBlood Bar"};
+    const WCHAR *labels[]={L"Search",L"Files",L"Disk and Cleaner",L"Task Manager",L"Wallpaper",L"Personalization",L"Windows taskbar settings",L"Exit Bar"};
     WCHAR path[MAX_PATH];
     for(int i=0;i<8;i++) {
         if(i==4 && (!wb_neighbor(path,L"wb-wallpaper.exe") || GetFileAttributesW(path)==INVALID_FILE_ATTRIBUTES)) continue;
@@ -308,7 +309,7 @@ static LRESULT CALLBACK bar_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 AppendMenuW(hm,MF_STRING,101,g_clip_enabled ? L"Stop and clear clipboard history" : L"Remember copied text until Bar closes");
                 if(!g_clip_enabled) AppendMenuW(hm,MF_GRAYED,0,L"Clipboard history is off");
                 else if(!g_clip_cnt) AppendMenuW(hm,MF_GRAYED,0,L"No recent text");
-                else AppendMenuW(hm,MF_STRING,100,L"Clear WinBlood history");
+                else AppendMenuW(hm,MF_STRING,100,L"Clear text history");
                 for (int i = 0; i < g_clip_cnt && i < 12; ++i) {
                     WCHAR wi[256]={0}; MultiByteToWideChar(CP_UTF8, 0, snapshot[i], -1, wi, 256); wi[95] = L'\0';
                     AppendMenuW(hm, MF_STRING, (UINT)(2000 + i), wi);
@@ -409,7 +410,7 @@ int32_t wb_bar_run_overlay(uint8_t preview_top) {
     int bh=bar_h=wb.height;
     int by=bar_y=preview_top&&!wb.bottom ? 0 : sh-bh;
     g_bar_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"WinBloodBarClass", L"WinBlood Bar", WS_POPUP | WS_VISIBLE,
+        L"WinBloodBarClass", L"Bar", WS_POPUP | WS_VISIBLE,
         0, by, sw, bh, NULL, NULL, hi, NULL);
     if (!g_bar_hwnd) return -1;
 

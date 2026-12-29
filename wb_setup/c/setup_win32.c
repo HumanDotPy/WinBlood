@@ -169,12 +169,13 @@ static void paint_setup(HWND hwnd) {
         RECT card={24,y,W-24,y+66};
         c->card_rc=card;
         draw_round(mem,card,10,wb.surface,wb.border);
-        wb_symbol(mem,icons,(RECT){36,y,82,y+66},symbols[i],c->selected?wb.accent:wb.muted);
+        wb_symbol(mem,icons,(RECT){36,y,82,y+66},symbols[i],c->selected?wb.accent_text:wb.muted);
         draw_txt(mem,g_sf_b,wb.text,(RECT){94,y+9,W-110,y+32},c->title,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
         draw_txt(mem,g_sf_n,wb.muted,(RECT){94,y+32,W-110,y+56},c->summary,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
         RECT box={W-72,y+22,W-50,y+44};
         if(c->present) {
-            draw_round(mem,box,6,c->selected?wb.accent:wb.panel,c->selected?wb.accent:wb.muted);
+            if(c->selected) wb_gloss_box(mem,&box,6,wb.accent_hi,wb.accent_lo,wb.accent);
+            else draw_round(mem,box,6,wb.panel,wb.border);
             if(c->selected) wb_symbol(mem,g_sf_b,box,0x2713,wb.on_accent);
         } else draw_txt(mem,g_sf_s,wb.warn,(RECT){W-106,y,W-34,y+66},"Missing",DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     }
@@ -186,7 +187,7 @@ static void paint_setup(HWND hwnd) {
     g_rc_stop_try = (RECT){ 270, by, 404, by + 36 };
     g_rc_open_dir = (RECT){ 414, by, 610, by + 36 };
 
-    draw_round(mem, g_rc_try,      7, wb.accent, wb.accent);
+    wb_gloss_box(mem, &g_rc_try, 7, wb.accent_hi, wb.accent_lo, wb.accent);
     draw_round(mem, g_rc_stop_try, 7, g_try_cnt > 0 ? wb.panel : wb.panel, g_try_cnt > 0 ? wb.error : wb.border);
     draw_round(mem, g_rc_open_dir, 7, wb.panel, wb.border);
 
@@ -348,16 +349,18 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         HDC dc=d->hDC;
         SetDCBrushColor(dc,wb.bg); FillRect(dc,&r,GetStockObject(DC_BRUSH));
         int preset=id>=10&&id<16;
-        COLORREF fill=active?(preset?wb.selection:wb.accent):wb.panel;
+        int primary=id==1;
+        COLORREF fill=active?wb.selection:wb.panel;
         COLORREF edge=(d->itemState&ODS_FOCUS)?wb.text:active?wb.accent:wb.border;
-        draw_round(dc,r,wb.radius,fill,edge);
+        if(primary) wb_gloss_box(dc,&r,wb.radius,wb.accent_hi,wb.accent_lo,wb.accent);
+        else draw_round(dc,r,wb.radius,fill,edge);
         if(preset) {
             draw_round(dc,(RECT){8,12,20,24},12,swatches[id-10],wb.muted);
             r.left+=17;
         }
         SelectObject(dc,g_sf_n);
         SetBkMode(dc,TRANSPARENT);
-        SetTextColor(dc,active&&!preset?wb.on_accent:wb.text);
+        SetTextColor(dc,primary?wb.on_accent:(active&&!preset?wb.accent_text:wb.text));
         DrawTextW(dc,label,-1,&r,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
         if((d->itemState&ODS_FOCUS)&&!preset) { InflateRect(&r,-4,-4); DrawFocusRect(dc,&r); }
         return TRUE;
@@ -373,7 +376,8 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         draw_round(dc,(RECT){24,56,656,158},wb.radius,wb.surface,wb.border);
         draw_txt(dc,g_sf_b,wb.text,(RECT){44,68,614,98},"WinBlood   /   Files",DT_VCENTER|DT_SINGLELINE);
         draw_txt(dc,g_sf_n,wb.muted,(RECT){44,100,470,142},"Home    /    Documents    /    Projects",DT_VCENTER|DT_SINGLELINE);
-        draw_round(dc,(RECT){480,101,634,137},wb.radius,wb.accent,wb.accent);
+        RECT new_folder={480,101,634,137};
+        wb_gloss_box(dc,&new_folder,wb.radius,wb.accent_hi,wb.accent_lo,wb.accent);
         draw_txt(dc,g_sf_b,wb.on_accent,(RECT){480,101,634,137},"New folder",DT_VCENTER|DT_CENTER|DT_SINGLELINE);
         editor_label(dc,170,"Appearance",g_sf_b,wb.text);
         editor_label(dc,253,"Accent and corners",g_sf_b,wb.text);

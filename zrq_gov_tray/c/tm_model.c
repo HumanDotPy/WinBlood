@@ -140,6 +140,15 @@ void tm_model_select_row(TmViewModel* m, int row_idx, const ZrqProcInfo* procs) 
     }
 }
 
+static void clear_selection(TmViewModel* m) {
+    m->selected_row = -1;
+    m->has_selection = 0;
+    m->sel_is_group = 0;
+    m->sel_group_key[0] = '\0';
+    m->sel_pid = 0;
+    m->sel_create_time = 0;
+}
+
 void tm_model_click_sort(TmViewModel* m, int col_id) {
     if (m->view_mode == TM_VIEW_TREE) m->view_mode = TM_VIEW_APPS;
     if (m->sort_col == col_id) m->sort_desc = !m->sort_desc;
@@ -487,7 +496,10 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
         for (int i = 0; i < proc_cnt; ++i) if (!vis[i]) dfs_tree_build(m, procs, proc_cnt, i, 0, vis, flo);
     }
 
-    // Re-anchor selection stably by identity (group_key OR pid+create_time!) so live sorting never jumps!
+    // Re-anchor ONLY the same selectable identity. A group row, child row and
+    // flat/tree process row are different targets even when they share a PID.
+    // If the identity is absent or incompatible (view change, filter, collapse,
+    // PID reuse), clear selection instead of ever falling back to a row index.
     int restored = -1;
     if (m->has_selection) {
         for (int i = 0; i < m->row_count; ++i) {
@@ -495,7 +507,7 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
             if (r->kind == TM_ROW_SECTION) continue;
             if (m->sel_is_group && r->kind == TM_ROW_GROUP) {
                 if (strcmp(m->groups[r->group_idx].group_key, m->sel_group_key) == 0) { restored = i; break; }
-            } else if (!m->sel_is_group && r->proc_idx >= 0) {
+            } else if (!m->sel_is_group && (r->kind == TM_ROW_PROC || r->kind == TM_ROW_CHILD) && r->proc_idx >= 0) {
                 if (procs[r->proc_idx].pid == m->sel_pid && procs[r->proc_idx].create_time == m->sel_create_time) {
                     restored = i; break;
                 }
@@ -504,12 +516,9 @@ void tm_model_rebuild(TmViewModel* m, const ZrqFullFrame* frame, const ZrqProcIn
     }
     if (restored >= 0) {
         m->selected_row = restored;
-    } else if (m->row_count > 0) {
-        if (m->selected_row < 0 || m->selected_row >= m->row_count || m->rows[m->selected_row].kind == TM_ROW_SECTION) {
-            m->selected_row = 0;
-            while (m->selected_row < m->row_count && m->rows[m->selected_row].kind == TM_ROW_SECTION) m->selected_row++;
-            if (m->selected_row >= m->row_count) m->selected_row = -1;
-        }
+        m->has_selection = 1;
+    } else if (m->has_selection) {
+        clear_selection(m);
     } else {
         m->selected_row = -1;
     }
@@ -565,7 +574,7 @@ void tm_model_compute_columns(TmViewModel* m, const ZrqFullFrame* frame, int cli
         defs[nd++] = (Def){ TM_COL_CPU,     84,  1, "CPU",           tot_cpu };
         defs[nd++] = (Def){ TM_COL_MEM,     106, 1, "Memory",        tot_mem };
         defs[nd++] = (Def){ TM_COL_DISK,    96,  1, "Disk",          tot_dsk };
-        defs[nd++] = (Def){ TM_COL_NET,     116, 1, "Network",       tot_net };
+        defs[nd++] = (Def){ TM_COL_NET,     140, 1, "Network",       tot_net };
         defs[nd++] = (Def){ TM_COL_GPU,     96,  1, "GPU",           tot_gpu };
         if (m->show_gpu_mem_col && usable_w >= scale_px(860, dpi)) {
             defs[nd++] = (Def){ TM_COL_GPU_MEM, 96, 1, "GPU Mem", tot_gmem };
@@ -590,13 +599,16 @@ void tm_model_compute_columns(TmViewModel* m, const ZrqFullFrame* frame, int cli
         defs[nd++] = (Def){ TM_COL_CPU,     74,  1, "CPU",      tot_cpu };
         defs[nd++] = (Def){ TM_COL_MEM,     94,  1, "Priv WS",  tot_mem };
         defs[nd++] = (Def){ TM_COL_COMMIT,  92,  1, "Commit",   "" };
-        if (usable_w >= scale_px(1100, dpi)) {
+        if (usable_w >= scale_px(1280, dpi)) {
             defs[nd++] = (Def){ TM_COL_WS, 88, 1, "Total WS", "" };
         }
         defs[nd++] = (Def){ TM_COL_DISK,    88,  1, "Disk",     tot_dsk };
-        defs[nd++] = (Def){ TM_COL_NET,     96,  1, "Network",  tot_net };
+        defs[nd++] = (Def){ TM_COL_NET,     136, 1, "Network",  tot_net };
         defs[nd++] = (Def){ TM_COL_GPU,     82,  1, "GPU %",    tot_gpu };
-        if (usable_w >= scale_px(1020, dpi)) {
+        // Keep optional GPU memory off until the ordinary ten-column Details
+        // layout has breathing room; otherwise proportional compression clips
+        // the Network total and neighbouring headers.
+        if (usable_w >= scale_px(1160, dpi)) {
             defs[nd++] = (Def){ TM_COL_GPU_MEM, 84, 1, "GPU Mem", tot_gmem };
         }
         defs[nd++] = (Def){ TM_COL_THREADS, 62,  1, "Threads",    "" };

@@ -17,13 +17,15 @@ pub struct ThemeTokens {
     pub bar_centered: bool = false
     pub bar_auto_hide: bool = false
     pub enable_gpu_glass: bool = false // Off by default -> keeps UI RAM 5-10 MiB instead of 130+ MiB!
-    pub bg_rgb: u64 = 0x0D0C0E
-    pub surface_rgb: u64 = 0x181619
-    pub surface2_rgb: u64 = 0x242125
-    pub border_rgb: u64 = 0x443D42
-    pub text_rgb: u64 = 0xFFF8F5
-    pub muted_rgb: u64 = 0xBDB3B6
-    pub accent_rgb: u64 = 0xFF5257 // 0x1000000 selects the Windows accent
+    // Blood: neutral graphite material, saturated crimson, restrained states.
+    // Text/icons that need a lighter crimson use the derived accent_text token.
+    pub bg_rgb: u64 = 0x0C0C0E
+    pub surface_rgb: u64 = 0x161618
+    pub surface2_rgb: u64 = 0x222226
+    pub border_rgb: u64 = 0x3B3940
+    pub text_rgb: u64 = 0xF7F5F4
+    pub muted_rgb: u64 = 0xB8B4BC
+    pub accent_rgb: u64 = 0xDC1F3A // 0x1000000 selects the Windows accent
     pub ok_rgb: u64 = 0x22C55E
     pub warn_rgb: u64 = 0xF59E0B
     pub err_rgb: u64 = 0xEF4444
@@ -113,14 +115,34 @@ pub fn strip_bom(s: str) -> str {
     s.clone()
 }
 
+/// Upgrade a saved legacy Blood palette in memory. Only fields still equal
+/// to the old shipped defaults move to the new graphite/crimson tokens; user
+/// customisations and every alternate look are preserved. Nothing is written
+/// until the user explicitly saves in Personalization.
+fn migrate_legacy_blood(t: ThemeTokens) -> ThemeTokens {
+    let out = t.clone()
+    if out.name == "Blood" {
+        let d = ThemeTokens {}
+        if out.bg_rgb == 0x0D0C0E { out.bg_rgb = d.bg_rgb }
+        if out.surface_rgb == 0x181619 { out.surface_rgb = d.surface_rgb }
+        if out.surface2_rgb == 0x242125 { out.surface2_rgb = d.surface2_rgb }
+        if out.border_rgb == 0x443D42 { out.border_rgb = d.border_rgb }
+        if out.text_rgb == 0xFFF8F5 { out.text_rgb = d.text_rgb }
+        if out.muted_rgb == 0xBDB3B6 { out.muted_rgb = d.muted_rgb }
+        if out.accent_rgb == 0xFF5257 { out.accent_rgb = d.accent_rgb }
+    }
+    out
+}
+
 pub fn load_theme(path: str) -> ThemeTokens needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return ThemeTokens {}
         std.Malformed { .. } => return ThemeTokens {}
     }
-    try { std.json.decode<ThemeTokens>(strip_bom(raw))? } catch {
-        std.json.Bad { .. } => ThemeTokens {}
+    let decoded = try { std.json.decode<ThemeTokens>(strip_bom(raw))? } catch {
+        std.json.Bad { .. } => return ThemeTokens {}
     }
+    migrate_legacy_blood(decoded)
 }
 
 pub fn save_theme(path: str, t: ThemeTokens) -> bool needs { std.sys.Fs } {
@@ -161,9 +183,24 @@ test "personalization preserves independent settings across looks and atomic sav
 
 test "Blood defaults and preset accents follow the selected look" {
     let t = ThemeTokens {}
-    assert t.name == "Blood" && t.bar_edge == "bottom" && t.accent_rgb == 0xFF5257
+    assert t.name == "Blood" && t.bar_edge == "bottom" && t.accent_rgb == 0xDC1F3A
+    assert t.bg_rgb == 0x0C0C0E && t.surface_rgb == 0x161618 && t.border_rgb == 0x3B3940
     let mint = change_look(t, "RequiemDark")
     assert mint.accent_rgb == 0x81CEBB
     assert change_look(mint, "Blood") == t
     assert change_look(ThemeTokens { accent_rgb: 0x112233 }, "Ruby").accent_rgb == 0x112233
+}
+
+
+test "legacy Blood palette migrates in memory while custom and alternate themes stay intact" {
+    let old = ThemeTokens { bg_rgb: 0x0D0C0E, surface_rgb: 0x181619, surface2_rgb: 0x242125, border_rgb: 0x443D42, text_rgb: 0xFFF8F5, muted_rgb: 0xBDB3B6, accent_rgb: 0xFF5257 }
+    let migrated = migrate_legacy_blood(old)
+    let current = ThemeTokens {}
+    assert migrated.bg_rgb == current.bg_rgb && migrated.surface_rgb == current.surface_rgb
+    assert migrated.border_rgb == current.border_rgb && migrated.accent_rgb == 0xDC1F3A
+    let custom = ThemeTokens { bg_rgb: 0x0D0C0E, accent_rgb: 0x112233 }
+    let kept = migrate_legacy_blood(custom)
+    assert kept.bg_rgb == 0x0C0C0E && kept.accent_rgb == 0x112233
+    let ruby = preset_theme("Ruby")
+    assert migrate_legacy_blood(ruby) == ruby
 }

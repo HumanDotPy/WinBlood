@@ -70,7 +70,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "HumanDotPy\0"
-      VALUE "FileDescription", "WinBlood $label\0"
+      VALUE "FileDescription", "$label\0"
       VALUE "FileVersion", "$Version.0\0"
       VALUE "OriginalFilename", "$name\0"
       VALUE "ProductName", "WinBlood\0"
@@ -87,5 +87,5 @@ END
     if($LASTEXITCODE){throw "Resource compilation failed for $name"}
     [WinBloodResources]::Apply($File,"$Scratch.res")
     $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($File)
-    if($info.FileVersion -ne "$Version.0" -or $info.FileDescription -ne "WinBlood $label"){throw 'Version resource verification failed'}
+    if($info.FileVersion -ne "$Version.0" -or $info.FileDescription -ne $label){throw 'Version resource verification failed'}
 }
