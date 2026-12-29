@@ -6,6 +6,7 @@ pub extern service WbFilesWin {
     fn photo(path: [u8], index: u64, count: u64) -> i32 = "wb_files_photo"
     fn list_dir_tsv(dir: [u8], mut out_buf: [u8]) -> i32 = "wb_files_list_dir_tsv"
     fn parallel_copy(src: [u8], dst: [u8], workers: u32, mut out_json: [u8]) -> i32 = "wb_files_parallel_copy"
+    fn transfer_copy(src: [u8], dst: [u8], collision_mode: u32, mut out_json: [u8]) -> i32 = "wb_files_transfer_copy"
     fn pack_zip(src_dir: [u8], out_zip: [u8], mut out_json: [u8]) -> i32 = "wb_files_pack_zip"
     fn ui_run(init_dir: [u8], preview_mode: u8) -> i32 = "wb_files_ui_run"
 }
@@ -69,7 +70,7 @@ priv fn out_line(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let args = std.os.args()
     provide { WbFilesWin } {
         if args.len() > 0 && args[0] == "photo" {
@@ -110,13 +111,112 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
         }
         if args.len() > 1 && args[0] == "zip-ls" {
-            let raw = try { std.sys.Fs.read(args[1])? } catch {
-                std.sys.IoError { .. } => { out_line("{\"error\":\"read_failed\"}"); return 2 }
-            }
-            match parse_zip_central_dir(raw) {
-                .Ok(ms) => { out_line(std.json.encode<Vec<ZipMember>>(ms)); return 0 }
+            match zip64_list(args[1]) {
+                .Ok(ms) => { out_line(std.json.encode<Vec<ArchiveEntry>>(ms)); return 0 }
                 .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
             }
+        }
+        if args.len() > 2 && args[0] == "transfer-copy" {
+            let col: u32 = 0
+            if args.len() > 4 && args[3] == "--collision" {
+                let cm = to_lower_ascii(args[4])
+                if cm == "overwrite" { col = 1 }
+                else if cm == "skip" { col = 2 }
+            }
+            let j = read_win_str(2048) { buf => WbFilesWin.transfer_copy(args[1], args[2], col, mut buf) }
+            if j.is_empty() { out_line("{\"failed\":1}"); return 1 }
+            out_line(j)
+            return if j.contains("\"failed\":0,") { 0 } else { 1 }
+        }
+        if args.len() > 1 && args[0] == "archive-browse" {
+            let sub = ""
+            let tsv = false
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--tsv" { tsv = true }
+                else if sub.is_empty() { sub = args[i].clone() }
+                i += 1
+            }
+            match browse_any_archive(args[1], sub) {
+                .Ok(view) => {
+                    if tsv {
+                        let b = std.bytes.Bytes.with_capacity(4096)
+                        b.push_str("HEADER\t${view.format}\t${view.current_dir}\t${view.total_entries}\n")
+                        for r in view.entries {
+                            let d = if r.is_dir { "1" } else { "0" }
+                            b.push_str("${r.name}\t${r.full_path}\t$d\t${r.comp_size}\t${r.uncomp_size}\t${r.method}\t${r.mtime_unix}\t${r.child_count}\n")
+                        }
+                        let _ = try std.sys.Stdio.write_out(b.view_of())
+                    } else {
+                        out_line(std.json.encode<ArchiveBrowseView>(view))
+                    }
+                    return 0
+                }
+                .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
+            }
+        }
+        if args.len() > 2 && args[0] == "archive-extract" {
+            let member = if args.len() > 4 && args[3] == "--member" { args[4].clone() } else { "" }
+            match extract_any_archive(args[1], args[2], member, ArchiveLimits {}) {
+                .Ok((files, bytes)) => { out_line("{\"files\":$files,\"bytes\":$bytes}"); return 0 }
+                .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
+            }
+        }
+        if args.len() > 3 && args[0] == "archive-preview" {
+            match preview_archive_member(args[1], args[2], args[3]) {
+                .Ok(bytes) => { out_line("{\"bytes\":$bytes}"); return 0 }
+                .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
+            }
+        }
+        if args.len() > 2 && args[0] == "archive-create" {
+            let out_zip = args[1]
+            let method = ZIP_METHOD_ZSTD
+            let srcs: Vec<str> = []
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--method" && i + 1 < args.len() {
+                    i += 1
+                    let m = to_lower_ascii(args[i])
+                    if m == "deflate" { method = ZIP_METHOD_DEFLATE }
+                    else if m == "store" { method = ZIP_METHOD_STORE }
+                    else { method = ZIP_METHOD_ZSTD }
+                } else if args[i] != "--" {
+                    srcs.push(args[i].clone())
+                }
+                i += 1
+            }
+            match zip64_create_multi(srcs.view_of(), out_zip, method, true) {
+                .Ok((cnt, uncomp, arch_b, z64)) => {
+                    out_line("{\"entries\":$cnt,\"uncompressed\":$uncomp,\"archive_bytes\":$arch_b,\"zip64\":$z64}")
+                    return 0
+                }
+                .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
+            }
+        }
+        if args.len() > 1 && args[0] == "duplicates" {
+            let rec = args.len() > 2 && args[2] == "--recursive"
+            match find_duplicates_in_dir(args[1], rec) {
+                .Ok(rep) => { out_line(std.json.encode<DuplicateReport>(rep)); return 0 }
+                .Err(e) => { out_line("{\"error\":\"$e\"}"); return 2 }
+            }
+        }
+        if args.len() > 2 && args[0] == "bulk-rename-plan" {
+            let dir = args[1]
+            let pref = ""
+            let fnd = ""
+            let rep = ""
+            let names: Vec<str> = []
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--prefix" && i + 1 < args.len() { i += 1; pref = args[i].clone() }
+                else if args[i] == "--find" && i + 1 < args.len() { i += 1; fnd = args[i].clone() }
+                else if args[i] == "--replace" && i + 1 < args.len() { i += 1; rep = args[i].clone() }
+                else if args[i] != "--" { names.push(args[i].clone()) }
+                i += 1
+            }
+            let plan = plan_batch_rename(dir, names.view_of(), pref, fnd, rep)
+            out_line(std.json.encode<Vec<RenamePlanItem>>(plan))
+            return 0
         }
         let preview: u8 = 0
         let init_dir = ""
@@ -173,4 +273,51 @@ test "pure Blood Git repo detector, batch rename conflict detector, and SHA-256 
     assert plan.len() == 2 && !plan[0].conflict && plan[0].new_path.ends_with("shot_1_a.png") && plan[1].new_path.ends_with("shot_2_b.png")
     let dup = plan_batch_rename("C:\\Pics", ["a.png", "b.png"], "", "a", "b")
     assert !dup[0].conflict && dup[1].conflict
+}
+
+test "native ZIP64 create/browse/extract/preview, traversal defense, and exact duplicate finder" {
+    assert safe_archive_member_path("../evil.dll", false).is_err()
+    assert safe_archive_member_path("a/CON.txt", false).is_err()
+    assert safe_archive_member_path("x.txt:Zone.Identifier", false).is_err()
+    assert safe_archive_member_path("docs/日本語.txt", false) == .Ok("docs/日本語.txt")
+
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("tree/sub")?
+        std.sys.Fs.write("tree/sub/a.txt", std.bytes.of_str("DUPLICATE-PAYLOAD-CONTENT-1234567890"))?
+        std.sys.Fs.write("tree/sub/b.txt", std.bytes.of_str("DUPLICATE-PAYLOAD-CONTENT-1234567890"))?
+        std.sys.Fs.write("tree/unique.txt", std.bytes.of_str("UNIQUE-CONTENT"))?
+
+        let dup_rep = match find_duplicates_in_dir("tree/sub", false) {
+            .Ok(r) => r, .Err(_) => { assert false; DuplicateReport {} }
+        }
+        assert dup_rep.group_count == 1 && dup_rep.total_wasted_bytes == 36
+
+        let (cnt, _, _, _) = match zip64_create_multi(["tree"], "pack.zip", ZIP_METHOD_ZSTD, true) {
+            .Ok(v) => v, .Err(_) => { assert false; (0u64, 0u64, 0u64, false) }
+        }
+        assert cnt == 4
+        let es: Vec<ArchiveEntry> = match zip64_list("pack.zip", 1024) { .Ok(v) => v, .Err(_) => { assert false; [] } }
+        assert es.len() == 4
+        let root_view = match browse_any_archive("pack.zip", "") {
+            .Ok(v) => v, .Err(_) => { assert false; ArchiveBrowseView {} }
+        }
+        assert root_view.entries.len() == 2 && root_view.entries[0].name == "sub" && root_view.entries[0].is_dir && root_view.entries[1].name == "unique.txt"
+        let sub_view = match browse_any_archive("pack.zip", "sub") {
+            .Ok(v) => v, .Err(_) => { assert false; ArchiveBrowseView {} }
+        }
+        assert sub_view.entries.len() == 2
+        let (fc, _) = match extract_any_archive("pack.zip", "out_sub", "sub/a.txt", ArchiveLimits {}) {
+            .Ok(v) => v, .Err(_) => { assert false; (0u64, 0u64) }
+        }
+        assert fc == 1
+        assert std.sys.Fs.read_text("out_sub/sub/a.txt")? == "DUPLICATE-PAYLOAD-CONTENT-1234567890"
+        let pv_bytes = match preview_archive_member("pack.zip", "unique.txt", "pv.tmp") {
+            .Ok(v) => v, .Err(_) => { assert false; 0u64 }
+        }
+        assert pv_bytes == 14 && std.sys.Fs.read_text("pv.tmp")? == "UNIQUE-CONTENT"
+        assert safe_archive_member_path("../evil.exe", false).is_err()
+        assert safe_archive_member_path("C:/Windows/win.ini", false).is_err()
+        assert safe_archive_member_path("dir/CON.txt", false).is_err()
+        assert safe_archive_member_path("dir/foo.txt:ads", false).is_err()
+    } }
 }

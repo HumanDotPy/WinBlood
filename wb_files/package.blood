@@ -2,7 +2,7 @@ Package {
     name: "wb_files"
     version: "0.1.0"
     entry: "wb_files.main"
-    caps: [.Clock, .Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Stdio, .Process]
     test_caps: [.Clock, .Env, .Fs, .Stdio]
     deps: [
         Dep {
