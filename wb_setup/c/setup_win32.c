@@ -131,6 +131,15 @@ static void draw_round(HDC m, RECT r, int rad, COLORREF f, COLORREF b) {
     SelectObject(m, ob); SelectObject(m, op); DeleteObject(br); DeleteObject(pn);
 }
 
+static void draw_panel(HDC m, RECT r, int rad, COLORREF top, COLORREF bottom, COLORREF b) {
+    if(!wb.radius) rad=0;
+    wb_fill_vertical(m,&r,rad,top,bottom);
+    HPEN pn=CreatePen(PS_SOLID,1,b);
+    HGDIOBJ op=SelectObject(m,pn),ob=SelectObject(m,GetStockObject(NULL_BRUSH));
+    RoundRect(m,r.left,r.top,r.right,r.bottom,rad,rad);
+    SelectObject(m,op);SelectObject(m,ob);DeleteObject(pn);
+}
+
 static void draw_txt(HDC m, HFONT f, COLORREF col, RECT r, const char* s, UINT fl) {
     WCHAR w[768]={0}; MultiByteToWideChar(CP_UTF8, 0, s, -1, w, 767); w[511] = L'\0';
     SelectObject(m, f); SetTextColor(m, col);
@@ -154,7 +163,7 @@ static void paint_setup(HWND hwnd) {
     // Header
     RECT hdr = { 24, 16, W - 24, 48 };
     draw_txt(mem, g_sf_h, wb.text, hdr, "Choose apps to try", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    draw_round(mem,personalize_rc,wb.radius,wb.panel,wb.border);
+    draw_panel(mem,personalize_rc,wb.radius,wb.panel_top,wb.panel_bottom,wb.border_control);
     draw_txt(mem,g_sf_b,wb.text,personalize_rc,"Personalization",DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     RECT sub = { 24, 48, W - 24, 70 };
     char sub_s[600];
@@ -168,14 +177,14 @@ static void paint_setup(HWND hwnd) {
         int y=86+i*72;
         RECT card={24,y,W-24,y+66};
         c->card_rc=card;
-        draw_round(mem,card,10,wb.surface,wb.border);
+        draw_panel(mem,card,wb.radius_panel,wb.surface_top,wb.surface_bottom,wb.border_subtle);
         wb_symbol(mem,icons,(RECT){36,y,82,y+66},symbols[i],c->selected?wb.accent_text:wb.muted);
         draw_txt(mem,g_sf_b,wb.text,(RECT){94,y+9,W-110,y+32},c->title,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
         draw_txt(mem,g_sf_n,wb.muted,(RECT){94,y+32,W-110,y+56},c->summary,DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
         RECT box={W-72,y+22,W-50,y+44};
         if(c->present) {
             if(c->selected) wb_gloss_box(mem,&box,6,wb.accent_hi,wb.accent_lo,wb.accent);
-            else draw_round(mem,box,6,wb.panel,wb.border);
+            else draw_round(mem,box,6,wb.panel,wb.border_control);
             if(c->selected) wb_symbol(mem,g_sf_b,box,0x2713,wb.on_accent);
         } else draw_txt(mem,g_sf_s,wb.warn,(RECT){W-106,y,W-34,y+66},"Missing",DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     }
@@ -188,8 +197,8 @@ static void paint_setup(HWND hwnd) {
     g_rc_open_dir = (RECT){ 414, by, 610, by + 36 };
 
     wb_gloss_box(mem, &g_rc_try, 7, wb.accent_hi, wb.accent_lo, wb.accent);
-    draw_round(mem, g_rc_stop_try, 7, g_try_cnt > 0 ? wb.panel : wb.panel, g_try_cnt > 0 ? wb.error : wb.border);
-    draw_round(mem, g_rc_open_dir, 7, wb.panel, wb.border);
+    draw_round(mem, g_rc_stop_try, 7, wb.panel, g_try_cnt > 0 ? wb.error : wb.border_control);
+    draw_round(mem, g_rc_open_dir, 7, wb.panel, wb.border_control);
 
     char try_lbl[64];
     if (g_try_cnt > 0) snprintf(try_lbl, sizeof(try_lbl), "Try Active (%02d:%02d left)", g_try_rem_sec / 60, g_try_rem_sec % 60);
@@ -315,12 +324,33 @@ int32_t wb_setup_ui_run(const char* dist_dir, size_t dlen, uint8_t preview_mode)
 // Each command returns to Blood to update the same tokens used by all consumers.
 static HWND editor;
 static uint64_t command;
-static int chosen, following, save_error;
-static COLORREF swatches[6];
+static int selected_family, selected_legacy, selected_mode, custom_accent, save_error;
+static COLORREF swatches[10];
 static COLORREF custom_colors[16];
 
 static void editor_label(HDC dc,int y,const char *s,HFONT font,COLORREF ink) {
     draw_txt(dc,font,ink,(RECT){24,y,664,y+30},s,DT_SINGLELINE|DT_VCENTER);
+}
+
+static void editor_panel(HDC dc,RECT r,int rad,COLORREF top,COLORREF bottom,COLORREF border) {
+    wb_fill_vertical(dc,&r,rad,top,bottom);
+    HPEN pen=CreatePen(PS_SOLID,1,border);
+    HGDIOBJ op=SelectObject(dc,pen),ob=SelectObject(dc,GetStockObject(NULL_BRUSH));
+    RoundRect(dc,r.left,r.top,r.right,r.bottom,rad,rad);
+    SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(pen);
+}
+
+static int editor_active(int id) {
+    if(id>=10 && id<15) return id-10==selected_family;
+    if(id>=30 && id<33) return id-30==selected_mode;
+    if(id>=40 && id<45) return id-40==selected_legacy;
+    if(id==17) return !custom_accent && !wb.system_accent;
+    if(id==16) return wb.system_accent;
+    if(id==25) return custom_accent;
+    if(id==18) return wb.radius>0;
+    if(id==23) return wb.hide;
+    if(id==24) return wb.glass;
+    return 0;
 }
 
 static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
@@ -341,21 +371,21 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT *d=(DRAWITEMSTRUCT*)l;
         int id=d->CtlID;
-        int active=id==1 || id==chosen || (id==27&&following) || (id==16&&wb.system_accent)
-            || (id==23&&wb.hide) || (id==24&&wb.glass);
+        int active=editor_active(id);
         WCHAR label[64]={0};
         GetWindowTextW(d->hwndItem,label,64);
         RECT r=d->rcItem;
         HDC dc=d->hDC;
         SetDCBrushColor(dc,wb.bg); FillRect(dc,&r,GetStockObject(DC_BRUSH));
-        int preset=id>=10&&id<16;
+        int preset=(id>=10 && id<15) || (id>=40 && id<45);
         int primary=id==1;
         COLORREF fill=active?wb.selection:wb.panel;
-        COLORREF edge=(d->itemState&ODS_FOCUS)?wb.text:active?wb.accent:wb.border;
+        COLORREF edge=(d->itemState&ODS_FOCUS)?wb.focus_ring:active?wb.accent:wb.border_control;
         if(primary) wb_gloss_box(dc,&r,wb.radius,wb.accent_hi,wb.accent_lo,wb.accent);
         else draw_round(dc,r,wb.radius,fill,edge);
         if(preset) {
-            draw_round(dc,(RECT){8,12,20,24},12,swatches[id-10],wb.muted);
+            int idx=id<15?id-10:(id-40)+5;
+            draw_round(dc,(RECT){8,12,20,24},12,swatches[idx],wb.muted);
             r.left+=17;
         }
         SelectObject(dc,g_sf_n);
@@ -373,16 +403,18 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         SetDCBrushColor(dc,wb.bg); FillRect(dc,&ps.rcPaint,GetStockObject(DC_BRUSH));
         editor_label(dc,14,"Personalization",g_sf_h,wb.text);
         draw_round(dc,(RECT){8,20,12,40},4,wb.accent,wb.accent);
-        draw_round(dc,(RECT){24,56,656,158},wb.radius,wb.surface,wb.border);
+        editor_panel(dc,(RECT){24,56,656,158},wb.radius_panel,wb.surface_top,wb.surface_bottom,wb.border);
         draw_txt(dc,g_sf_b,wb.text,(RECT){44,68,614,98},"WinBlood   /   Files",DT_VCENTER|DT_SINGLELINE);
         draw_txt(dc,g_sf_n,wb.muted,(RECT){44,100,470,142},"Home    /    Documents    /    Projects",DT_VCENTER|DT_SINGLELINE);
         RECT new_folder={480,101,634,137};
         wb_gloss_box(dc,&new_folder,wb.radius,wb.accent_hi,wb.accent_lo,wb.accent);
         draw_txt(dc,g_sf_b,wb.on_accent,(RECT){480,101,634,137},"New folder",DT_VCENTER|DT_CENTER|DT_SINGLELINE);
-        editor_label(dc,170,"Appearance",g_sf_b,wb.text);
-        editor_label(dc,253,"Accent and corners",g_sf_b,wb.text);
-        editor_label(dc,336,"Optional desktop bar",g_sf_b,wb.text);
-        editor_label(dc,465,save_error?"Could not save theme.json. Check folder permissions and retry.":"Reopen apps to apply changes. Bar settings only apply when you launch Bar.",g_sf_n,save_error?wb.error:wb.muted);
+        editor_label(dc,164,"Family",g_sf_b,wb.text);
+        editor_label(dc,234,"Appearance mode",g_sf_b,wb.text);
+        editor_label(dc,304,"Accent and corners",g_sf_b,wb.text);
+        editor_label(dc,374,"Classic looks",g_sf_b,wb.text);
+        editor_label(dc,444,"Optional desktop bar",g_sf_b,wb.text);
+        editor_label(dc,558,save_error?"Could not save theme.json. Check folder permissions and retry.":"Reopen apps to apply changes. Bar settings only apply when you launch Bar.",g_sf_n,save_error?wb.error:wb.muted);
         EndPaint(h,&ps); return 0;
     }
     }
@@ -398,7 +430,7 @@ static void editor_button(int id,int x,int y,int width,const WCHAR *label) {
     } else SetWindowTextW(b,label);
 }
 
-uint64_t wb_setup_edit(uint8_t selected,const uint8_t *colors,size_t len,uint8_t follow,uint8_t failed) {
+uint64_t wb_setup_edit(uint8_t family_idx,uint8_t legacy_idx,uint8_t mode,const uint8_t *colors,size_t len,uint8_t custom,uint8_t failed) {
     if(len!=3*ARRAYSIZE(swatches)) return 0;
     if(!editor) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
@@ -411,32 +443,38 @@ uint64_t wb_setup_edit(uint8_t selected,const uint8_t *colors,size_t len,uint8_t
         g_sf_b=CreateFontW(-16,0,0,0,600,0,0,0,1,0,0,5,0,L"Segoe UI");
         g_sf_n=CreateFontW(-14,0,0,0,400,0,0,0,1,0,0,5,0,L"Segoe UI");
         editor=CreateWindowExW(WS_EX_CONTROLPARENT,wc.lpszClassName,L"WinBlood Personalization",
-            WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,696,610,NULL,NULL,wc.hInstance,NULL);
+            WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,696,698,NULL,NULL,wc.hInstance,NULL);
         if(!editor) return 0;
     }
-    command=0; following=follow; save_error=failed; chosen=follow?-1:selected;
+    command=0; selected_family=family_idx; selected_legacy=legacy_idx; selected_mode=mode; custom_accent=custom; save_error=failed;
     DwmSetWindowAttribute(editor,DWMWA_USE_IMMERSIVE_DARK_MODE,&wb.dark,sizeof(BOOL));
-    const WCHAR *titles[]={L"Blood",L"Mint",L"Light",L"Terminal",L"Ruby",L"Classic",L"Windows"};
-    for(int i=0;i<6;i++) {
-        editor_button(10+i,24+i*91,205,86,titles[i]);
-        swatches[i]=RGB(colors[3*i],colors[3*i+1],colors[3*i+2]);
-    }
-    editor_button(27,570,205,86,titles[6]);
-    editor_button(17,24,288,152,L"Preset accent");
-    editor_button(16,184,288,152,L"Windows accent");
-    editor_button(25,344,288,152,L"Custom color…");
-    editor_button(18,504,288,152,wb.radius?L"Rounded":L"Square");
-    editor_button(19,24,371,152,wb.bottom?L"Bottom":L"Top");
-    editor_button(20,184,371,152,wb.centered?L"Centered":L"Left aligned");
+    for(int i=0;i<10;i++) swatches[i]=RGB(colors[3*i],colors[3*i+1],colors[3*i+2]);
+    static const WCHAR *families[]={L"Blood",L"Amethyst",L"Gamma",L"Emerald",L"Amber"};
+    static const WCHAR *modes[]={L"Follow Windows",L"Dark",L"Light"};
+    static const WCHAR *legacy[]={L"Mint",L"Light",L"Terminal",L"Ruby",L"Classic"};
+    for(int i=0;i<5;i++) editor_button(10+i,24+i*127,194,122,families[i]);
+    for(int i=0;i<3;i++) editor_button(30+i,24+i*215,264,202,modes[i]);
+    editor_button(17,24,334,152,L"Preset accent");
+    editor_button(16,184,334,152,L"Windows accent");
+    editor_button(25,344,334,152,L"Custom color…");
+    editor_button(18,504,334,152,wb.radius?L"Rounded":L"Square");
+    for(int i=0;i<5;i++) editor_button(40+i,24+i*127,404,122,legacy[i]);
+    editor_button(19,24,474,152,wb.bottom?L"Bottom":L"Top");
+    editor_button(20,184,474,152,wb.centered?L"Centered":L"Left aligned");
     WCHAR label[64];
-    swprintf(label,64,L"Height  %d px",wb.height); editor_button(21,344,371,152,label);
-    swprintf(label,64,L"Opacity  %d%%",wb.opacity); editor_button(22,504,371,152,label);
-    editor_button(23,24,418,152,wb.hide?L"Auto-hide on":L"Auto-hide off");
-    editor_button(24,184,418,152,wb.glass?L"Glass on":L"Glass off");
-    editor_button(26,344,418,312,L"Windows color settings");
-    editor_button(2,344,510,152,L"Cancel");
-    editor_button(1,504,510,152,L"Save");
-    if(!IsWindowVisible(editor)) { ShowWindow(editor,SW_SHOW); SetFocus(GetDlgItem(editor,10)); }
+    swprintf(label,64,L"Height  %d px",wb.height); editor_button(21,344,474,152,label);
+    swprintf(label,64,L"Opacity  %d%%",wb.opacity); editor_button(22,504,474,152,label);
+    editor_button(23,24,515,152,wb.hide?L"Auto-hide on":L"Auto-hide off");
+    editor_button(24,184,515,152,wb.glass?L"Glass on":L"Glass off");
+    editor_button(26,344,515,312,L"Windows color settings");
+    editor_button(2,344,598,152,L"Cancel");
+    editor_button(1,504,598,152,L"Save");
+    if(!IsWindowVisible(editor)) {
+        ShowWindow(editor,SW_SHOW);
+        if(family_idx<5) SetFocus(GetDlgItem(editor,10+family_idx));
+        else if(legacy_idx<5) SetFocus(GetDlgItem(editor,40+legacy_idx));
+        else SetFocus(GetDlgItem(editor,1));
+    }
     RedrawWindow(editor,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
     MSG msg;
     while(!command&&GetMessageW(&msg,NULL,0,0)>0) {

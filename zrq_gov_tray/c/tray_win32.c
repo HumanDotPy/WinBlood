@@ -243,12 +243,13 @@ static HICON create_status_dot_icon(uint8_t r, uint8_t g, uint8_t b) {
     HBITMAP hColor = CreateDIBSection(hdc, (BITMAPINFO*)&bi, DIB_RGB_COLORS, (void**)&px, NULL, 0);
     ReleaseDC(NULL, hdc);
     if (!hColor || !px) return LoadIconW(NULL, MAKEINTRESOURCEW(32516));
+    uint32_t ring = 0xE8000000u | ((uint32_t)GetRValue(wb.panel) << 16) | ((uint32_t)GetGValue(wb.panel) << 8) | (uint32_t)GetBValue(wb.panel);
     for (int y = 0; y < S; ++y) {
         for (int x = 0; x < S; ++x) {
             float dx = (float)x - 7.5f, dy = (float)y - 7.5f, d2 = dx * dx + dy * dy;
             uint32_t col = 0;
             if (d2 <= 30.25f) col = (0xFFu << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-            else if (d2 <= 49.0f) col = 0xE8181A20u;
+            else if (d2 <= 49.0f) col = ring;
             px[y * S + x] = col;
         }
     }
@@ -956,12 +957,12 @@ static void draw_txt(HDC hdc, HFONT f, COLORREF col, int x, int y, int w, int h,
 static void add_btn(HDC mem, int id, int x, int y, int w, int h, const char* label, COLORREF bg_col, COLORREF fg_col) {
     RECT r = { x, y, x + w, y + h };
     if(bg_col==wb.selection) {
-        wb_gloss_box(mem,&r,sc(wb.radius),wb.selection_hi,wb.selection,wb.accent);
+        wb_gloss_box(mem,&r,sc(wb.radius),wb.selection_hi,wb.selection,wb.selection_rail);
     } else {
         HGDIOBJ ob=SelectObject(mem,GetStockObject(DC_BRUSH));
         HGDIOBJ op=SelectObject(mem,GetStockObject(DC_PEN));
         SetDCBrushColor(mem,bg_col);
-        SetDCPenColor(mem,wb.border);
+        SetDCPenColor(mem,wb.border_control);
         RoundRect(mem,r.left,r.top,r.right,r.bottom,sc(wb.radius),sc(wb.radius));
         SelectObject(mem,ob); SelectObject(mem,op);
     }
@@ -1197,9 +1198,9 @@ static void paint_tm(HWND hwnd) {
         RECT r={tx,sc(6),tx+tw,sc(44)};
         tabs[i]=r;
         if(i==g_tab) {
-            FillRect(mem,&r,g_br_card);
+            wb_fill_vertical(mem,&r,0,wb.panel_top,wb.panel_bottom);
             RECT line={tx+sc(10),r.bottom-sc(3),r.right-sc(10),r.bottom};
-            SetDCBrushColor(mem,wb.accent);
+            SetDCBrushColor(mem,wb.selection_rail);
             FillRect(mem,&line,GetStockObject(DC_BRUSH));
         }
         wb_symbol(mem,tm_icons,(RECT){tx,r.top,tx+sc(34),r.bottom},glyphs[i],i==g_tab?wb.accent_text:wb.muted);
@@ -1241,7 +1242,7 @@ static void paint_tm(HWND hwnd) {
     int tb_y = sc(50);
     int tb_h = sc(38);
     RECT tb_bg = { sc(8), tb_y, W - sc(8), tb_y + tb_h };
-    FillRect(mem, &tb_bg, g_br_card2);
+    wb_fill_vertical(mem,&tb_bg,0,wb.surface_top,wb.surface_bottom);
 
     int bx = sc(14);
     if (g_tab == 0) {
@@ -1291,7 +1292,7 @@ static void paint_tm(HWND hwnd) {
         RECT filter={W-sc(238),tb_y+sc(4),W-sc(14),tb_y+sc(34)};
         FillRect(mem,&filter,g_br_inp);
         wb_symbol(mem,tm_icons,(RECT){filter.left,filter.top,filter.left+sc(34),filter.bottom},0xe721,wb.muted);
-        SetDCBrushColor(mem,GetFocus()==g_filter_edit?wb.accent:wb.border);
+        SetDCBrushColor(mem,GetFocus()==g_filter_edit?wb.focus_ring:wb.border_control);
         FrameRect(mem,&filter,GetStockObject(DC_BRUSH));
     }
 
@@ -1305,7 +1306,7 @@ static void paint_tm(HWND hwnd) {
         g_hdr_top = body_top;
         g_hdr_h = sc(44);
         RECT hdr_rc = { sc(8), g_hdr_top, W - sc(8), g_hdr_top + g_hdr_h };
-        FillRect(mem, &hdr_rc, g_br_card);
+        wb_fill_vertical(mem,&hdr_rc,0,wb.panel_top,wb.panel_bottom);
 
         for (int c = 0; c < g_vm.col_count; ++c) {
             const TmColSpec* cs = &g_vm.cols[c];
@@ -2187,9 +2188,9 @@ int32_t zrq_tray_init_ex(const char* inst, size_t inst_len, uint8_t show_ui, uin
     if (!g_tray_hwnd) return -2;
 
     if (g_has_tray) {
-        g_icons[0] = create_status_dot_icon(34, 197, 94);
-        g_icons[1] = create_status_dot_icon(245, 158, 11);
-        g_icons[2] = create_status_dot_icon(239, 68, 68);
+        g_icons[0] = create_status_dot_icon(GetRValue(wb.ok), GetGValue(wb.ok), GetBValue(wb.ok));
+        g_icons[1] = create_status_dot_icon(GetRValue(wb.warn), GetGValue(wb.warn), GetBValue(wb.warn));
+        g_icons[2] = create_status_dot_icon(GetRValue(wb.error), GetGValue(wb.error), GetBValue(wb.error));
         memset(&g_nid, 0, sizeof(g_nid));
         g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = g_tray_hwnd; g_nid.uID = 1;
         g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; g_nid.uCallbackMessage = WM_TRAY_ICON;

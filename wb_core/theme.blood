@@ -1,6 +1,8 @@
 /// WinBlood Core — Astra-Ready Unified Theme & Layout Token Contract (100% Pure Blood).
-/// Every WinBlood application (`wb_files`, `wb_disk`, `wb_bar`, `wb_setup`, `zrq_ui`, `zrq_gov_tray`)
-/// reads this single decoupled token contract so Astra can restyle the entire suite in one pass.
+/// Every WinBlood application reads this single decoupled token contract so the
+/// suite can be restyled in one pass. Round-2 presets additionally carry explicit,
+/// pre-solved semantic role tokens; legacy looks and old saved files keep the
+/// original flat/dark-derived contract through role_tokens=false.
 namespace wb_core
 
 @derive(std.Json, Eq, Show)
@@ -8,97 +10,106 @@ pub struct ThemeTokens {
     pub name: str = "Blood"
     pub dark_mode: bool = true
     pub follow_windows: bool = false
-    pub light_look: str = "RequiemLight"
-    pub dark_look: str = "Blood"
+    pub light_look: str = "CrimsonCarbonLight"
+    pub dark_look: str = "CrimsonCarbon"
     pub corner_radius: u64 = 8
     pub bar_edge: str = "bottom"
     pub bar_height_px: u64 = 44
     pub bar_opacity_pct: u64 = 96
     pub bar_centered: bool = false
     pub bar_auto_hide: bool = false
-    pub enable_gpu_glass: bool = false // Off by default -> keeps UI RAM 5-10 MiB instead of 130+ MiB!
-    // Blood: neutral graphite material, saturated crimson, restrained states.
-    // Text/icons that need a lighter crimson use the derived accent_text token.
-    pub bg_rgb: u64 = 0x0C0C0E
-    pub surface_rgb: u64 = 0x161618
-    pub surface2_rgb: u64 = 0x222226
-    pub border_rgb: u64 = 0x3B3940
-    pub text_rgb: u64 = 0xF7F5F4
-    pub muted_rgb: u64 = 0xB8B4BC
+    pub enable_gpu_glass: bool = false
+    // Flat/base tokens: still the migration and legacy-look contract.
+    pub bg_rgb: u64 = 0x121211
+    pub surface_rgb: u64 = 0x171616
+    pub surface2_rgb: u64 = 0x1C1B1A
+    pub border_rgb: u64 = 0x6B6968
+    pub text_rgb: u64 = 0xF5F4F4
+    pub muted_rgb: u64 = 0x929190
     pub accent_rgb: u64 = 0xDC1F3A // 0x1000000 selects the Windows accent
-    pub ok_rgb: u64 = 0x22C55E
-    pub warn_rgb: u64 = 0xF59E0B
-    pub err_rgb: u64 = 0xEF4444
+    pub ok_rgb: u64 = 0x1CAD6C
+    pub warn_rgb: u64 = 0xBB8E00
+    pub err_rgb: u64 = 0xEE7E3A
+    // Explicit round-2 role extension (all zero/default-safe for old files).
+    pub role_tokens: bool = false
+    pub accent_custom: bool = false
+    pub raised_rgb: u64 = 0
+    pub surface_top_rgb: u64 = 0
+    pub surface_bottom_rgb: u64 = 0
+    pub panel_top_rgb: u64 = 0
+    pub panel_bottom_rgb: u64 = 0
+    pub border_subtle_rgb: u64 = 0
+    pub border_control_rgb: u64 = 0
+    pub text_disabled_rgb: u64 = 0
+    pub accent_hover_rgb: u64 = 0
+    pub accent_pressed_rgb: u64 = 0
+    pub accent_ink_rgb: u64 = 0
+    pub on_accent_rgb: u64 = 0
+    pub selection_rgb: u64 = 0
+    pub selection_rail_rgb: u64 = 0
+    pub focus_rgb: u64 = 0
+    pub ok_bg_rgb: u64 = 0
+    pub warn_bg_rgb: u64 = 0
+    pub err_bg_rgb: u64 = 0
+    pub radius_panel_px: u64 = 10
+    pub radius_window_px: u64 = 12
 }
 
 pub fn preset_theme(name: str) -> ThemeTokens {
+    if is_round2_token(name) { return preset_round2(name) }
+    if name == "Blood" {
+        let p = preset_round2("CrimsonCarbon")
+        p.name = "Blood"
+        return p
+    }
     if name == "RequiemDark" {
         return ThemeTokens {
-            name: "RequiemDark",
-            bg_rgb: 0x151515,
-            surface_rgb: 0x202020,
-            surface2_rgb: 0x2C2C2C,
-            border_rgb: 0x454545,
-            text_rgb: 0xF4F4F4,
-            muted_rgb: 0xBDBDBD,
-            accent_rgb: 0x81CEBB
+            name: "RequiemDark", role_tokens: false, accent_custom: false,
+            bg_rgb: 0x151515, surface_rgb: 0x202020, surface2_rgb: 0x2C2C2C,
+            border_rgb: 0x454545, text_rgb: 0xF4F4F4, muted_rgb: 0xBDBDBD,
+            accent_rgb: 0x81CEBB,
+            ok_rgb: 0x22C55E, warn_rgb: 0xF59E0B, err_rgb: 0xEF4444,
         }
     }
     if name == "RequiemLight" {
         return ThemeTokens {
-            name: "RequiemLight",
-            dark_mode: false,
-            bg_rgb: 0xF4F4F4,
-            surface_rgb: 0xFFFFFF,
-            surface2_rgb: 0xE7E7E7,
-            border_rgb: 0xCACACA,
-            text_rgb: 0x191919,
-            muted_rgb: 0x545454,
-            accent_rgb: 0x006956
+            name: "RequiemLight", dark_mode: false, role_tokens: false, accent_custom: false,
+            bg_rgb: 0xF4F4F4, surface_rgb: 0xFFFFFF, surface2_rgb: 0xE7E7E7,
+            border_rgb: 0xCACACA, text_rgb: 0x191919, muted_rgb: 0x545454,
+            accent_rgb: 0x006956,
+            ok_rgb: 0x22C55E, warn_rgb: 0xF59E0B, err_rgb: 0xEF4444,
         }
     }
     if name == "Terminal" {
         return ThemeTokens {
-            name: "Terminal",
-            dark_mode: true,
-            corner_radius: 0,
-            bg_rgb: 0x080B08,
-            surface_rgb: 0x0F150F,
-            surface2_rgb: 0x162216,
-            border_rgb: 0x1F4D2A,
-            text_rgb: 0x86EFAC,
-            muted_rgb: 0x4ADE80,
-            accent_rgb: 0x22C55E
+            name: "Terminal", dark_mode: true, corner_radius: 0, role_tokens: false, accent_custom: false,
+            bg_rgb: 0x080B08, surface_rgb: 0x0F150F, surface2_rgb: 0x162216,
+            border_rgb: 0x1F4D2A, text_rgb: 0x86EFAC, muted_rgb: 0x4ADE80,
+            accent_rgb: 0x22C55E,
+            ok_rgb: 0x22C55E, warn_rgb: 0xF59E0B, err_rgb: 0xEF4444,
         }
     }
     if name == "Ruby" {
         return ThemeTokens {
-            name: "Ruby",
-            dark_mode: true,
-            bg_rgb: 0x180C10,
-            surface_rgb: 0x241118,
-            surface2_rgb: 0x321822,
-            border_rgb: 0x6B253A,
-            text_rgb: 0xFFF1F2,
-            muted_rgb: 0xFDA4AF,
-            accent_rgb: 0xFF92A6
+            name: "Ruby", dark_mode: true, role_tokens: false, accent_custom: false,
+            bg_rgb: 0x180C10, surface_rgb: 0x241118, surface2_rgb: 0x321822,
+            border_rgb: 0x6B253A, text_rgb: 0xFFF1F2, muted_rgb: 0xFDA4AF,
+            accent_rgb: 0xFF92A6,
+            ok_rgb: 0x22C55E, warn_rgb: 0xF59E0B, err_rgb: 0xEF4444,
         }
     }
     if name == "Classic" {
         return ThemeTokens {
-            name: "Classic",
-            dark_mode: false,
-            corner_radius: 0,
-            bg_rgb: 0xC0C0C0,
-            surface_rgb: 0xD4D0C8,
-            surface2_rgb: 0xFFFFFF,
-            border_rgb: 0x808080,
-            text_rgb: 0x000000,
-            muted_rgb: 0x404040,
-            accent_rgb: 0x000080
+            name: "Classic", dark_mode: false, corner_radius: 0, role_tokens: false, accent_custom: false,
+            bg_rgb: 0xC0C0C0, surface_rgb: 0xD4D0C8, surface2_rgb: 0xFFFFFF,
+            border_rgb: 0x808080, text_rgb: 0x000000, muted_rgb: 0x404040,
+            accent_rgb: 0x000080,
+            ok_rgb: 0x22C55E, warn_rgb: 0xF59E0B, err_rgb: 0xEF4444,
         }
     }
-    ThemeTokens {}
+    let p = preset_round2("CrimsonCarbon")
+    p.name = "Blood"
+    p
 }
 
 pub fn winblood_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -115,34 +126,117 @@ pub fn strip_bom(s: str) -> str {
     s.clone()
 }
 
-/// Upgrade a saved legacy Blood palette in memory. Only fields still equal
-/// to the old shipped defaults move to the new graphite/crimson tokens; user
-/// customisations and every alternate look are preserved. Nothing is written
-/// until the user explicitly saves in Personalization.
+/// True when the token's accent differs from its selected preset accent.
+pub fn accent_is_custom(t: ThemeTokens) -> bool {
+    if t.accent_rgb == 0x1000000 { return false }
+    if t.accent_custom { return true }
+    t.accent_rgb != preset_theme(t.name).accent_rgb
+}
+
+/// 0 = use the preset roles as solved, 1 = raw custom accent, 2 = Windows accent.
+pub fn accent_mode(t: ThemeTokens) -> u8 {
+    if t.accent_rgb == 0x1000000 { return 2 }
+    if accent_is_custom(t) { return 1 }
+    0
+}
+
+pub fn role_values(t: ThemeTokens) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(28)
+    v.push(t.bg_rgb)              // 0 canvas
+    v.push(t.surface_rgb)         // 1 surface
+    v.push(t.surface2_rgb)        // 2 panel
+    v.push(t.raised_rgb)          // 3 raised
+    v.push(t.surface_top_rgb)     // 4 surface gradient top
+    v.push(t.surface_bottom_rgb)  // 5 surface gradient bottom
+    v.push(t.panel_top_rgb)       // 6 panel gradient top
+    v.push(t.panel_bottom_rgb)    // 7 panel gradient bottom
+    v.push(t.border_subtle_rgb)   // 8 border subtle
+    v.push(t.border_control_rgb)  // 9 border control
+    v.push(t.text_rgb)            // 10 text primary
+    v.push(t.muted_rgb)           // 11 text muted
+    v.push(t.text_disabled_rgb)   // 12 text disabled
+    v.push(t.accent_rgb)          // 13 accent fill
+    v.push(t.accent_hover_rgb)    // 14 accent hover
+    v.push(t.accent_pressed_rgb)  // 15 accent pressed
+    v.push(t.accent_ink_rgb)      // 16 accent ink
+    v.push(t.on_accent_rgb)       // 17 on accent
+    v.push(t.selection_rgb)       // 18 selection background
+    v.push(t.selection_rail_rgb)  // 19 selection rail
+    v.push(t.focus_rgb)           // 20 focus ring
+    v.push(t.accent_ink_rgb)      // 21 link (same solved ink in the approved set)
+    v.push(t.ok_rgb)              // 22 ok fg
+    v.push(t.ok_bg_rgb)           // 23 ok bg
+    v.push(t.warn_rgb)            // 24 warn fg
+    v.push(t.warn_bg_rgb)         // 25 warn bg
+    v.push(t.err_rgb)             // 26 error fg
+    v.push(t.err_bg_rgb)          // 27 error bg
+    v
+}
+
+pub fn material_values(t: ThemeTokens) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(3)
+    v.push(t.corner_radius)
+    v.push(t.radius_panel_px)
+    v.push(t.radius_window_px)
+    v
+}
+
+/// Family base token for the active dark/light pair; empty for legacy looks.
+pub fn active_family(t: ThemeTokens) -> str {
+    if t.name == "Blood" { return "CrimsonCarbon" }
+    let by_pair = round2_dark_name(t.dark_look)
+    if by_pair.len() > 0 && t.light_look == round2_light_name(by_pair) { return by_pair }
+    let by_name = round2_family_base(t.name)
+    if by_name.len() > 0 { return by_name }
+    ""
+}
+
+/// Upgrade old saved Blood palettes in memory. Old shipped defaults and the
+/// intermediate QA graphite defaults move to Crimson Carbon dark; custom neutral
+/// fields, custom accents, follow/bar settings and alternate looks are preserved.
 fn migrate_legacy_blood(t: ThemeTokens) -> ThemeTokens {
+    if t.role_tokens { return t.clone() }
+    if t.name != "Blood" { return t.clone() }
+    let old_neutral = (t.bg_rgb == 0x0D0C0E || t.bg_rgb == 0x0C0C0E)
+        && (t.surface_rgb == 0x181619 || t.surface_rgb == 0x161618)
+        && (t.surface2_rgb == 0x242125 || t.surface2_rgb == 0x222226)
+        && (t.border_rgb == 0x443D42 || t.border_rgb == 0x3B3940)
+        && (t.text_rgb == 0xFFF8F5 || t.text_rgb == 0xF7F5F4)
+        && (t.muted_rgb == 0xBDB3B6 || t.muted_rgb == 0xB8B4BC)
+    if !old_neutral { return t.clone() }
+    let n = preset_theme("Blood")
+    n.follow_windows = t.follow_windows
+    if t.light_look.len() > 0 && t.light_look != "RequiemLight" { n.light_look = t.light_look.clone() }
+    if t.dark_look.len() > 0 && t.dark_look != "Blood" && t.dark_look != "RequiemLight" { n.dark_look = t.dark_look.clone() }
+    n.bar_edge = t.bar_edge.clone()
+    n.bar_height_px = t.bar_height_px
+    n.bar_opacity_pct = t.bar_opacity_pct
+    n.bar_centered = t.bar_centered
+    n.bar_auto_hide = t.bar_auto_hide
+    n.enable_gpu_glass = t.enable_gpu_glass
+    n.corner_radius = t.corner_radius
+    if t.corner_radius == 0 { n.radius_panel_px = 0; n.radius_window_px = 0 }
+    if t.accent_rgb == 0x1000000 { n.accent_rgb = 0x1000000; n.accent_custom = false }
+    else if t.accent_rgb != 0xFF5257 && t.accent_rgb != 0xDC1F3A { n.accent_rgb = t.accent_rgb; n.accent_custom = true }
+    n
+}
+
+fn normalize_custom_accent(t: ThemeTokens) -> ThemeTokens {
     let out = t.clone()
-    if out.name == "Blood" {
-        let d = ThemeTokens {}
-        if out.bg_rgb == 0x0D0C0E { out.bg_rgb = d.bg_rgb }
-        if out.surface_rgb == 0x181619 { out.surface_rgb = d.surface_rgb }
-        if out.surface2_rgb == 0x242125 { out.surface2_rgb = d.surface2_rgb }
-        if out.border_rgb == 0x443D42 { out.border_rgb = d.border_rgb }
-        if out.text_rgb == 0xFFF8F5 { out.text_rgb = d.text_rgb }
-        if out.muted_rgb == 0xBDB3B6 { out.muted_rgb = d.muted_rgb }
-        if out.accent_rgb == 0xFF5257 { out.accent_rgb = d.accent_rgb }
-    }
+    if out.accent_rgb == 0x1000000 { out.accent_custom = false; return out }
+    if !out.accent_custom && out.accent_rgb != preset_theme(out.name).accent_rgb { out.accent_custom = true }
     out
 }
 
 pub fn load_theme(path: str) -> ThemeTokens needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => return ThemeTokens {}
-        std.Malformed { .. } => return ThemeTokens {}
+        std.sys.IoError { .. } => return preset_theme("Blood")
+        std.Malformed { .. } => return preset_theme("Blood")
     }
     let decoded = try { std.json.decode<ThemeTokens>(strip_bom(raw))? } catch {
-        std.json.Bad { .. } => return ThemeTokens {}
+        std.json.Bad { .. } => return preset_theme("Blood")
     }
-    migrate_legacy_blood(decoded)
+    normalize_custom_accent(migrate_legacy_blood(decoded))
 }
 
 pub fn save_theme(path: str, t: ThemeTokens) -> bool needs { std.sys.Fs } {
@@ -152,13 +246,34 @@ pub fn save_theme(path: str, t: ThemeTokens) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Switching looks leaves layout, behavior and the independent accent intact.
+/// Switching looks/families leaves layout, bar, follow and independent accent intact.
 pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
+    let base = round2_family_base(name)
+    if name == "Blood" || base.len() > 0 {
+        let fb = if name == "Blood" { "CrimsonCarbon" } else { base }
+        let light = round2_light_name(fb)
+        let target = if name == light { light } else { fb }
+        let p = preset_round2(target)
+        p.light_look = round2_light_name(fb)
+        p.dark_look = fb
+        p.follow_windows = t.follow_windows
+        if name == "Blood" { p.name = "Blood" }
+        if t.accent_rgb == 0x1000000 { p.accent_rgb = 0x1000000; p.accent_custom = false }
+        else if accent_is_custom(t) { p.accent_rgb = t.accent_rgb; p.accent_custom = true }
+        p.bar_edge = t.bar_edge.clone()
+        p.bar_height_px = t.bar_height_px
+        p.bar_opacity_pct = t.bar_opacity_pct
+        p.bar_centered = t.bar_centered
+        p.bar_auto_hide = t.bar_auto_hide
+        p.enable_gpu_glass = t.enable_gpu_glass
+        return p
+    }
     let p = preset_theme(name)
     p.follow_windows = t.follow_windows
     p.light_look = t.light_look.clone()
     p.dark_look = t.dark_look.clone()
-    if t.accent_rgb != preset_theme(t.name).accent_rgb { p.accent_rgb = t.accent_rgb }
+    if t.accent_rgb == 0x1000000 { p.accent_rgb = 0x1000000; p.accent_custom = false }
+    else if accent_is_custom(t) { p.accent_rgb = t.accent_rgb; p.accent_custom = true }
     if p.dark_mode { p.dark_look = p.name.clone() } else { p.light_look = p.name.clone() }
     p.bar_edge = t.bar_edge.clone()
     p.bar_height_px = t.bar_height_px
@@ -169,38 +284,216 @@ pub fn change_look(t: ThemeTokens, name: str) -> ThemeTokens {
     p
 }
 
+pub fn change_family(t: ThemeTokens, base: str) -> ThemeTokens {
+    let target = if t.dark_mode { base } else { round2_light_name(base) }
+    change_look(t, target)
+}
+
+/// Legacy looks are single-look choices: follow switches to that same look in either OS mode.
+pub fn select_legacy(t: ThemeTokens, name: str) -> ThemeTokens {
+    let p = change_look(t, name)
+    p.follow_windows = false
+    p.light_look = p.name.clone()
+    p.dark_look = p.name.clone()
+    p
+}
+
+/// mode: 0 = Follow Windows, 1 = Dark, 2 = Light.
+pub fn set_mode(t: ThemeTokens, mode: u8) -> ThemeTokens {
+    if mode == 0 {
+        let p = t.clone()
+        p.follow_windows = true
+        let base = active_family(t)
+        if base.len() > 0 {
+            let light = round2_light_name(base)
+            p.dark_look = base
+            p.light_look = light
+        }
+        return p
+    }
+    let dark = mode == 1
+    let base = active_family(t)
+    if base.len() > 0 {
+        let p = change_look(t, if dark { base } else { round2_light_name(base) })
+        p.follow_windows = false
+        return p
+    }
+    // From a legacy look, Dark/Light means the approved default family in that mode.
+    let p = change_look(t, if dark { "CrimsonCarbon" } else { "CrimsonCarbonLight" })
+    p.follow_windows = false
+    p
+}
+
+pub fn toggle_rounded(t: ThemeTokens) -> ThemeTokens {
+    let out = t.clone()
+    if out.corner_radius == 0 {
+        out.corner_radius = 8; out.radius_panel_px = 10; out.radius_window_px = 12
+    } else {
+        out.corner_radius = 0; out.radius_panel_px = 0; out.radius_window_px = 0
+    }
+    out
+}
+
+pub fn mark_custom_accent(t: ThemeTokens, raw: u64) -> ThemeTokens {
+    let out = t.clone()
+    out.accent_rgb = raw; out.accent_custom = true
+    out
+}
+
+pub fn preset_accent(t: ThemeTokens) -> u64 {
+    preset_theme(t.name).accent_rgb
+}
+
+pub fn legacy_looks() -> Vec<str> {
+    ["RequiemDark", "RequiemLight", "Terminal", "Ruby", "Classic"]
+}
+
+pub fn family_bases() -> Vec<str> {
+    ["CrimsonCarbon", "RoyalAmethyst", "GammaBlue", "EmeraldCircuit", "SolarAmber"]
+}
+
+// --- Pure math used by theme tests (sRGB -> relative luminance -> WCAG ratio) ---
+fn lin_ch(c: u64) -> f64 {
+    let x: f64 = c.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+fn rgb_lum(u: u64) -> f64 {
+    let r: f64 = lin_ch((u >> 16) & 255)
+    let g: f64 = lin_ch((u >> 8) & 255)
+    let b: f64 = lin_ch(u & 255)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+fn cr(a: u64, b: u64) -> f64 {
+    let la: f64 = rgb_lum(a); let lb: f64 = rgb_lum(b)
+    if la >= lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
+}
+fn min5(a: u64, b: u64, c: u64, d: u64, e: u64) -> f64 {
+    let w: f64 = 100.0
+    if cr(a, b) < w { w = cr(a, b) }
+    if cr(a, c) < w { w = cr(a, c) }
+    if cr(a, d) < w { w = cr(a, d) }
+    if cr(a, e) < w { w = cr(a, e) }
+    w
+}
+
 test "personalization preserves independent settings across looks and atomic save" {
     provide { std.sys.MemFs } {
-        let t = ThemeTokens { bar_edge: "bottom", bar_auto_hide: true, follow_windows: true, accent_rgb: 0x1000000 }
-        for name in ["Blood", "Ruby", "Classic", "Terminal", "RequiemLight", "RequiemDark"] {
+        let t = preset_theme("Ruby")
+        t.bar_edge = "bottom"; t.bar_auto_hide = true; t.follow_windows = true; t.accent_rgb = 0x1000000
+        for name in ["Blood", "RequiemDark", "RequiemLight", "Terminal", "Ruby", "Classic", "CrimsonCarbon", "RoyalAmethyst", "GammaBlue", "EmeraldCircuit", "SolarAmber"] {
             let p = change_look(t, name)
-            assert p.follow_windows && p.name == name && p.bar_auto_hide && p.bar_edge == "bottom" && p.accent_rgb == t.accent_rgb
+            assert p.follow_windows && p.bar_auto_hide && p.bar_edge == "bottom" && p.accent_rgb == 0x1000000
             assert save_theme("/theme.json", p)
             assert load_theme("/theme.json") == p
         }
+        let custom = change_look(mark_custom_accent(t, 0x3366CC), "RoyalAmethyst")
+        assert custom.accent_rgb == 0x3366CC && custom.accent_custom
+        assert custom.light_look == "RoyalAmethystLight" && custom.dark_look == "RoyalAmethyst"
     }
 }
 
-test "Blood defaults and preset accents follow the selected look" {
-    let t = ThemeTokens {}
-    assert t.name == "Blood" && t.bar_edge == "bottom" && t.accent_rgb == 0xDC1F3A
-    assert t.bg_rgb == 0x0C0C0E && t.surface_rgb == 0x161618 && t.border_rgb == 0x3B3940
-    let mint = change_look(t, "RequiemDark")
+test "default Blood is canonical Crimson Carbon dark and both modes are paired" {
+    let b = preset_theme("Blood")
+    let c = preset_theme("CrimsonCarbon")
+    let cl = preset_theme("CrimsonCarbonLight")
+    let c2 = c.clone(); c2.name = "Blood"
+    assert b == c2
+    assert b.role_tokens && b.accent_rgb == 0xDC1F3A && b.radius_panel_px == 10 && b.radius_window_px == 12
+    assert cl.dark_mode == false && cl.name == "CrimsonCarbonLight"
+    assert cl.dark_look == "CrimsonCarbon" && cl.light_look == "CrimsonCarbonLight"
+    let mint = change_look(b, "RequiemDark")
     assert mint.accent_rgb == 0x81CEBB
-    assert change_look(mint, "Blood") == t
-    assert change_look(ThemeTokens { accent_rgb: 0x112233 }, "Ruby").accent_rgb == 0x112233
+    assert change_look(mint, "Blood") == b
+    assert change_look(mark_custom_accent(b, 0x112233), "Ruby").accent_rgb == 0x112233
 }
 
+test "family and mode helpers preserve accent, follow and bar preferences" {
+    let t = preset_theme("Blood")
+    t.accent_rgb = 0x3366CC; t.accent_custom = true
+    t.bar_edge = "top"; t.bar_height_px = 52; t.bar_centered = true; t.bar_auto_hide = true; t.enable_gpu_glass = true
+    t.follow_windows = true; t.dark_mode = false
+    let a = change_family(t, "RoyalAmethyst")
+    assert a.name == "RoyalAmethystLight" && a.dark_mode == false && a.follow_windows
+    assert a.dark_look == "RoyalAmethyst" && a.light_look == "RoyalAmethystLight"
+    assert a.accent_rgb == 0x3366CC && a.accent_custom && a.bar_height_px == 52 && a.bar_edge == "top" && a.enable_gpu_glass
+    let d = set_mode(a, 1)
+    assert d.name == "RoyalAmethyst" && d.dark_mode && !d.follow_windows && d.accent_rgb == 0x3366CC
+    let l = set_mode(d, 2)
+    assert l.name == "RoyalAmethystLight" && !l.dark_mode && l.accent_custom
+    let fl = set_mode(l, 0)
+    assert fl.follow_windows && fl.dark_look == "RoyalAmethyst" && fl.light_look == "RoyalAmethystLight"
+    let legacy = select_legacy(fl, "Ruby")
+    assert !legacy.follow_windows && legacy.name == "Ruby" && legacy.light_look == "Ruby" && legacy.dark_look == "Ruby" && legacy.accent_rgb == 0x3366CC
+    assert toggle_rounded(preset_theme("Blood")).corner_radius == 0
+    assert toggle_rounded(toggle_rounded(preset_theme("Blood"))).radius_window_px == 12
+}
 
-test "legacy Blood palette migrates in memory while custom and alternate themes stay intact" {
+test "legacy Blood defaults migrate to Crimson Carbon while custom and alternate looks survive" {
     let old = ThemeTokens { bg_rgb: 0x0D0C0E, surface_rgb: 0x181619, surface2_rgb: 0x242125, border_rgb: 0x443D42, text_rgb: 0xFFF8F5, muted_rgb: 0xBDB3B6, accent_rgb: 0xFF5257 }
-    let migrated = migrate_legacy_blood(old)
-    let current = ThemeTokens {}
-    assert migrated.bg_rgb == current.bg_rgb && migrated.surface_rgb == current.surface_rgb
-    assert migrated.border_rgb == current.border_rgb && migrated.accent_rgb == 0xDC1F3A
-    let custom = ThemeTokens { bg_rgb: 0x0D0C0E, accent_rgb: 0x112233 }
-    let kept = migrate_legacy_blood(custom)
-    assert kept.bg_rgb == 0x0C0C0E && kept.accent_rgb == 0x112233
+    let m = migrate_legacy_blood(old)
+    let b = preset_theme("Blood")
+    assert m.role_tokens && m.name == "Blood" && m == b && m.accent_rgb == 0xDC1F3A
+    let qa = ThemeTokens { bg_rgb: 0x0C0C0E, surface_rgb: 0x161618, surface2_rgb: 0x222226, border_rgb: 0x3B3940, text_rgb: 0xF7F5F4, muted_rgb: 0xB8B4BC, accent_rgb: 0xF59E0B }
+    let qm = migrate_legacy_blood(qa)
+    assert qm.role_tokens && qm.name == "Blood" && qm.bg_rgb == b.bg_rgb && qm.raised_rgb == b.raised_rgb && qm.accent_rgb == 0xF59E0B && qm.accent_custom
+    let old_custom = ThemeTokens { bg_rgb: 0x0D0C0E, surface_rgb: 0x181619, surface2_rgb: 0x242125, border_rgb: 0x443D42, text_rgb: 0xFFF8F5, muted_rgb: 0xBDB3B6, accent_rgb: 0x112233, follow_windows: true, bar_height_px: 56, bar_edge: "top", corner_radius: 0 }
+    let cm = migrate_legacy_blood(old_custom)
+    assert cm.role_tokens && cm.name == "Blood" && cm.bg_rgb == b.bg_rgb && cm.raised_rgb == b.raised_rgb && cm.accent_rgb == 0x112233 && cm.accent_custom && cm.follow_windows && cm.bar_height_px == 56 && cm.bar_edge == "top" && cm.corner_radius == 0 && cm.radius_window_px == 0
+    let custom_bg = ThemeTokens { bg_rgb: 0x010203, accent_rgb: 0x112233, name: "Blood" }
+    let kept = migrate_legacy_blood(custom_bg)
+    assert !kept.role_tokens && kept.bg_rgb == 0x010203 && kept.accent_rgb == 0x112233
     let ruby = preset_theme("Ruby")
     assert migrate_legacy_blood(ruby) == ruby
+    let custom_accent = normalize_custom_accent(ThemeTokens { name: "Ruby", accent_rgb: 0x112233 })
+    assert custom_accent.accent_custom && custom_accent.accent_rgb == 0x112233
+    let system = normalize_custom_accent(ThemeTokens { name: "Ruby", accent_rgb: 0x1000000, accent_custom: true })
+    assert !system.accent_custom && accent_mode(system) == 2 && accent_mode(custom_accent) == 1 && accent_mode(ruby) == 0
+}
+
+test "old theme.json without round-2 fields decodes and migrates in memory" {
+    let raw = "{\"name\":\"Blood\",\"dark_mode\":true,\"follow_windows\":true,\"light_look\":\"RequiemLight\",\"dark_look\":\"Blood\",\"corner_radius\":8,\"bar_edge\":\"top\",\"bar_height_px\":52,\"bar_opacity_pct\":92,\"bar_centered\":true,\"bar_auto_hide\":true,\"enable_gpu_glass\":false,\"bg_rgb\":855054,\"surface_rgb\":1578521,\"surface2_rgb\":2367781,\"border_rgb\":4472130,\"text_rgb\":16775413,\"muted_rgb\":12432310,\"accent_rgb\":16732759,\"ok_rgb\":2278750,\"warn_rgb\":16096779,\"err_rgb\":15680580}"
+    let d = std.json.decode<ThemeTokens>(raw)?
+    assert !d.role_tokens && d.name == "Blood" && d.accent_rgb == 0xFF5257
+    let m = normalize_custom_accent(migrate_legacy_blood(d))
+    assert m.role_tokens && m.name == "Blood" && m.accent_rgb == 0xDC1F3A && !m.accent_custom
+    assert m.follow_windows && m.bar_edge == "top" && m.bar_height_px == 52 && m.bar_opacity_pct == 92 && m.bar_centered && m.bar_auto_hide
+    assert m.light_look == "CrimsonCarbonLight" && m.dark_look == "CrimsonCarbon"
+    assert m.radius_panel_px == 10 && m.radius_window_px == 12
+}
+
+test "all ten round-2 presets satisfy the shared role contrast contract" {
+    for name in round2_token_names() {
+        let p = preset_theme(name)
+        assert p.role_tokens
+        assert min5(p.text_rgb, p.bg_rgb, p.surface_rgb, p.surface2_rgb, p.raised_rgb) >= 7.0
+        assert cr(p.text_rgb, p.selection_rgb) >= 7.0
+        assert min5(p.muted_rgb, p.bg_rgb, p.surface_rgb, p.surface2_rgb, p.raised_rgb) >= 4.5
+        assert cr(p.muted_rgb, p.selection_rgb) >= 4.5
+        assert min5(p.accent_ink_rgb, p.bg_rgb, p.surface_rgb, p.surface2_rgb, p.raised_rgb) >= 4.5
+        assert cr(p.accent_ink_rgb, p.selection_rgb) >= 4.5
+        assert cr(p.on_accent_rgb, p.accent_rgb) >= 4.5 && cr(p.on_accent_rgb, p.accent_hover_rgb) >= 4.5 && cr(p.on_accent_rgb, p.accent_pressed_rgb) >= 4.5
+        assert cr(p.border_control_rgb, p.bg_rgb) >= 3.0 && cr(p.border_control_rgb, p.surface_rgb) >= 3.0 && cr(p.border_control_rgb, p.surface2_rgb) >= 3.0
+        assert cr(p.border_subtle_rgb, p.surface2_rgb) >= 1.3
+        assert min5(p.focus_rgb, p.bg_rgb, p.surface_rgb, p.surface2_rgb, p.raised_rgb) >= 3.0
+        assert cr(p.selection_rail_rgb, p.selection_rgb) >= 3.0 && cr(p.selection_rail_rgb, p.surface2_rgb) >= 3.0
+        assert cr(p.accent_rgb, p.surface2_rgb) >= 3.0 && cr(p.accent_rgb, p.bg_rgb) >= 3.0 && cr(p.accent_rgb, p.surface_rgb) >= 3.0
+        for fg in [p.ok_rgb, p.warn_rgb, p.err_rgb] {
+            assert min5(fg, p.bg_rgb, p.surface_rgb, p.surface2_rgb, p.raised_rgb) >= 4.5
+            assert cr(fg, p.selection_rgb) >= 4.5
+        }
+        assert cr(p.ok_rgb, p.ok_bg_rgb) >= 4.5 && cr(p.warn_rgb, p.warn_bg_rgb) >= 4.5 && cr(p.err_rgb, p.err_bg_rgb) >= 4.5
+        assert cr(p.text_rgb, p.ok_bg_rgb) >= 7.0 && cr(p.text_rgb, p.warn_bg_rgb) >= 7.0 && cr(p.text_rgb, p.err_bg_rgb) >= 7.0
+        assert role_values(p).len() == 28 && material_values(p).len() == 3
+    }
+}
+
+test "five approved families expose purple and blue with independent anchors" {
+    assert family_bases().len() == 5
+    for base in family_bases() { assert round2_family_base(base) == base && round2_light_name(base).len() > 0 }
+    let purple = preset_theme("RoyalAmethyst")
+    let blue = preset_theme("GammaBlue")
+    assert purple.accent_rgb != 0xDC1F3A && blue.accent_rgb != 0xDC1F3A
+    assert purple.name == "RoyalAmethyst" && blue.name == "GammaBlue"
+    assert purple.accent_rgb == 0x974AE3 && blue.accent_rgb == 0x0092E7
+    assert preset_theme("CrimsonCarbonLight").accent_rgb == 0xDC1F3A
 }

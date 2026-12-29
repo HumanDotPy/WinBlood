@@ -126,7 +126,7 @@ static void draw(HWND h,HDC dc,RECT r) {
     }
     if(!full) {
         RECT strip={0,usable,r.right,r.bottom};
-        SetDCBrushColor(mem,wb.surface); FillRect(mem,&strip,GetStockObject(DC_BRUSH));
+        wb_fill_vertical(mem,&strip,0,wb.surface_top,wb.surface_bottom);
         strip.left=16; strip.right-=16;
         SetTextColor(mem,wb.accent_text);
         WCHAR info[96];

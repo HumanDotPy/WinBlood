@@ -767,8 +767,7 @@ static void fm_paint(HWND hwnd) {
     HFONT icons=wb_symbols(fsc(16));
     FmTab *tab=&g_tabs[g_tab_cur];
     RECT chrome={0,fsc(40),W,fsc(128)};
-    SetDCBrushColor(mem,wb.surface);
-    FillRect(mem,&chrome,GetStockObject(DC_BRUSH));
+    wb_fill_vertical(mem,&chrome,0,wb.surface_top,wb.surface_bottom);
     // 1. Tab Strip
     g_tab_hit_cnt = 0;
     int tx = fsc(10);
@@ -777,7 +776,7 @@ static void fm_paint(HWND hwnd) {
     for (int i = 0; i < g_tab_cnt; ++i) {
         RECT tr = { tx, fsc(6), tx + tab_width-fsc(4), fsc(39) };
         int act = (i == g_tab_cur);
-        fm_draw_box(mem, tr, fsc(6), act ? wb.panel : wb.bg, act ? wb.border : wb.bg);
+        fm_draw_box(mem, tr, fsc(6), act ? wb.raised : wb.bg, act ? wb.border_subtle : wb.bg);
         WCHAR wl[280]={0}; MultiByteToWideChar(CP_UTF8, 0, g_tabs[i].label, -1, wl, 280);
         DrawIconEx(mem,tr.left+fsc(10),tr.top+fsc(8),folder_icon,fsc(16),fsc(16),0,NULL,DI_NORMAL);
         if(g_tab_cnt>1) wb_symbol(mem,icons,(RECT){tr.right-fsc(28),tr.top,tr.right,tr.bottom},0xe711,wb.muted);
@@ -789,7 +788,7 @@ static void fm_paint(HWND hwnd) {
     }
     if (g_tab_cnt < MAX_FM_TABS) {
         RECT nr = { tx, fsc(6), tx + fsc(28), fsc(32) };
-        fm_draw_box(mem, nr, fsc(6), wb.panel, wb.border);
+        fm_draw_box(mem, nr, fsc(6), wb.panel, wb.border_control);
         SelectObject(mem, g_fm_fb); SetTextColor(mem, wb.accent_text);
         DrawTextW(mem, L"+", -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         g_tab_hits[g_tab_hit_cnt++] = (FmHit){ nr, 100 };
@@ -800,14 +799,14 @@ static void fm_paint(HWND hwnd) {
     forward_rc=back_rc; OffsetRect(&forward_rc,fsc(40),0);
     g_rc_up=forward_rc; OffsetRect(&g_rc_up,fsc(40),0);
     refresh_rc=g_rc_up; OffsetRect(&refresh_rc,fsc(40),0);
-    wb_symbol(mem,icons,back_rc,0xe72b,tab->current?wb.text:wb.border);
-    wb_symbol(mem,icons,forward_rc,0xe72a,tab->current+1<tab->count?wb.text:wb.border);
+    wb_symbol(mem,icons,back_rc,0xe72b,tab->current?wb.text:wb.text_disabled);
+    wb_symbol(mem,icons,forward_rc,0xe72a,tab->current+1<tab->count?wb.text:wb.text_disabled);
     wb_symbol(mem,icons,g_rc_up,0xe74a,wb.text);
     wb_symbol(mem,icons,refresh_rc,0xe72c,wb.text);
     RECT address={fsc(174),fsc(47),W-fsc(238),fsc(81)};
     RECT filter={W-fsc(228),fsc(47),W-fsc(12),fsc(81)};
-    fm_draw_box(mem,address,fsc(8),wb.panel,GetFocus()==g_fm_addr?wb.accent:wb.border);
-    fm_draw_box(mem,filter,fsc(8),wb.panel,GetFocus()==g_fm_find?wb.accent:wb.border);
+    fm_draw_box(mem,address,fsc(8),wb.panel,GetFocus()==g_fm_addr?wb.focus_ring:wb.border_control);
+    fm_draw_box(mem,filter,fsc(8),wb.panel,GetFocus()==g_fm_find?wb.focus_ring:wb.border_control);
     wb_symbol(mem,icons,(RECT){filter.left,filter.top,filter.left+fsc(34),filter.bottom},0xe721,wb.muted);
     g_rc_newdir=(RECT){fsc(10),fsc(90),fsc(144),fsc(122)};
     g_rc_term=(RECT){fsc(150),fsc(90),fsc(322),fsc(122)};
@@ -819,7 +818,7 @@ static void fm_paint(HWND hwnd) {
     SelectObject(mem,g_fm_fn); SetTextColor(mem,wb.text);
     for(int k=0;k<4;k++) {
         RECT r=actions[k];
-        if(k==2&&g_show_hidden) fm_draw_box(mem,r,fsc(6),wb.selection,wb.accent);
+        if(k==2&&g_show_hidden) fm_draw_box(mem,r,fsc(6),wb.selection,wb.selection_rail);
         wb_symbol(mem,icons,(RECT){r.left,r.top,r.left+fsc(34),r.bottom},glyphs[k],k==0?wb.accent_text:wb.text);
         r.left+=fsc(36);
         DrawTextW(mem,labels[k],-1,&r,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
@@ -835,7 +834,7 @@ static void fm_paint(HWND hwnd) {
         if (!g_nav_paths[i][0]) ny += fsc(8);
         RECT nr = { fsc(8), ny, side_w - fsc(8), ny + fsc(32) };
         int act = (_stricmp(g_nav_paths[i], g_tabs[g_tab_cur].path) == 0);
-        if (act) fm_draw_box(mem, nr, fsc(5), wb.selection, wb.accent);
+        if (act) fm_draw_box(mem, nr, fsc(5), wb.selection, wb.selection_rail);
         WCHAR wl[64]; MultiByteToWideChar(CP_UTF8, 0, g_nav_labels[i], -1, wl, 63);
         if(nav_special[i]) {
             RECT ib={nr.left+fsc(9),nr.top+(fsc(32)-fsc(16))/2,nr.left+fsc(25),nr.top+(fsc(32)+fsc(16))/2};
@@ -854,7 +853,7 @@ static void fm_paint(HWND hwnd) {
     int lx0 = side_w + fsc(8), lx1 = W - fsc(10), ly0 = fsc(162), ly1 = H - fsc(28);
     g_rc_list_area = (RECT){ lx0, ly0, lx1, ly1 };
     RECT hdr = { lx0, fsc(130), lx1, fsc(161) };
-    HBRUSH hbr = CreateSolidBrush(wb.surface); FillRect(mem, &hdr, hbr); DeleteObject(hbr);
+    wb_fill_vertical(mem,&hdr,0,wb.surface_top,wb.surface_bottom);
     SelectObject(mem, g_fm_fb); SetTextColor(mem, wb.muted);
     int detail=W>=fsc(870);
     int name_end=lx1-fsc(detail?390:220);
@@ -902,7 +901,7 @@ static void fm_paint(HWND hwnd) {
         SetTextColor(mem,wb.text);
         if(sel) {
             RECT rail={lx0,y+fsc(5),lx0+fsc(3),y+rh-fsc(5)};
-            SetDCBrushColor(mem,wb.accent);
+            SetDCBrushColor(mem,wb.selection_rail);
             FillRect(mem,&rail,GetStockObject(DC_BRUSH));
         }
         DrawTextW(mem, wd, -1, &cn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);

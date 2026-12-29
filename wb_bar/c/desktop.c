@@ -588,7 +588,7 @@ static void paint_desktop(Display *d,HDC dc,RECT r) {
 
 static void paint_rail(Display *d,HDC dc,RECT r) {
     int w=r.right,h=r.bottom;
-    fill(dc,r,wb.surface);
+    wb_fill_vertical(dc,&r,0,wb.surface_top,wb.surface_bottom);
     fill(dc,(RECT){0,0,w,1},wb.border);
     int unit=px(d,42);
     d->start=(RECT){px(d,8),px(d,6),px(d,80),h-px(d,6)};
@@ -668,7 +668,7 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         t=&tasks[t->member];
         int on=t->h==GetForegroundWindow();
         box(dc,a,on?wb.selection:wb.panel,px(d,9));
-        if(on) fill(dc,(RECT){x+px(d,12),h-3,a.right-px(d,12),h},wb.accent);
+        if(on) fill(dc,(RECT){x+px(d,12),h-3,a.right-px(d,12),h},wb.selection_rail);
         a.left+=px(d,10); a.right-=px(d,8);
         if(group_size>1) {
             WCHAR number[12];

@@ -4,6 +4,7 @@ pub extern service Appearance {
     fn cache(slot: u8) -> u8 = "wb_native_cache"
     fn windows_light() -> u8 = "wb_native_light"
     fn set_palette(dark: u8, bg: u64, surface: u64, panel: u64, border: u64, text: u64, muted: u64, accent: u64, ok: u64, warn: u64, error: u64, radius: u64, height: u64, centered: u8, bottom: u8, opacity: u64, hide: u8, glass: u8) -> u8 = "wb_native_palette"
+    fn set_roles(roles: [u64], material: [u64], dark: u8, height: u64, centered: u8, bottom: u8, opacity: u64, hide: u8, glass: u8, accent_mode: u8, raw_accent: u64) -> u8 = "wb_native_theme_roles"
 }
 
 pub fn theme_path() -> str needs { std.sys.Fs, std.sys.Env } {
@@ -28,8 +29,18 @@ pub fn preview(t: wb_core.ThemeTokens) needs { Appearance } {
 }
 
 priv fn palette(t: wb_core.ThemeTokens, p: wb_core.ThemeTokens) needs { Appearance } {
-    let _ = Appearance.set_palette(if p.dark_mode { 1 } else { 0 }, p.bg_rgb, p.surface_rgb, p.surface2_rgb,
-        p.border_rgb, p.text_rgb, p.muted_rgb, t.accent_rgb, p.ok_rgb, p.warn_rgb, p.err_rgb,
-        t.corner_radius, t.bar_height_px, if t.bar_centered { 1 } else { 0 }, if t.bar_edge == "bottom" { 1 } else { 0 },
-        t.bar_opacity_pct, if t.bar_auto_hide { 1 } else { 0 }, if t.enable_gpu_glass { 1 } else { 0 })
+    let accent_mode = wb_core.accent_mode(t)
+    if p.role_tokens {
+        let roles = wb_core.role_values(p)
+        let material = wb_core.material_values(p)
+        let _ = Appearance.set_roles(roles.view_of(), material.view_of(), if p.dark_mode { 1 } else { 0 },
+            t.bar_height_px, if t.bar_centered { 1 } else { 0 }, if t.bar_edge == "bottom" { 1 } else { 0 },
+            t.bar_opacity_pct, if t.bar_auto_hide { 1 } else { 0 }, if t.enable_gpu_glass { 1 } else { 0 },
+            accent_mode, t.accent_rgb)
+    } else {
+        let _ = Appearance.set_palette(if p.dark_mode { 1 } else { 0 }, p.bg_rgb, p.surface_rgb, p.surface2_rgb,
+            p.border_rgb, p.text_rgb, p.muted_rgb, t.accent_rgb, p.ok_rgb, p.warn_rgb, p.err_rgb,
+            t.corner_radius, t.bar_height_px, if t.bar_centered { 1 } else { 0 }, if t.bar_edge == "bottom" { 1 } else { 0 },
+            t.bar_opacity_pct, if t.bar_auto_hide { 1 } else { 0 }, if t.enable_gpu_glass { 1 } else { 0 })
+    }
 }

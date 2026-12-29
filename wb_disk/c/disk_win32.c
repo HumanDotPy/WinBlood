@@ -506,7 +506,7 @@ static void paint_disk(HWND hwnd) {
         RECT tr=g_tiles[i].rc;
         if(IsRectEmpty(&tr)) continue;
         HBRUSH tb = CreateSolidBrush(i==selected_tile?wb.selection:kPal[i & 3]); FillRect(mem, &tr, tb); DeleteObject(tb);
-        SetDCBrushColor(mem,i==selected_tile?wb.accent:wb.border);
+        SetDCBrushColor(mem,i==selected_tile?wb.selection_rail:wb.border_control);
         FrameRect(mem,&tr,GetStockObject(DC_BRUSH));
         if ((tr.right - tr.left) > 54 && (tr.bottom - tr.top) > 26) {
             char sb[32]; fmt_gb(g_tiles[i].bytes,sb,sizeof(sb));

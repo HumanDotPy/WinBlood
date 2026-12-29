@@ -2,12 +2,19 @@
 #include <stdint.h>
 #include <windows.h>
 typedef struct {
-    COLORREF bg,surface,panel,border,text,muted,accent,on_accent,selection,ok,warn,error;
-    // Shared state roles: saturated accent is for fills/borders; accent_text is
-    // the contrast-safe ink on neutral surfaces; *_hi/*_lo are restrained gloss
-    // endpoints for primary controls. Apps never hardcode a palette accent.
-    COLORREF accent_text,accent_hi,accent_lo,selection_hi;
-    int dark,radius,height,centered,bottom,opacity,hide,glass,system_accent;
+    // Core/base roles. `border` aliases border_subtle for legacy painters.
+    COLORREF bg,surface,panel,raised,border_subtle,border,border_control,text,muted,text_disabled;
+    // Accent roles: raw fill for primary controls, contrast-safe ink for text/icons,
+    // restrained gloss endpoints and explicit pressed overlay.
+    COLORREF accent,accent_text,accent_hi,accent_lo,accent_pressed,on_accent;
+    COLORREF selection,selection_hi,selection_rail,focus_ring;
+    // Material endpoints and status pairs from explicit R&D roles (legacy derives).
+    COLORREF surface_top,surface_bottom,panel_top,panel_bottom;
+    COLORREF ok,warn,error,ok_bg,warn_bg,error_bg;
+    int dark,radius,radius_panel,radius_window,height,centered,bottom,opacity,hide,glass,system_accent;
+    int role_mode;              // 1 = explicit round-2 role palette, 0 = legacy derived palette
+    int accent_mode;            // explicit path: 0 preset roles, 1 custom raw accent, 2 Windows accent
+    COLORREF accent_raw;        // raw custom accent (accent_mode == 1)
 } WBPalette;
 extern WBPalette wb;
 int wb_refresh_colors(void);
@@ -26,16 +33,20 @@ static inline COLORREF wb_mix_color(COLORREF a,COLORREF b,int weight) {
                (GetBValue(a)*(16-weight)+GetBValue(b)*weight)/16);
 }
 
-// Restrained top-to-bottom material for primary controls and active states.
-// Uses only GDI (no extra link dependency) and respects the configured corner radius.
-static inline void wb_gloss_box(HDC dc,const RECT *rc,int radius,COLORREF top,COLORREF bottom,COLORREF border) {
+// Subtle two-endpoint fill used by the shared shell material. Keeps all GDI
+// painting in one clipped pass and never allocates per-pixel resources.
+static inline void wb_fill_vertical(HDC dc,const RECT *rc,int radius,COLORREF top,COLORREF bottom) {
     if(!dc||!rc||rc->right<=rc->left||rc->bottom<=rc->top) return;
     int h=rc->bottom-rc->top;
-    int bands=h<24?h:24;
+    int bands=h<36?h:36;
     if(bands<1) bands=1;
     int saved=SaveDC(dc);
-    HRGN clip=CreateRoundRectRgn(rc->left,rc->top,rc->right+1,rc->bottom+1,radius,radius);
-    if(clip){ExtSelectClipRgn(dc,clip,RGN_AND);DeleteObject(clip);}
+    if(radius>0) {
+        HRGN clip=CreateRoundRectRgn(rc->left,rc->top,rc->right+1,rc->bottom+1,radius,radius);
+        if(clip){ExtSelectClipRgn(dc,clip,RGN_AND);DeleteObject(clip);}
+    } else {
+        IntersectClipRect(dc,rc->left,rc->top,rc->right,rc->bottom);
+    }
     for(int i=0;i<bands;i++){
         int y0=rc->top+MulDiv(h,i,bands);
         int y1=rc->top+MulDiv(h,i+1,bands);
@@ -45,6 +56,12 @@ static inline void wb_gloss_box(HDC dc,const RECT *rc,int radius,COLORREF top,CO
         if(br){FillRect(dc,&band,br);DeleteObject(br);}
     }
     if(saved) RestoreDC(dc,saved);
+}
+
+// Restrained top-to-bottom material for primary controls and active states.
+static inline void wb_gloss_box(HDC dc,const RECT *rc,int radius,COLORREF top,COLORREF bottom,COLORREF border) {
+    if(!dc||!rc||rc->right<=rc->left||rc->bottom<=rc->top) return;
+    wb_fill_vertical(dc,rc,radius,top,bottom);
     HPEN pen=CreatePen(PS_SOLID,1,border);
     HGDIOBJ op=SelectObject(dc,pen),ob=SelectObject(dc,GetStockObject(NULL_BRUSH));
     RoundRect(dc,rc->left,rc->top,rc->right,rc->bottom,radius,radius);

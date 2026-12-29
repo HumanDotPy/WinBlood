@@ -1399,6 +1399,14 @@ static void draw_round_box(HDC mem, RECT r, int rad, COLORREF fill, COLORREF bor
     DeleteObject(br); DeleteObject(pen);
 }
 
+static void draw_round_box_fill(HDC mem, RECT r, int rad, COLORREF top, COLORREF bottom, COLORREF border) {
+    wb_fill_vertical(mem,&r,rad,top,bottom);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ op = SelectObject(mem, pen), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    RoundRect(mem, r.left, r.top, r.right, r.bottom, rad, rad);
+    SelectObject(mem, op); SelectObject(mem, ob); DeleteObject(pen);
+}
+
 static void draw_magnifier(HDC mem, int cx, int cy, int r, COLORREF col) {
     HPEN pen = CreatePen(PS_SOLID, sc(2) > 1 ? sc(2) : 2, col);
     HGDIOBJ op = SelectObject(mem, pen);
@@ -1434,7 +1442,7 @@ static void draw_gear_glyph(HDC mem, int cx, int cy, COLORREF col) {
 
 static void draw_toggle_pill(HDC mem, RECT r, int on) {
     if (on) wb_gloss_box(mem, &r, sc(12), wb.accent_hi, wb.accent_lo, wb.accent);
-    else draw_round_box(mem, r, sc(12), wb.border, wb.border);
+    else draw_round_box(mem, r, sc(12), wb.panel, wb.border_control);
     int h = r.bottom - r.top;
     int knob = h - sc(6);
     int kx = on ? (r.right - knob - sc(3)) : (r.left + sc(3));
@@ -1463,7 +1471,7 @@ static void paint_settings_panel(HDC mem, int W, int H) {
         -1, &sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     RECT close_rc = { W - sc(114), sc(20), W - sc(24), sc(48) };
-    draw_round_box(mem, close_rc, sc(6), wb.border, wb.border);
+    draw_round_box(mem, close_rc, sc(6), wb.panel, wb.border_control);
     SelectObject(mem, g_font_badge);
     SetTextColor(mem, wb.text);
     DrawTextW(mem, L"Done (Esc)", -1, &close_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1481,7 +1489,7 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     int row_h = sc(54);
     for (size_t i = 0; i < sizeof(kRows)/sizeof(*kRows); ++i) {
         RECT card = { sc(24), y, W - sc(24), y + row_h - sc(6) };
-        draw_round_box(mem, card, sc(8), wb.panel, wb.border);
+        draw_round_box_fill(mem, card, sc(8), wb.panel_top, wb.panel_bottom, wb.border_subtle);
 
         RECT tr = { card.left + sc(16), card.top + sc(6), card.right - sc(140), card.top + sc(26) };
         SelectObject(mem, g_font_title);
@@ -1511,7 +1519,7 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     int bw1 = sc(160), bw2 = sc(160), bw3 = sc(125), bh = sc(34);
 
     RECT b1 = { bx, y, bx + bw1, y + bh };
-    draw_round_box(mem, b1, sc(6), wb.border, wb.panel);
+    draw_round_box(mem, b1, sc(6), wb.raised, wb.border_control);
     char clbl[64]; snprintf(clbl, sizeof(clbl), "Clear history (%d)", g_recent_count);
     WCHAR wclbl[64]; MultiByteToWideChar(CP_UTF8, 0, clbl, -1, wclbl, 63);
     SelectObject(mem, g_font_badge); SetTextColor(mem, wb.text);
@@ -1520,26 +1528,26 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     bx += bw1 + sc(12);
 
     RECT b2 = { bx, y, bx + bw2, y + bh };
-    draw_round_box(mem, b2, sc(6), wb.panel, wb.border);
+    draw_round_box(mem, b2, sc(6), wb.panel, wb.border_control);
     SetTextColor(mem, wb.accent_text);
     DrawTextW(mem, L"Windows Search", -1, &b2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     g_set_hits[g_set_hit_count++] = (HitBox){ b2, SET_HIT_WIN_SET };
     bx += bw2 + sc(12);
 
     RECT b3 = { bx, y, bx + bw3, y + bh };
-    draw_round_box(mem, b3, sc(6), wb.panel, wb.border);
+    draw_round_box(mem, b3, sc(6), wb.panel, wb.border_control);
     DrawTextW(mem, L"Task Manager", -1, &b3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     g_set_hits[g_set_hit_count++] = (HitBox){ b3, SET_HIT_TASKMGR };
 
     RECT theme={bx+bw3+sc(12),y,W-sc(24),y+bh};
-    draw_round_box(mem,theme,sc(6),wb.panel,wb.border);
+    draw_round_box(mem,theme,sc(6),wb.panel,wb.border_control);
     DrawTextW(mem,L"Personalization",-1,&theme,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     g_set_hits[g_set_hit_count++]=(HitBox){theme,SET_HIT_THEME};
 
     // Index & Hotkey diagnostics card
     y += bh + sc(14);
     RECT diag = { sc(24), y, W - sc(24), H - sc(20) };
-    draw_round_box(mem, diag, sc(8), wb.bg, wb.border);
+    draw_round_box(mem, diag, sc(8), wb.bg, wb.border_subtle);
     char dtxt[512];
     snprintf(dtxt, sizeof(dtxt),
         "Index Service (ZrqFindSvc):  %s   |   Indexed entries: %llu   |   Live USN updates: +%llu   |   Catalog: %d apps/settings/tools\n"
@@ -1578,28 +1586,28 @@ static void paint_window(HWND hwnd) {
     SetRectEmpty(&preview_open); SetRectEmpty(&preview_actions);
     // 1. Top search bar frame
     RECT inp_box = { sc(16), sc(14), W - sc(16), sc(54) };
-    draw_round_box(mem, inp_box, sc(10), wb.panel, wb.border);
+    draw_round_box_fill(mem, inp_box, sc(10), wb.panel_top, wb.panel_bottom, wb.border_control);
     RECT underline={sc(21),sc(52),W-sc(21),sc(54)};
-    SetDCBrushColor(mem,GetFocus()==g_edit?wb.accent:wb.border);
+    SetDCBrushColor(mem,GetFocus()==g_edit?wb.focus_ring:wb.border_subtle);
     FillRect(mem,&underline,GetStockObject(DC_BRUSH));
     draw_magnifier(mem, sc(32), sc(33), sc(6), wb.accent_text);
 
     // Right-side header controls: [Sort] [Preview] [Gear]
     g_btn_gear_rc = (RECT){ W - sc(54), sc(19), W - sc(22), sc(49) };
-    draw_round_box(mem, g_btn_gear_rc, sc(6), wb.panel, wb.border);
+    draw_round_box(mem, g_btn_gear_rc, sc(6), wb.panel, wb.border_control);
     draw_gear_glyph(mem, (g_btn_gear_rc.left + g_btn_gear_rc.right) / 2, (g_btn_gear_rc.top + g_btn_gear_rc.bottom) / 2, wb.text);
 
     g_btn_prev_rc = (RECT){ W - sc(146), sc(19), W - sc(62), sc(49) };
     draw_round_box(mem, g_btn_prev_rc, sc(6),
         g_settings.show_preview ? wb.selection : wb.panel,
-        g_settings.show_preview ? wb.accent : wb.border);
+        g_settings.show_preview ? wb.selection_rail : wb.border_control);
     SelectObject(mem, g_font_badge);
     SetTextColor(mem, g_settings.show_preview ? wb.accent_text : wb.muted);
     DrawTextW(mem, L"Preview", -1, &g_btn_prev_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     static const WCHAR* kSortW[4] = { L"Relevance", L"Size", L"Date", L"Name" };
     g_btn_sort_rc = (RECT){ W - sc(232), sc(19), W - sc(154), sc(49) };
-    draw_round_box(mem, g_btn_sort_rc, sc(6), wb.panel, wb.border);
+    draw_round_box(mem, g_btn_sort_rc, sc(6), wb.panel, wb.border_control);
     SetTextColor(mem, wb.accent_text);
     DrawTextW(mem, kSortW[g_sort_override & 3], -1, &g_btn_sort_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -1612,8 +1620,8 @@ static void paint_window(HWND hwnd) {
         int cw = (i == 0) ? sc(44) : (i == 4 ? sc(72) : sc(60));
         g_cat_rects[i] = (RECT){ cx, cy, cx + cw, cy + ch };
         int act = (g_active_cat == i);
-        if (act) wb_gloss_box(mem, &g_cat_rects[i], sc(12), wb.selection_hi, wb.selection, wb.accent);
-        else draw_round_box(mem, g_cat_rects[i], sc(12), wb.panel, wb.border);
+        if (act) wb_gloss_box(mem, &g_cat_rects[i], sc(12), wb.selection_hi, wb.selection, wb.selection_rail);
+        else draw_round_box(mem, g_cat_rects[i], sc(12), wb.panel, wb.border_control);
         SelectObject(mem, g_font_badge);
         SetTextColor(mem, act ? wb.accent_text : wb.muted);
         DrawTextW(mem, kCats[i], -1, &g_cat_rects[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1622,8 +1630,8 @@ static void paint_window(HWND hwnd) {
 
     int list_right = g_settings.show_preview ? (W - sc(370)) : (W - sc(16));
     hidden_button=(RECT){cx+sc(4),cy,cx+sc(148),cy+ch};
-    if(include_hidden) wb_gloss_box(mem,&hidden_button,sc(12),wb.selection_hi,wb.selection,wb.accent);
-    else draw_round_box(mem,hidden_button,sc(12),wb.panel,wb.border);
+    if(include_hidden) wb_gloss_box(mem,&hidden_button,sc(12),wb.selection_hi,wb.selection,wb.selection_rail);
+    else draw_round_box(mem,hidden_button,sc(12),wb.panel,wb.border_control);
     SetTextColor(mem,include_hidden?wb.accent_text:wb.text);
     DrawTextW(mem,include_hidden?L"✓ Include hidden":L"Include hidden",-1,&hidden_button,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
     cx=hidden_button.right;
@@ -1673,7 +1681,7 @@ static void paint_window(HWND hwnd) {
         const UiRow* r = &g_rows[idx];
         RECT rrect = { sc(12), list_top + i * row_h, list_right, list_top + (i + 1) * row_h - sc(2) };
         if (idx == g_selected) {
-            wb_gloss_box(mem, &rrect, sc(6), wb.selection_hi, wb.selection, wb.accent);
+            wb_gloss_box(mem, &rrect, sc(6), wb.selection_hi, wb.selection, wb.selection_rail);
             RECT bar = { rrect.left, rrect.top + sc(6), rrect.left + sc(3), rrect.bottom - sc(6) };
             HBRUSH acc = CreateSolidBrush(wb.accent_hi);
             FillRect(mem, &bar, acc);
@@ -1708,7 +1716,7 @@ static void paint_window(HWND hwnd) {
                 req_draw_argb_bitmap(mem, ico, icon_x, icon_y, icon_px, icon_px);
             } else {
                 RECT fb = { icon_x, icon_y, icon_x + icon_px, icon_y + icon_px };
-                draw_round_box(mem, fb, sc(5), wb.panel, wb.border);
+                draw_round_box(mem, fb, sc(5), wb.panel, wb.border_control);
                 SelectObject(mem, g_font_badge); SetTextColor(mem, wb.accent_text);
                 DrawTextW(mem, r->kind == REQ_KIND_SETTING ? L"S" : (r->kind == REQ_KIND_DIR ? L"D" : L"A"),
                     -1, &fb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1770,7 +1778,7 @@ static void paint_window(HWND hwnd) {
                 preview_open=(RECT){prc.left+sc(24),py+sc(166),prc.right-sc(24),py+sc(204)};
                 preview_actions=preview_open; OffsetRect(&preview_actions,0,sc(48));
                 wb_gloss_box(mem,&preview_open,sc(8),wb.accent_hi,wb.accent_lo,wb.accent);
-                draw_round_box(mem,preview_actions,sc(8),wb.panel,wb.border);
+                draw_round_box(mem,preview_actions,sc(8),wb.panel,wb.border_control);
                 SelectObject(mem,g_font_hdr); SetTextColor(mem,wb.on_accent);
                 DrawTextW(mem,L"Open",-1,&preview_open,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
                 SetTextColor(mem,wb.text);
@@ -1808,7 +1816,7 @@ static void paint_window(HWND hwnd) {
                 if (py + box_h + sc(40) > prc.bottom) box_h = prc.bottom - py - sc(40);
                 if (box_h > sc(48)) {
                     RECT tbox = { prc.left, py, prc.right, py + box_h };
-                    draw_round_box(mem, tbox, sc(6), wb.bg, wb.border);
+                    draw_round_box(mem, tbox, sc(6), wb.bg, wb.border_subtle);
                     double sx = (double)(box_w - sc(12)) / (double)g_rich_prev.thumb_w;
                     double sy = (double)(box_h - sc(12)) / (double)g_rich_prev.thumb_h;
                     double k = sx < sy ? sx : sy;

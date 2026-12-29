@@ -154,7 +154,7 @@ static void paint_bar(HWND hwnd) {
         RECT r={x,6,x+width,H-6};
         *buttons[i]=r;
         if(i==0) wb_gloss_box(mem,&r,wb.radius?wb.radius:0,wb.accent_hi,wb.accent_lo,wb.accent);
-        else if(i==1) bar_box(mem,r,8,wb.panel,wb.border);
+        else if(i==1) bar_box(mem,r,8,wb.panel,wb.border_control);
         COLORREF fg=i?wb.text:wb.on_accent;
         RECT icon=r;
         if(!compact) icon.right=x+35;
@@ -176,7 +176,7 @@ static void paint_bar(HWND hwnd) {
         g_wins[i].rc = (RECT){ x, 6, x + bw, H - 6 };
         bar_box(mem, g_wins[i].rc, 6,
             g_wins[i].active ? wb.selection : wb.surface,
-            g_wins[i].active ? wb.accent : wb.border);
+            g_wins[i].active ? wb.selection_rail : wb.border_control);
         RECT tr = { g_wins[i].rc.left + 8, g_wins[i].rc.top, g_wins[i].rc.right - 8, g_wins[i].rc.bottom };
         WCHAR wt[96]={0}; MultiByteToWideChar(CP_UTF8,0,g_wins[i].title,-1,wt,96);
         SelectObject(mem, g_wins[i].active ? g_bf_b : g_bf_n);
@@ -198,7 +198,7 @@ static void paint_bar(HWND hwnd) {
     DrawTextW(mem, wr, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     g_rc_close = (RECT){ W - 32, 8, W - 8, H - 8 };
-    bar_box(mem, g_rc_close, 5, wb.border, wb.panel);
+    bar_box(mem, g_rc_close, 5, wb.panel, wb.border_control);
     SetTextColor(mem, wb.text);
     DrawTextW(mem, L"×", -1, &g_rc_close, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
