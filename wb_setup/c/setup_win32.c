@@ -401,20 +401,20 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
         HDC dc=BeginPaint(h,&ps);
         SetBkMode(dc,TRANSPARENT);
         SetDCBrushColor(dc,wb.bg); FillRect(dc,&ps.rcPaint,GetStockObject(DC_BRUSH));
-        editor_label(dc,14,"Personalization",g_sf_h,wb.text);
-        draw_round(dc,(RECT){8,20,12,40},4,wb.accent,wb.accent);
-        editor_panel(dc,(RECT){24,56,656,158},wb.radius_panel,wb.surface_top,wb.surface_bottom,wb.border);
-        draw_txt(dc,g_sf_b,wb.text,(RECT){44,68,614,98},"WinBlood   /   Files",DT_VCENTER|DT_SINGLELINE);
-        draw_txt(dc,g_sf_n,wb.muted,(RECT){44,100,470,142},"Home    /    Documents    /    Projects",DT_VCENTER|DT_SINGLELINE);
-        RECT new_folder={480,101,634,137};
+        editor_label(dc,12,"Personalization",g_sf_h,wb.text);
+        draw_round(dc,(RECT){8,16,12,36},4,wb.accent,wb.accent);
+        editor_panel(dc,(RECT){24,48,656,136},wb.radius_panel,wb.surface_top,wb.surface_bottom,wb.border);
+        draw_txt(dc,g_sf_b,wb.text,(RECT){44,56,614,82},"WinBlood   /   Files",DT_VCENTER|DT_SINGLELINE);
+        draw_txt(dc,g_sf_n,wb.muted,(RECT){44,84,470,122},"Home    /    Documents    /    Projects",DT_VCENTER|DT_SINGLELINE);
+        RECT new_folder={480,86,634,122};
         wb_gloss_box(dc,&new_folder,wb.radius,wb.accent_hi,wb.accent_lo,wb.accent);
-        draw_txt(dc,g_sf_b,wb.on_accent,(RECT){480,101,634,137},"New folder",DT_VCENTER|DT_CENTER|DT_SINGLELINE);
-        editor_label(dc,164,"Family",g_sf_b,wb.text);
-        editor_label(dc,234,"Appearance mode",g_sf_b,wb.text);
-        editor_label(dc,304,"Accent and corners",g_sf_b,wb.text);
-        editor_label(dc,374,"Classic looks",g_sf_b,wb.text);
-        editor_label(dc,444,"Optional desktop bar",g_sf_b,wb.text);
-        editor_label(dc,558,save_error?"Could not save theme.json. Check folder permissions and retry.":"Reopen apps to apply changes. Bar settings only apply when you launch Bar.",g_sf_n,save_error?wb.error:wb.muted);
+        draw_txt(dc,g_sf_b,wb.on_accent,(RECT){480,86,634,122},"New folder",DT_VCENTER|DT_CENTER|DT_SINGLELINE);
+        editor_label(dc,144,"Family",g_sf_b,wb.text);
+        editor_label(dc,210,"Appearance mode",g_sf_b,wb.text);
+        editor_label(dc,276,"Accent and corners",g_sf_b,wb.text);
+        editor_label(dc,342,"Classic looks",g_sf_b,wb.text);
+        editor_label(dc,408,"Optional desktop bar",g_sf_b,wb.text);
+        editor_label(dc,516,save_error?"Could not save theme.json. Check folder permissions and retry.":"Reopen apps to apply changes. Bar settings only apply when you launch Bar.",g_sf_n,save_error?wb.error:wb.muted);
         EndPaint(h,&ps); return 0;
     }
     }
@@ -423,9 +423,10 @@ static LRESULT CALLBACK editor_proc(HWND h,UINT msg,WPARAM w,LPARAM l) {
 
 static void editor_button(int id,int x,int y,int width,const WCHAR *label) {
     HWND b=GetDlgItem(editor,id);
+    int h=(id==1||id==2)?36:34;
     if(!b) {
         b=CreateWindowExW(0,L"BUTTON",label,WS_VISIBLE|WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
-            x,y,width,36,editor,(HMENU)(INT_PTR)id,GetModuleHandleW(NULL),NULL);
+            x,y,width,h,editor,(HMENU)(INT_PTR)id,GetModuleHandleW(NULL),NULL);
         SendMessageW(b,WM_SETFONT,(WPARAM)g_sf_n,FALSE);
     } else SetWindowTextW(b,label);
 }
@@ -442,8 +443,19 @@ uint64_t wb_setup_edit(uint8_t family_idx,uint8_t legacy_idx,uint8_t mode,const 
         g_sf_h=CreateFontW(-24,0,0,0,600,0,0,0,1,0,0,5,0,L"Segoe UI");
         g_sf_b=CreateFontW(-16,0,0,0,600,0,0,0,1,0,0,5,0,L"Segoe UI");
         g_sf_n=CreateFontW(-14,0,0,0,400,0,0,0,1,0,0,5,0,L"Segoe UI");
+        // Compact 696x646 fits cleanly inside a 300%-DPI 4K TV work area (672 logical px).
+        int w=696,h=646,x=CW_USEDEFAULT,y=CW_USEDEFAULT;
+        POINT pt={0}; GetCursorPos(&pt);
+        MONITORINFO mi={sizeof(mi)};
+        if(GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi)) {
+            int mw=mi.rcWork.right-mi.rcWork.left,mh=mi.rcWork.bottom-mi.rcWork.top;
+            x=mi.rcWork.left+(mw-w)/2;
+            y=mi.rcWork.top+(mh-h)/2;
+            if(x<mi.rcWork.left) x=mi.rcWork.left;
+            if(y<mi.rcWork.top) y=mi.rcWork.top;
+        }
         editor=CreateWindowExW(WS_EX_CONTROLPARENT,wc.lpszClassName,L"WinBlood Personalization",
-            WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,696,698,NULL,NULL,wc.hInstance,NULL);
+            WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,x,y,w,h,NULL,NULL,wc.hInstance,NULL);
         if(!editor) return 0;
     }
     command=0; selected_family=family_idx; selected_legacy=legacy_idx; selected_mode=mode; custom_accent=custom; save_error=failed;
@@ -452,23 +464,23 @@ uint64_t wb_setup_edit(uint8_t family_idx,uint8_t legacy_idx,uint8_t mode,const 
     static const WCHAR *families[]={L"Blood",L"Amethyst",L"Gamma",L"Emerald",L"Amber"};
     static const WCHAR *modes[]={L"Follow Windows",L"Dark",L"Light"};
     static const WCHAR *legacy[]={L"Mint",L"Light",L"Terminal",L"Ruby",L"Classic"};
-    for(int i=0;i<5;i++) editor_button(10+i,24+i*127,194,122,families[i]);
-    for(int i=0;i<3;i++) editor_button(30+i,24+i*215,264,202,modes[i]);
-    editor_button(17,24,334,152,L"Preset accent");
-    editor_button(16,184,334,152,L"Windows accent");
-    editor_button(25,344,334,152,L"Custom color…");
-    editor_button(18,504,334,152,wb.radius?L"Rounded":L"Square");
-    for(int i=0;i<5;i++) editor_button(40+i,24+i*127,404,122,legacy[i]);
-    editor_button(19,24,474,152,wb.bottom?L"Bottom":L"Top");
-    editor_button(20,184,474,152,wb.centered?L"Centered":L"Left aligned");
+    for(int i=0;i<5;i++) editor_button(10+i,24+i*127,170,122,families[i]);
+    for(int i=0;i<3;i++) editor_button(30+i,24+i*215,236,202,modes[i]);
+    editor_button(17,24,302,152,L"Preset accent");
+    editor_button(16,184,302,152,L"Windows accent");
+    editor_button(25,344,302,152,L"Custom color…");
+    editor_button(18,504,302,152,wb.radius?L"Rounded":L"Square");
+    for(int i=0;i<5;i++) editor_button(40+i,24+i*127,368,122,legacy[i]);
+    editor_button(19,24,434,152,wb.bottom?L"Bottom":L"Top");
+    editor_button(20,184,434,152,wb.centered?L"Centered":L"Left aligned");
     WCHAR label[64];
-    swprintf(label,64,L"Height  %d px",wb.height); editor_button(21,344,474,152,label);
-    swprintf(label,64,L"Opacity  %d%%",wb.opacity); editor_button(22,504,474,152,label);
-    editor_button(23,24,515,152,wb.hide?L"Auto-hide on":L"Auto-hide off");
-    editor_button(24,184,515,152,wb.glass?L"Glass on":L"Glass off");
-    editor_button(26,344,515,312,L"Windows color settings");
-    editor_button(2,344,598,152,L"Cancel");
-    editor_button(1,504,598,152,L"Save");
+    swprintf(label,64,L"Height  %d px",wb.height); editor_button(21,344,434,152,label);
+    swprintf(label,64,L"Opacity  %d%%",wb.opacity); editor_button(22,504,434,152,label);
+    editor_button(23,24,474,152,wb.hide?L"Auto-hide on":L"Auto-hide off");
+    editor_button(24,184,474,152,wb.glass?L"Glass on":L"Glass off");
+    editor_button(26,344,474,312,L"Windows color settings");
+    editor_button(2,344,552,152,L"Cancel");
+    editor_button(1,504,552,152,L"Save");
     if(!IsWindowVisible(editor)) {
         ShowWindow(editor,SW_SHOW);
         if(family_idx<5) SetFocus(GetDlgItem(editor,10+family_idx));

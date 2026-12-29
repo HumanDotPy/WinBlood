@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$Payload,[switch]$Capture)
 $ErrorActionPreference='Stop'
 $bar=(Resolve-Path (Join-Path $Payload 'wb-bar.exe')).Path
 $work=Join-Path (Split-Path $PSScriptRoot) '.blood'
+New-Item -ItemType Directory -Force $work | Out-Null
 $driver=Join-Path $work 'test-desktop.exe'
 $registry='HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 function Read-ShellValue {

@@ -955,10 +955,28 @@ static void recreate_fonts_and_layout(void) {
     if (g_edit && g_hwnd) {
         RECT rc; GetClientRect(g_hwnd, &rc);
         int W = rc.right - rc.left;
+        int ew = W - sc(310);
+        if (ew < sc(120)) ew = sc(120);
         SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_font_input, TRUE);
-        MoveWindow(g_edit, sc(48), sc(21), W - sc(310), sc(26), TRUE);
+        MoveWindow(g_edit, sc(48), sc(21), ew, sc(26), TRUE);
         ShowWindow(g_edit, g_settings_open ? SW_HIDE : SW_SHOW);
     }
+}
+
+static int query_monitor_dpi(HMONITOR hmon) {
+    typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn fn = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        if (shcore) fn = (GetDpiForMonitorFn)GetProcAddress(shcore, "GetDpiForMonitor");
+    }
+    UINT dx = 0, dy = 0;
+    if (fn && hmon && SUCCEEDED(fn(hmon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 96) {
+        return (int)dx;
+    }
+    return g_dpi >= 96 ? g_dpi : 96;
 }
 
 static void resize_for_preview_state(void) {
@@ -966,14 +984,22 @@ static void resize_for_preview_state(void) {
     POINT pt; GetCursorPos(&pt);
     HMONITOR hmon = IsWindowVisible(g_hwnd)?MonitorFromWindow(g_hwnd,MONITOR_DEFAULTTONEAREST):MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi; mi.cbSize = sizeof(mi); GetMonitorInfoW(hmon, &mi);
-    int w = sc(g_settings.show_preview ? 1120 : 820);
-    int h = sc(600);
     int mon_w = mi.rcWork.right - mi.rcWork.left;
     int mon_h = mi.rcWork.bottom - mi.rcWork.top;
+    int raw_dpi = query_monitor_dpi(hmon);
+    int fit_dpi = wb_layout_dpi(mon_w, mon_h, raw_dpi, g_settings.show_preview ? 960 : 720, 520);
+    if (fit_dpi != g_dpi) {
+        g_dpi = fit_dpi;
+        req_icon_cache_clear();
+    }
+    int w = sc(g_settings.show_preview ? 1120 : 820);
+    int h = sc(600);
     if (w > mon_w - sc(40)) w = mon_w - sc(40);
     if (h > mon_h - sc(40)) h = mon_h - sc(40);
     int x = mi.rcWork.left + (mon_w - w) / 2;
     int y = mi.rcWork.top + (mon_h - h) / 4;
+    if (x < mi.rcWork.left + 8) x = mi.rcWork.left + 8;
+    if (y < mi.rcWork.top + 8) y = mi.rcWork.top + 8;
     SetWindowPos(g_hwnd, HWND_TOPMOST, x, y, w, h, g_visible ? SWP_SHOWWINDOW : SWP_NOACTIVATE);
     recreate_fonts_and_layout();
 }
@@ -1949,12 +1975,41 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
             }
             break;
+        case WM_SIZE: {
+            if (g_edit) {
+                int W = LOWORD(lp);
+                int ew = W - sc(310);
+                if (ew < sc(120)) ew = sc(120);
+                MoveWindow(g_edit, sc(48), sc(21), ew, sc(26), TRUE);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         case WM_DPICHANGED: {
-            g_dpi = HIWORD(wp);
-            if (g_dpi < 96) g_dpi = 96;
-            req_icon_cache_clear();
             const RECT* nr = (const RECT*)lp;
-            if (nr) SetWindowPos(hwnd, NULL, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            int raw_dpi = HIWORD(wp);
+            if (raw_dpi < 96) raw_dpi = 96;
+            g_dpi = nr ? wb_move_dpi(nr, raw_dpi, g_settings.show_preview ? 960 : 720, 520) : raw_dpi;
+            req_icon_cache_clear();
+            if (nr) {
+                MONITORINFO mi; mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(MonitorFromRect(nr, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    int mw = mi.rcWork.right - mi.rcWork.left;
+                    int mh = mi.rcWork.bottom - mi.rcWork.top;
+                    int w = nr->right - nr->left;
+                    int h = nr->bottom - nr->top;
+                    if (w > mw - 16) w = mw - 16;
+                    if (h > mh - 16) h = mh - 16;
+                    int x = nr->left, y = nr->top;
+                    if (x < mi.rcWork.left + 8) x = mi.rcWork.left + 8;
+                    if (y < mi.rcWork.top + 8) y = mi.rcWork.top + 8;
+                    if (x + w > mi.rcWork.right - 8) x = mi.rcWork.right - 8 - w;
+                    if (y + h > mi.rcWork.bottom - 8) y = mi.rcWork.bottom - 8 - h;
+                    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                } else {
+                    SetWindowPos(hwnd, NULL, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             recreate_fonts_and_layout();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;

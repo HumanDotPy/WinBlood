@@ -76,6 +76,70 @@ static BOOL CALLBACK check_monitor(HMONITOR monitor,HDC dc,LPRECT area,LPARAM pa
     ShowWindow(app,SW_RESTORE);
     return stable==4;
 }
+static BOOL CALLBACK check_search_monitor(HMONITOR monitor,HDC dc,LPRECT area,LPARAM param) {
+    HWND search=(HWND)param,rail=NULL;
+    while((rail=FindWindowExW(NULL,rail,NULL,L"WinBlood Taskbar"))) {
+        if(MonitorFromWindow(rail,MONITOR_DEFAULTTONULL)==monitor) break;
+    }
+    RECT bar,sr,er,cr;
+    if(!rail||!GetWindowRect(rail,&bar)) return FALSE;
+    UINT rdpi=GetDpiForWindow(rail);
+    int mw=area->right-area->left,mh=bar.top-area->top;
+    int w=MulDiv(820,(int)rdpi,96),h=MulDiv(600,(int)rdpi,96);
+    if(w>mw-16) w=mw-16;
+    if(h>mh-16) h=mh-16;
+    SetWindowPos(search,HWND_TOPMOST,area->left+(mw-w)/2,area->top+(mh-h)/4,w,h,SWP_NOACTIVATE);
+    int ok=0;
+    for(int i=0;i<40;i++) {
+        Sleep(40);
+        if(!GetWindowRect(search,&sr)||!GetClientRect(search,&cr)) continue;
+        HWND sedit=FindWindowExW(search,NULL,L"EDIT",NULL);
+        if(!sedit||!GetWindowRect(sedit,&er)) continue;
+        UINT sdpi=GetDpiForWindow(search);
+        if(sdpi==rdpi&&sr.left>=area->left&&sr.right<=area->right&&
+           sr.top>=area->top&&sr.bottom<=bar.top&&
+           er.left>=sr.left&&er.right<=sr.right&&er.bottom<=sr.bottom) {
+            printf("Search Monitor (%ld,%ld) DPI %u popup %u rect %ldx%ld OK\n",
+                area->left,area->top,rdpi,sdpi,sr.right-sr.left,sr.bottom-sr.top);
+            ok=1;
+            break;
+        }
+    }
+    return ok;
+}
+static int check_start_all_monitors(HWND controller) {
+    LRESULT count=SendMessageW(controller,WM_APP+96,(WPARAM)-1,0);
+    if(count<1) return 0;
+    for(LRESULT idx=0;idx<count;idx++) {
+        if(!SendMessageW(controller,WM_APP+96,(WPARAM)idx,0)) return 0;
+        HWND menu=await_window(L"WinBloodStart");
+        if(!menu) return 0;
+        Sleep(80);
+        RECT mr,br;
+        if(!GetWindowRect(menu,&mr)) return 0;
+        HMONITOR mon=MonitorFromWindow(menu,MONITOR_DEFAULTTONULL);
+        MONITORINFO mi={sizeof(mi)};
+        if(!mon||!GetMonitorInfoW(mon,&mi)) return 0;
+        HWND rail=NULL;
+        while((rail=FindWindowExW(NULL,rail,NULL,L"WinBlood Taskbar"))) {
+            if(MonitorFromWindow(rail,MONITOR_DEFAULTTONULL)==mon) break;
+        }
+        if(!rail||!GetWindowRect(rail,&br)) return 0;
+        UINT rdpi=GetDpiForWindow(rail),mdpi=GetDpiForWindow(menu);
+        HWND medit=FindWindowExW(menu,NULL,L"EDIT",NULL);
+        RECT er;
+        if(!medit||!GetWindowRect(medit,&er)) return 0;
+        printf("Start Display %lld (%ld,%ld) DPI %u menu %u rect %ldx%ld\n",
+            (long long)idx,mi.rcMonitor.left,mi.rcMonitor.top,rdpi,mdpi,
+            mr.right-mr.left,mr.bottom-mr.top);
+        if(mdpi!=rdpi||mr.left<mi.rcMonitor.left||mr.right>mi.rcMonitor.right||
+           mr.top<mi.rcMonitor.top||mr.bottom>br.top||
+           er.left<mr.left||er.right>mr.right||er.bottom>mr.bottom) return 0;
+        ShowWindowAsync(menu,SW_HIDE);
+        for(int i=0;i<30&&IsWindowVisible(menu);i++) Sleep(30);
+    }
+    return 1;
+}
 int wmain(int argc,WCHAR **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(argc<2) return 1;
@@ -181,10 +245,12 @@ int wmain(int argc,WCHAR **argv) {
     puts("Two Files processes grouped, Task Manager kept separate.");
     if(!EnumDisplayMonitors(NULL,NULL,check_monitor,(LPARAM)files)) return error(36);
     if(!EnumDisplayMonitors(NULL,NULL,check_monitor,(LPARAM)task)) return error(37);
+    if(!check_start_all_monitors(controller)) return error(38);
     HWND tray=FindWindowW(L"ZrqGovTrayWndClassV2",NULL);
     if(!tray||!PostMessageW(tray,WM_COMMAND,2002,0)) return error(31);
     search=await_window(L"ZrqFindPopupClass");
     if(!search) return error(32);
+    if(!EnumDisplayMonitors(NULL,NULL,check_search_monitor,(LPARAM)search)) return error(39);
     DWORD search_pid=0;
     GetWindowThreadProcessId(search,&search_pid);
     HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,search_pid);

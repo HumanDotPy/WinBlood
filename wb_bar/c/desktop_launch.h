@@ -65,25 +65,50 @@ static HRESULT shell_open(const WCHAR *path) {
     DWORD error=GetLastError();
     return error?HRESULT_FROM_WIN32(error):E_FAIL;
 }
-static HRESULT open_shortcut(const WCHAR *path,const WCHAR *label) {
+static int expand_env_path(const WCHAR *src,WCHAR *dst,size_t cap) {
+    if(!src||!dst||!cap) return 0;
+    if(!wcschr(src,L'%')) return SUCCEEDED(StringCchCopyW(dst,cap,src));
+    DWORD n=ExpandEnvironmentStringsW(src,dst,(DWORD)cap);
+    if(!n||n>=cap||wcschr(dst,L'%')) return 0;
+    return 1;
+}
+// Classify a shortcut/target without launching it:
+//   0 = ShellExecuteExW fallback
+//   1 = direct CreateProcessW on current thread desktop
+//   2 = direct IApplicationActivationManager::ActivateApplication
+static int resolve_shortcut_plan(const WCHAR *path,const WCHAR *label,
+    WCHAR *target_out,size_t target_cap,WCHAR *args_out,size_t args_cap,
+    WCHAR *dir_out,size_t dir_cap,int *show_out,WCHAR *app_out,size_t app_cap) {
+    if(target_out&&target_cap) target_out[0]=0;
+    if(args_out&&args_cap) args_out[0]=0;
+    if(dir_out&&dir_cap) dir_out[0]=0;
+    if(app_out&&app_cap) app_out[0]=0;
+    if(show_out) *show_out=SW_SHOWNORMAL;
+    if(!path||!*path) return 0;
+    static const WCHAR apps_prefix[]=L"shell:AppsFolder\\";
+    if(!_wcsnicmp(path,apps_prefix,ARRAYSIZE(apps_prefix)-1)) {
+        const WCHAR *aumid=path+ARRAYSIZE(apps_prefix)-1;
+        if(*aumid&&app_out&&SUCCEEDED(StringCchCopyW(app_out,app_cap,aumid))) return 2;
+        return 0;
+    }
     const WCHAR *ext=wcsrchr(path,L'.');
-    if(!ext||_wcsicmp(ext,L".lnk")) return shell_open(path);
+    if(!ext||_wcsicmp(ext,L".lnk")) return 0;
     IShellLinkW *link=NULL;
     IPersistFile *file=NULL;
     HRESULT hr=CoCreateInstance(&CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,&IID_IShellLinkW,(void**)&link);
-    if(FAILED(hr)) return shell_open(path);
+    if(FAILED(hr)) return 0;
     hr=IShellLinkW_QueryInterface(link,&IID_IPersistFile,(void**)&file);
     if(SUCCEEDED(hr)) {
         hr=IPersistFile_Load(file,path,STGM_READ);
         IPersistFile_Release(file);
     }
-    WCHAR target[2048]={0},args[8192]={0},dir[2048]={0};
+    WCHAR raw_target[2048]={0},args[8192]={0},raw_dir[2048]={0};
     int show=SW_SHOWNORMAL;
     DWORD flags=0;
     IShellLinkDataList *data=NULL;
-    if(SUCCEEDED(hr)) hr=IShellLinkW_GetPath(link,target,ARRAYSIZE(target),NULL,SLGP_RAWPATH);
+    if(SUCCEEDED(hr)) hr=IShellLinkW_GetPath(link,raw_target,ARRAYSIZE(raw_target),NULL,SLGP_RAWPATH);
     if(SUCCEEDED(hr)) hr=IShellLinkW_GetArguments(link,args,ARRAYSIZE(args));
-    if(SUCCEEDED(hr)) hr=IShellLinkW_GetWorkingDirectory(link,dir,ARRAYSIZE(dir));
+    if(SUCCEEDED(hr)) hr=IShellLinkW_GetWorkingDirectory(link,raw_dir,ARRAYSIZE(raw_dir));
     if(SUCCEEDED(hr)) hr=IShellLinkW_GetShowCmd(link,&show);
     if(SUCCEEDED(hr)) hr=IShellLinkW_QueryInterface(link,&IID_IShellLinkDataList,(void**)&data);
     if(SUCCEEDED(hr)) {
@@ -91,17 +116,35 @@ static HRESULT open_shortcut(const WCHAR *path,const WCHAR *label) {
         IShellLinkDataList_Release(data);
     }
     IShellLinkW_Release(link);
+    if(FAILED(hr)||(flags&(SLDF_RUNAS_USER|SLDF_HAS_DARWINID))||wcslen(args)>=ARRAYSIZE(args)-1) return 0;
+    WCHAR target[2048]={0},dir[2048]={0};
+    if(!expand_env_path(raw_target,target,ARRAYSIZE(target))) return 0;
+    if(*raw_dir&&!expand_env_path(raw_dir,dir,ARRAYSIZE(dir))) return 0;
     ext=wcsrchr(target,L'.');
-    if(FAILED(hr)||!ext||_wcsicmp(ext,L".exe")||target[1]!=L':'||target[2]!=L'\\'||
-       flags&(SLDF_RUNAS_USER|SLDF_HAS_DARWINID)||wcschr(target,L'%')||wcschr(dir,L'%')||
-       wcslen(args)>=ARRAYSIZE(args)-1) return shell_open(path);
-    WCHAR app[256];
-    if(!*args&&package_link(target,label,app,ARRAYSIZE(app))) return activate_package(app);
+    if(!ext||_wcsicmp(ext,L".exe")||target[1]!=L':'||target[2]!=L'\\') return 0;
+    WCHAR app[256]={0};
+    if(!*args&&package_link(target,label,app,ARRAYSIZE(app))) {
+        if(app_out&&SUCCEEDED(StringCchCopyW(app_out,app_cap,app))) return 2;
+        return 0;
+    }
+    if(target_out&&FAILED(StringCchCopyW(target_out,target_cap,target))) return 0;
+    if(args_out&&FAILED(StringCchCopyW(args_out,args_cap,args))) return 0;
+    if(dir_out&&FAILED(StringCchCopyW(dir_out,dir_cap,dir))) return 0;
+    if(show_out) *show_out=show;
+    return 1;
+}
+static HRESULT open_shortcut(const WCHAR *path,const WCHAR *label) {
+    WCHAR target[2048]={0},args[8192]={0},dir[2048]={0},app[256]={0};
+    int show=SW_SHOWNORMAL;
+    int plan=resolve_shortcut_plan(path,label,target,ARRAYSIZE(target),args,ARRAYSIZE(args),
+        dir,ARRAYSIZE(dir),&show,app,ARRAYSIZE(app));
+    if(plan==2) return activate_package(app);
+    if(plan!=1) return shell_open(path);
     WCHAR cmd[10300],desktop[80];
     DWORD size;
     if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,desktop,sizeof(desktop),&size))
         return HRESULT_FROM_WIN32(GetLastError());
-    hr=StringCchPrintfW(cmd,ARRAYSIZE(cmd),L"\"%ls\" %ls",target,args);
+    HRESULT hr=StringCchPrintfW(cmd,ARRAYSIZE(cmd),L"\"%ls\" %ls",target,args);
     if(FAILED(hr)) return hr;
     STARTUPINFOW si={.cb=sizeof(si),.lpDesktop=desktop,.dwFlags=STARTF_USESHOWWINDOW,.wShowWindow=(WORD)show};
     PROCESS_INFORMATION pi={0};

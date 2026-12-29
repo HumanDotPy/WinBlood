@@ -556,9 +556,13 @@ static void toggle_start(Display *d) {
     if(rows>11) rows=11;
     if(rows<1) rows=1;
     int height=px(d,150)+rows*px(d,38);
+    int max_h=a.bottom-a.top-d->h-16;
+    if(height>max_h&&max_h>px(d,160)) height=max_h;
     int width=px(d,432);
     if(width>a.right-a.left-16) width=a.right-a.left-16;
-    SetWindowPos(start,HWND_TOPMOST,a.left+8,a.bottom-d->h-height-8,width,height,SWP_SHOWWINDOW);
+    int y=a.bottom-d->h-height-8;
+    if(y<a.top+8) y=a.top+8;
+    SetWindowPos(start,HWND_TOPMOST,a.left+8,y,width,height,SWP_SHOWWINDOW);
     MoveWindow(edit,px(d,24),px(d,52),width-px(d,48),px(d,24),TRUE);
     SendMessageW(edit,WM_SETFONT,(WPARAM)d->regular,TRUE);
     SetWindowTextW(edit,L"");
@@ -946,8 +950,16 @@ static void calendar_popup(Display *d) {
     if(IsWindowVisible(calendar)) { ShowWindow(calendar,SW_HIDE); return; }
     RECT r={0};
     SendMessageW(calendar,MCM_GETMINREQRECT,0,(LPARAM)&r);
-    SetWindowPos(calendar,HWND_TOPMOST,d->bounds.right-r.right-8,d->bounds.bottom-d->h-r.bottom-8,
-        r.right,r.bottom,SWP_SHOWWINDOW);
+    int cw=r.right,ch=r.bottom;
+    int max_w=d->bounds.right-d->bounds.left-16;
+    int max_h=d->bounds.bottom-d->bounds.top-d->h-16;
+    if(cw>max_w&&max_w>120) cw=max_w;
+    if(ch>max_h&&max_h>120) ch=max_h;
+    int cx=d->bounds.right-cw-8;
+    int cy=d->bounds.bottom-d->h-ch-8;
+    if(cx<d->bounds.left+8) cx=d->bounds.left+8;
+    if(cy<d->bounds.top+8) cy=d->bounds.top+8;
+    SetWindowPos(calendar,HWND_TOPMOST,cx,cy,cw,ch,SWP_SHOWWINDOW);
     SetForegroundWindow(calendar);
     SetFocus(calendar);
 }
@@ -1164,6 +1176,15 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     }
     // Block only a disposable test host, never the interactive desktop.
     if(testing==3&&m==WM_APP+97) { Sleep(15000); return 0; }
+    if(testing&&m==WM_APP+96) {
+        if(w==(WPARAM)-1) return ndisplays;
+        if((int)w>=0&&(int)w<ndisplays) {
+            if(IsWindowVisible(start)) ShowWindow(start,SW_HIDE);
+            toggle_start(&displays[(int)w]);
+            return 1;
+        }
+        return 0;
+    }
     if(testing&&m==WM_APP+99) {
         int groups=0;
         for(int i=0;i<ntasks;i++) if(tasks[i].group_size) groups++;
