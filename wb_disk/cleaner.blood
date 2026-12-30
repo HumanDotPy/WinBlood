@@ -76,7 +76,8 @@ pub fn scan_clean_dir(
 }
 
 /// Model only. Real filesystem operations require handle-bound removal and atomic no-clobber restore.
-pub fn quarantine_file(
+priv fn quarantine_file(
+    safe_file: str -> bool,
     quarantine_root: str,
     ledger_path: str,
     src_path: str,
@@ -84,6 +85,9 @@ pub fn quarantine_file(
     now_unix: u64,
     seq: u64
 ) -> Result<QuarantineEntry, str> needs { std.sys.Fs } {
+    if !safe_file(src_path) { return .Err("Unsafe quarantine source") }
+    let st = std.sys.Fs.lstat(src_path) ?? return .Err("Cannot inspect source")
+    if st.kind != std.sys.FileKind.File { return .Err("Quarantine requires a regular file") }
     let data = try { std.sys.Fs.read(src_path)? } catch {
         std.sys.IoError { .. } => return .Err("Cannot read file (may be in use): $src_path")
     }
@@ -115,6 +119,7 @@ pub fn quarantine_file(
     if !save_ledger(ledger_path, led) { return .Err("Cannot persist ledger. Source retained") }
     let current = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return .Err("Cannot recheck source") }
     if wb_core.sha256_hex(current) != ent.sha256 { return .Err("Source changed. Both copies retained") }
+    if !safe_file(src_path) { return .Err("Source path changed. Both copies retained") }
     let _ = try { std.sys.Fs.remove(src_path)? } catch { std.sys.IoError { .. } => return .Err("Source locked. Both copies retained") }
     .Ok(ent)
 }

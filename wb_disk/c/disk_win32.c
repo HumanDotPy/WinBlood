@@ -31,13 +31,14 @@ static uint64_t now_unix_sec(void) {
 
 static int is_onedrive_wide(const WCHAR* name) {
     if (!name || !name[0]) return 0;
-    if (_wcsicmp(name, L"OneDrive") == 0) return 1;
-    if (_wcsnicmp(name, L"OneDrive - ", 11) == 0) return 1;
+    if (_wcsnicmp(name, L"OneDrive", 8) == 0) return 1;
     return 0;
 }
 
 static int is_system_skip_dir(const WCHAR* name) {
-    return _wcsicmp(name, L"Windows") == 0 ||
+    return _wcsicmp(name, L"Users") == 0 ||
+           _wcsicmp(name, L"ProgramData") == 0 ||
+           _wcsicmp(name, L"Windows") == 0 ||
            _wcsicmp(name, L"Program Files") == 0 ||
            _wcsicmp(name, L"Program Files (x86)") == 0 ||
            _wcsicmp(name, L"$Recycle.Bin") == 0 ||
@@ -220,11 +221,58 @@ static void strip_tabs_newlines(char* s) {
     for (; *s; ++s) if (*s == '\t' || *s == '\r' || *s == '\n') *s = ' ';
 }
 
+// Existing sources must resolve to the exact long DOS path supplied by
+// the caller. Never follow a junction to establish an ancestor's identity.
+static int cleanup_path(const uint8_t *src, size_t len, int directory, WCHAR *path) {
+    if (!src || len < 4 || len >= 4 * MAX_PATH || memchr(src, 0, len)) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)src,
+                                (int)len, path, MAX_PATH - 2);
+    if (n < 4 || !((path[0] >= 'A' && path[0] <= 'Z') ||
+                   (path[0] >= 'a' && path[0] <= 'z')) || path[1] != ':') return 0;
+    for (int i = 0; i < n; ++i) if (path[i] == '/') path[i] = '\\';
+    path[n] = path[n+1] = 0;
+    if (path[2] != '\\' || wcspbrk(path + 3, L":*?\"<>|~")) return 0;
+    WCHAR drive[] = L"C:\\";
+    drive[0] = path[0];
+    if (GetDriveTypeW(drive) != DRIVE_FIXED) return 0;
+    WCHAR *part = path + 3;
+    for (WCHAR *end = part; ; end++) {
+        if (*end && *end != '\\') {
+            if (*end < 32) return 0;
+            continue;
+        }
+        if (end == part || end[-1] == '.' || end[-1] == ' ') return 0;
+        int last = !*end;
+        *end = 0;
+        if (is_system_skip_dir(part)) return 0;
+        HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        WCHAR resolved[MAX_PATH + 8];
+        BY_HANDLE_FILE_INFORMATION info;
+        DWORD size = GetFinalPathNameByHandleW(h, resolved, MAX_PATH + 8, FILE_NAME_NORMALIZED);
+        int ok = size > 4 && size < MAX_PATH + 8 && !wcsncmp(resolved, L"\\\\?\\", 4) &&
+            CompareStringOrdinal(resolved + 4, -1, path, -1, TRUE) == CSTR_EQUAL &&
+            GetFileInformationByHandle(h, &info) && GetFileType(h) == FILE_TYPE_DISK &&
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == (!last || directory);
+        CloseHandle(h);
+        if (!ok || last) return ok;
+        *end = '\\';
+        part = end + 1;
+    }
+}
+
+int32_t wb_disk_safe_source(const uint8_t *src, size_t len, uint8_t directory) {
+    WCHAR path[MAX_PATH];
+    return cleanup_path(src, len, directory != 0, path);
+}
+
 static void walk_cleanup_rec(
     const WCHAR* dir_w,
     const char* dir_u8,
     const char* parent_name,
-    uint64_t now_u,
+    uint64_t now_u, uint64_t stale_days,
     int depth,
     char* dst,
     size_t cap,
@@ -270,7 +318,7 @@ static void walk_cleanup_rec(
         _snwprintf(git_f, 1099, L"%ls\\.git", sub_w);
         git_f[1099] = L'\0';
         DWORD ga = GetFileAttributesW(git_f);
-        if (ga != INVALID_FILE_ATTRIBUTES && !(ga & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (age_days >= stale_days && ga != INVALID_FILE_ATTRIBUTES && !(ga & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
             HANDLE gh = CreateFileW(git_f, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             if (gh != INVALID_HANDLE_VALUE) {
                 char gbuf[384]; DWORD gr = 0;
@@ -290,6 +338,7 @@ static void walk_cleanup_rec(
         }
 
         if (is_artifact_dir_w(fd.cFileName) || is_cache_dir_w(fd.cFileName)) {
+            if (age_days < stale_days) continue;
             uint64_t b = 0, fc = 0;
             sum_subtree(sub_w, &b, &fc, 0);
             if (b > 0) {
@@ -303,13 +352,13 @@ static void walk_cleanup_rec(
             continue;
         }
 
-        walk_cleanup_rec(sub_w, sub_u8, nm, now_u, depth + 1, dst, cap, pos, emitted);
+        walk_cleanup_rec(sub_w, sub_u8, nm, now_u, stale_days, depth + 1, dst, cap, pos, emitted);
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
 }
 
 int32_t wb_disk_scan_cleanup_tsv(const uint8_t* root_u8, size_t rlen, uint64_t stale_days, uint8_t* out_buf, size_t out_cap) {
-    (void)stale_days;
+    if (stale_days > 36500 || !wb_disk_safe_source(root_u8, rlen, 1)) return 0;
     if (!root_u8 || rlen == 0 || !out_buf || out_cap < 128) return 0;
     char root[4096];
     if (rlen >= sizeof(root)) return 0;
@@ -319,23 +368,14 @@ int32_t wb_disk_scan_cleanup_tsv(const uint8_t* root_u8, size_t rlen, uint64_t s
     const char* base = strrchr(root, '\\');
     const char* owner = (base && base[1]) ? (base + 1) : root;
     size_t pos = 0; int emitted = 0;
-    walk_cleanup_rec(wroot, root, owner, now_unix_sec(), 0, (char*)out_buf, out_cap, &pos, &emitted);
+    walk_cleanup_rec(wroot, root, owner, now_unix_sec(), stale_days, 0, (char*)out_buf, out_cap, &pos, &emitted);
     out_buf[pos] = '\0';
     return (int32_t)pos;
 }
 
 int32_t wb_disk_recycle_path(const uint8_t* path_u8, size_t plen) {
-    if (!path_u8 || plen < 4 || plen >= 3800) return -1;
-    char p[4096];
-    memcpy(p, path_u8, plen); p[plen] = '\0';
-    // Defense in depth: refuse drive roots, Windows, OneDrive, traversal
-    if (strstr(p, "..") != NULL) return -2;
-    WCHAR wp[4096];
-    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, -1, wp, 4094);
-    if (wn <= 3) return -3;
-    for (int i = 0; i < wn; ++i) if (wp[i] == L'/') wp[i] = L'\\';
-    wp[wn] = L'\0'; // double NUL terminator required by SHFileOperationW!
-    if (wcsstr(wp, L"\\Windows") || wcsstr(wp, L"\\OneDrive")) return -4;
+    WCHAR wp[MAX_PATH];
+    if (!cleanup_path(path_u8, plen, 0, wp)) return -4;
 
     SHFILEOPSTRUCTW op;
     memset(&op, 0, sizeof(op));

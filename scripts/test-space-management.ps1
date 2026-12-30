@@ -4,7 +4,8 @@
 # NEVER invokes MSI repair APIs, and NEVER executes any real uninstall.
 param(
     [Parameter(Mandatory)][string]$DiskExe,
-    [Parameter(Mandatory)][string]$SetupExe
+    [string]$SetupExe,
+    [switch]$CleanupOnly
 )
 $ErrorActionPreference = 'Stop'
 
@@ -34,7 +35,8 @@ function Invoke-Cli([string]$Exe, [string[]]$ArgList, [int]$ExpectCode = 0) {
     return [pscustomobject]@{ Code = $code; Out = $txt; Err = $err; Ms = $sw.ElapsedMilliseconds }
 }
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ("wb-space-e2e-" + [guid]::NewGuid().ToString('N'))
+if (!$CleanupOnly -and !$SetupExe) { throw "Supply SetupExe or use -CleanupOnly" }
+$root = Join-Path (Resolve-Path "$PSScriptRoot/..") ("wb-space-e2e-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 
 try {
@@ -202,6 +204,33 @@ try {
     }
     Write-Host "  PASS: dry-run, scope-fence, protected-path block, SHA-256 quarantine+undo, and Recycle Bin verified"
 
+    if ($artCand.selected -or $depCand.selected -or $artCand.recommended_action -ne 'review_only') {
+        throw 'Directory was mutable'
+    }
+    (Get-Item $projTarget).LastWriteTime = (Get-Date).AddDays(-2)
+    (Get-Item $projNode).LastWriteTime = Get-Date
+    foreach ($days in 0,1,30) {
+        $probe = (Invoke-Cli $DiskExe @('space-scan',$ws,'--no-system-caches','--stale-days',$days,'--max-files','0')).Out | ConvertFrom-Json
+        if (@($probe.candidates).Count -ne @{0=3;1=2;30=1}[$days]) { throw "Age filter $days failed" }
+    }
+    foreach ($invalid in '-1','bad','36501','18446744073709551616') {
+        $null = Invoke-Cli $DiskExe @('space-scan',$ws,'--no-system-caches','--stale-days',$invalid) 2
+    }
+    $null = Invoke-Cli $DiskExe @('space-scan',$ws,'--no-system-caches','--stale-days') 2
+    $junction = Join-Path $ws 'junction'
+    $null = New-Item -ItemType Junction -Path $junction -Target $backup
+    try {
+        foreach ($target in $backup, (Join-Path $junction 'report_copy.txt'), (Join-Path $backup '..\backup\report_copy.txt')) {
+            $recPlan.candidates[0].path = $target
+            [IO.File]::WriteAllText($recPlanFile, ($recPlan | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+            foreach ($action in 'recycle','quarantine') {
+                $bad = Invoke-Cli $DiskExe @('plan-apply',$recPlanFile,'--apply','--scope',$ws,'--mode',$action,'--quarantine-dir',$qDir) 1
+                if (($bad.Out | ConvertFrom-Json).failed -ne 1) { throw "Accepted $target" }
+                if ((Get-FileHash $copyDoc).Hash -ne $origCopyHash) { throw 'Fixture damaged' }
+            }
+        }
+    } finally { [IO.Directory]::Delete($junction) }
+    if ($CleanupOnly) { Write-Host 'All isolated cleanup checks passed'; return }
     Write-Host "[5/8] Verifying Game Hibernation (read-only) & App Storage bridge"
     $gameRes = Invoke-Cli $DiskExe @('game-hibernation', '--min-days', '0', '--min-mb', '512')
     $games = $gameRes.Out | ConvertFrom-Json
