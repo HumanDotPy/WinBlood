@@ -42,7 +42,8 @@ jobs:
             if($LASTEXITCODE -or (Get-FileHash $File).Hash -ne $Digest){throw "Invalid $File"}
           }
           $tools = $env:RUNNER_TEMP
-          Get-Tool 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip' "$tools\blood.zip" '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
+          $pin = ./scripts/Assert-Blood.ps1 -PinOnly
+          Get-Tool "https://github.com/anomalyco/blood/releases/download/v$pin/blood-$pin-windows-x86_64.zip" "$tools\blood.zip" '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
           Expand-Archive "$tools\blood.zip" "$tools\blood"
           $bin=(Get-ChildItem "$tools\blood" -Recurse -Filter blood.exe -File | Select-Object -First 1).DirectoryName
           if(!$bin){throw 'Missing Blood compiler'}
@@ -63,7 +64,8 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         shell: pwsh
         run: |
-          blood --version
+          ./scripts/Assert-Blood.ps1
+          $env:BLOOD_PKG_CACHE = Join-Path $env:RUNNER_TEMP blood-pkg
           clang scripts/test-search-exclusions.c -o .blood/test-search-exclusions.exe
           if($LASTEXITCODE){throw 'Exclusions test build failed'}
           ./.blood/test-search-exclusions.exe
