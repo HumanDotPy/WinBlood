@@ -88,17 +88,164 @@ static int xfer_push_job(ManagedJob** arr, int* cnt, int* cap, const WCHAR* s, c
     return 1;
 }
 
+// Canonicalize a Windows path for containment checks:
+// - Normalizes `/` -> `\`, resolves `.` / `..` via GetFullPathNameW
+// - Resolves junctions, symlinks, SUBST drives and 8.3 names via GetFinalPathNameByHandleW
+//   on the deepest existing ancestor, then re-attaches non-existent suffix segments
+// - Strips `\\?\` (converting `\\?\UNC\` -> `\\`) and trailing `\` (except drive root `X:\`)
+static void xfer_strip_ext_and_trailing(WCHAR* buf) {
+    if (!wcsncmp(buf, L"\\\\?\\UNC\\", 8)) {
+        memmove(buf + 2, buf + 8, (wcslen(buf + 8) + 1) * sizeof(WCHAR));
+        buf[0] = L'\\'; buf[1] = L'\\';
+    } else if (!wcsncmp(buf, L"\\\\?\\", 4)) {
+        memmove(buf, buf + 4, (wcslen(buf + 4) + 1) * sizeof(WCHAR));
+    }
+    size_t len = wcslen(buf);
+    while (len > 3 && buf[len - 1] == L'\\') {
+        buf[--len] = L'\0';
+    }
+    // For UNC root or relative oddities, also trim trailing slash unless X:\
+    if (len == 3 && buf[1] == L':' && buf[2] == L'\\') return;
+    if (len > 1 && buf[len - 1] == L'\\' && !(len == 3 && buf[1] == L':')) {
+        buf[--len] = L'\0';
+    }
+}
+
+static int xfer_canonicalize_path(const WCHAR* raw, WCHAR* out, size_t cap) {
+    if (!raw || !raw[0] || !out || cap < 16) return 0;
+    WCHAR norm[2048];
+    size_t rlen = wcslen(raw);
+    if (rlen >= ARRAYSIZE(norm)) return 0;
+    for (size_t i = 0; i <= rlen; ++i) norm[i] = (raw[i] == L'/') ? L'\\' : raw[i];
+    // Strip \\?\ before GetFullPathNameW so relative segments resolve cleanly, then re-strip after
+    WCHAR full[2048];
+    const WCHAR* fp_in = norm;
+    if (!wcsncmp(fp_in, L"\\\\?\\UNC\\", 8)) {
+        WCHAR tmp_unc[2048];
+        if (wcslen(fp_in + 8) + 3 >= ARRAYSIZE(tmp_unc)) return 0;
+        tmp_unc[0] = L'\\'; tmp_unc[1] = L'\\';
+        wcscpy(tmp_unc + 2, fp_in + 8);
+        DWORD fn = GetFullPathNameW(tmp_unc, ARRAYSIZE(full), full, NULL);
+        if (fn == 0 || fn >= ARRAYSIZE(full)) return 0;
+    } else {
+        if (!wcsncmp(fp_in, L"\\\\?\\", 4)) fp_in += 4;
+        DWORD fn = GetFullPathNameW(fp_in, ARRAYSIZE(full), full, NULL);
+        if (fn == 0 || fn >= ARRAYSIZE(full)) return 0;
+    }
+    xfer_strip_ext_and_trailing(full);
+
+    // Walk up until we find the deepest existing ancestor so GetFinalPathNameByHandleW resolves junctions/reparse points
+    WCHAR probe[2048];
+    WCHAR suffix[2048];
+    wcscpy(probe, full);
+    suffix[0] = L'\0';
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (;;) {
+        WCHAR ext_probe[2100];
+        if (wcslen(probe) + 8 < ARRAYSIZE(ext_probe)) {
+            wcscpy(ext_probe, probe);
+            wb_extend(ext_probe, ARRAYSIZE(ext_probe));
+            h = CreateFileW(ext_probe, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        }
+        if (h != INVALID_HANDLE_VALUE) break;
+        // Split off the last component into suffix
+        WCHAR* sl = wcsrchr(probe, L'\\');
+        if (!sl || (sl == probe + 2 && probe[1] == L':')) {
+            // Try drive root itself (X:\)
+            if (probe[0] && probe[1] == L':') {
+                WCHAR root[4] = { probe[0], L':', L'\\', L'\0' };
+                const WCHAR* rest = (probe[2] == L'\\') ? probe + 3 : probe + 2;
+                if (rest[0]) {
+                    WCHAR next_suf[2048];
+                    int sn = suffix[0]
+                        ? _snwprintf(next_suf, ARRAYSIZE(next_suf), L"%ls\\%ls", rest, suffix)
+                        : _snwprintf(next_suf, ARRAYSIZE(next_suf), L"%ls", rest);
+                    if (sn < 0 || sn >= (int)ARRAYSIZE(next_suf)) return 0;
+                    wcscpy(suffix, next_suf);
+                }
+                h = CreateFileW(root, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            }
+            break;
+        }
+        WCHAR next_suf[2048];
+        int sn = suffix[0]
+            ? _snwprintf(next_suf, ARRAYSIZE(next_suf), L"%ls\\%ls", sl + 1, suffix)
+            : _snwprintf(next_suf, ARRAYSIZE(next_suf), L"%ls", sl + 1);
+        if (sn < 0 || sn >= (int)ARRAYSIZE(next_suf)) return 0;
+        wcscpy(suffix, next_suf);
+        *sl = L'\0';
+    }
+
+    WCHAR resolved[2048];
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD rn = GetFinalPathNameByHandleW(h, resolved, ARRAYSIZE(resolved), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(h);
+        if (rn == 0 || rn >= ARRAYSIZE(resolved)) return 0;
+        xfer_strip_ext_and_trailing(resolved);
+    } else {
+        wcscpy(resolved, full);
+        suffix[0] = L'\0';
+    }
+
+    if (suffix[0]) {
+        size_t rl = wcslen(resolved);
+        int tn = _snwprintf(out, cap, L"%ls%ls%ls", resolved, (rl && resolved[rl - 1] == L'\\') ? L"" : L"\\", suffix);
+        if (tn <= 0 || (size_t)tn >= cap) return 0;
+    } else {
+        if (wcslen(resolved) >= cap) return 0;
+        wcscpy(out, resolved);
+    }
+    xfer_strip_ext_and_trailing(out);
+    return 1;
+}
+
+// Returns 1 if `dst` equals `src` OR lies inside `src` (including through junctions/reparse points,
+// case differences, trailing slashes, or `\\?\` prefixes), or if canonicalization fails (fail closed).
+// Returns 0 only when `dst` is proven NOT equal to or a descendant of `src` (e.g. sibling `C:\Data` vs `C:\Data2`).
+static int xfer_is_same_or_descendant(const WCHAR* src, const WCHAR* dst) {
+    WCHAR csrc[2048], cdst[2048];
+    if (!xfer_canonicalize_path(src, csrc, ARRAYSIZE(csrc))) return 1;
+    if (!xfer_canonicalize_path(dst, cdst, ARRAYSIZE(cdst))) return 1;
+    size_t slen = wcslen(csrc);
+    size_t dlen = wcslen(cdst);
+    if (slen == 0 || dlen == 0) return 1;
+    if (dlen < slen) return 0;
+    if (_wcsnicmp(cdst, csrc, slen) != 0) return 0;
+    if (dlen == slen) return 1;
+    if (csrc[slen - 1] == L'\\') return 1;
+    return cdst[slen] == L'\\' ? 1 : 0;
+}
+
+static int xfer_ensure_parent_dir(const WCHAR* file_path) {
+    WCHAR parent[1460];
+    size_t len = wcslen(file_path);
+    if (len == 0 || len >= ARRAYSIZE(parent)) return 0;
+    wcscpy(parent, file_path);
+    WCHAR* sl = wcsrchr(parent, L'\\');
+    if (!sl) return 1;
+    *sl = L'\0';
+    if (!parent[0]) return 1;
+    return copy_directory(parent, 1);
+}
+
+// Pure read-only tree collector: validates self/descendant containment BEFORE touching disk,
+// and NEVER creates destination directories during collection (directories are created lazily
+// when copying files in xfer_copy_one_atomic so rejected/empty collections leave zero side effects).
 static void xfer_collect_tree(const WCHAR* sdir, WCHAR* ddir, ManagedJob** arr, int* cnt, int* cap,
                               LONGLONG* tot_bytes, LONG* failed, int is_move, int depth) {
+    if (depth == 0 && xfer_is_same_or_descendant(sdir, ddir)) { (*failed)++; return; }
     if (depth > 32 || wcslen(sdir) > 1095) { (*failed)++; return; }
     WCHAR pat[1100];
     _snwprintf(pat, 1099, L"%ls\\*", sdir);
     pat[1099] = L'\0';
     WIN32_FIND_DATAW fd;
     HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
-    if (hf == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) { (*failed)++; return; }
-    if (!copy_directory(ddir, 1)) { (*failed)++; if (hf != INVALID_HANDLE_VALUE) FindClose(hf); return; }
-    if (hf == INVALID_HANDLE_VALUE) return;
+    if (hf == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) (*failed)++;
+        return;
+    }
     do {
         if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
             continue;
@@ -183,6 +330,7 @@ static int xfer_copy_one_atomic(const WCHAR* src, const WCHAR* dst, LONG col_mod
     WCHAR final_dst[1400];
     if (wcslen(dst) >= 1360) return 0;
     wcscpy(final_dst, dst);
+    if (!xfer_ensure_parent_dir(final_dst)) return 0;
 
     DWORD exist = GetFileAttributesW(final_dst);
     if (exist != INVALID_FILE_ATTRIBUTES) {
@@ -343,6 +491,7 @@ static int fm_start_managed_paste(HWND hwnd, const char* dest_dir_u8) {
     int jcnt = 0, jcap = 0;
     LONGLONG tot_b = 0;
     LONG fail_collect = 0;
+    int self_blocked = 0;
     UINT nfiles = DragQueryFileW((HDROP)hdrop, 0xFFFFFFFF, NULL, 0);
     for (UINT i = 0; i < nfiles; ++i) {
         WCHAR src[1100];
@@ -359,6 +508,11 @@ static int fm_start_managed_paste(HWND hwnd, const char* dest_dir_u8) {
         DWORD attr = GetFileAttributesW(src);
         if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) { fail_collect++; continue; }
         if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            if (xfer_is_same_or_descendant(src, wdst_root) || xfer_is_same_or_descendant(src, dst)) {
+                fail_collect++;
+                self_blocked = 1;
+                continue;
+            }
             xfer_collect_tree(src, dst, &jobs, &jcnt, &jcap, &tot_b, &fail_collect, is_cut, 0);
         } else {
             WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -372,7 +526,9 @@ static int fm_start_managed_paste(HWND hwnd, const char* dest_dir_u8) {
     CloseClipboard();
     if (jcnt == 0) {
         xfer_free_jobs(jobs, jcnt);
-        strcpy(g_status, "No transferable files found on clipboard.");
+        strcpy(g_status, self_blocked
+            ? "Cannot paste a folder into itself or a subfolder."
+            : "No transferable files found on clipboard.");
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
@@ -529,6 +685,11 @@ int32_t wb_files_transfer_copy(const uint8_t* src_u8, size_t slen, const uint8_t
     uint64_t bytes_copied = 0;
 
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        if (xfer_is_same_or_descendant(ws, wd)) {
+            int n = snprintf((char*)out_buf, out_cap,
+                "{\"copied\":0,\"skipped\":0,\"failed\":1,\"error\":\"self_or_descendant\",\"bytes\":0,\"elapsed_ms\":0,\"mibs\":0.00,\"atomic_wbpart\":true}");
+            return n > 0 ? n : 0;
+        }
         xfer_collect_tree(ws, wd, &jobs, &jcnt, &jcap, &tot_b, &failed, 0, 0);
     } else {
         WIN32_FILE_ATTRIBUTE_DATA fad;
