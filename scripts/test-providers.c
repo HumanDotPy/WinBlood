@@ -9,7 +9,7 @@ static unsigned disk_calls, net_calls, captures;
 static ULONG mock_enable(TRACEHANDLE session, LPCGUID id, ULONG action, UCHAR level,
                          ULONGLONG any, ULONGLONG all, ULONG timeout, PENABLE_TRACE_PARAMETERS params);
 #define EnableTraceEx2 mock_enable
-#include "../zrq_gov/c/etw_ionet.c"
+#include "../zrq_gov_core/c/etw_ionet.c"
 
 static ULONG mock_enable(TRACEHANDLE session, LPCGUID id, ULONG action, UCHAR level,
                          ULONGLONG any, ULONGLONG all, ULONG timeout, PENABLE_TRACE_PARAMETERS params) {
