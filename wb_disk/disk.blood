@@ -26,7 +26,7 @@ priv fn read_disk_str(cap: u64, f: (mut [u8]) -> i32) -> str {
     if n <= 0 { return "" }
     let len = n.to_u64()
     let clamped = if len > cap { cap } else { len }
-    std.text.from_utf8_slice(b.view_of()[0..clamped]) catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_slice(b.view_of()[0..clamped]) ?? ""
 }
 
 pub fn scan_disk_report(root: str, w: i64, h: i64) -> DiskScanReport needs { WbDiskWin, std.sys.Clock } {
@@ -308,7 +308,7 @@ priv fn encode_plan_tsv(plan: CleanupPlan) -> str {
         let line = "${sanitize_tsv_cell(c.id)}\t${sanitize_tsv_cell(c.category)}\t${sanitize_tsv_cell(c.data_class)}\t${sanitize_tsv_cell(c.regen_cost)}\t${sanitize_tsv_cell(c.path)}\t${sanitize_tsv_cell(c.owner)}\t${c.size_bytes}\t${c.age_days}\t${sanitize_tsv_cell(c.recommended_action)}\t$undo\t$sel\t${sanitize_tsv_cell(c.reason)}\n"
         b.push_str(line)
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 priv fn execute_plan_recycle_native(
@@ -656,7 +656,7 @@ test "pure Blood 30-day quarantine cleaner protects fresh files, verifies SHA-25
         let _ = try std.sys.Fs.remove("/tmp_clean/old.tmp")
         let r = restore_quarantined_file({ _ => true }, lp, "q_100000_1", "/tmp_clean/old.tmp")
         assert r is .Ok(_)
-        let restored_txt = try { std.sys.Fs.read_text("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let restored_txt = std.sys.Fs.read_text("/tmp_clean/old.tmp") ?? ""
         assert restored_txt == "STALE_CACHE_DATA"
 
         let q2 = quarantine_file({ _ => true }, { _ => true }, "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 2)

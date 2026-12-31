@@ -71,7 +71,7 @@ pub fn parse_vdf_kv(line: str) -> Option<(str, str)> {
                 esc = true
             } else if b == 34 {
                 in_q = false
-                let s = cur.to_str() catch { std.Malformed { .. } => "" }
+                let s = cur.to_str() ?? continue
                 parts.push(s)
                 if parts.len() >= 2 { break }
             } else {
@@ -181,10 +181,7 @@ pub fn parse_epic_item(json_txt: str, now_unix: u64, arcade_last: u64, arcade_pl
 
 /// Loads Requiem Arcade local playtime/session data from `%LOCALAPPDATA%\ZeroRequiem` (if present).
 pub fn load_arcade_metadata(zrq_dir: str) -> (ArcadeLibraryFile, ArcadeSessionsFile) needs { std.sys.Fs } {
-    let lib_raw = try { std.sys.Fs.read_text("$zrq_dir\\arcade-library.json")? } catch {
-        std.sys.IoError { .. } => ""
-        std.Malformed { .. } => ""
-    }
+    let lib_raw = std.sys.Fs.read_text("$zrq_dir\\arcade-library.json") ?? ""
     let lib = if lib_raw.is_empty() {
         ArcadeLibraryFile {}
     } else {
@@ -192,10 +189,7 @@ pub fn load_arcade_metadata(zrq_dir: str) -> (ArcadeLibraryFile, ArcadeSessionsF
             std.json.Bad { .. } => ArcadeLibraryFile {}
         }
     }
-    let ses_raw = try { std.sys.Fs.read_text("$zrq_dir\\arcade-sessions.json")? } catch {
-        std.sys.IoError { .. } => ""
-        std.Malformed { .. } => ""
-    }
+    let ses_raw = std.sys.Fs.read_text("$zrq_dir\\arcade-sessions.json") ?? ""
     let ses = if ses_raw.is_empty() {
         ArcadeSessionsFile {}
     } else {
@@ -213,7 +207,7 @@ priv fn norm_game_key(s: str) -> str {
         if c >= 65 && c <= 90 { out.push_byte(c + 32) }
         else if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { out.push_byte(c) }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    out.to_str() ?? ""
 }
 
 /// Discovers optional game hibernation candidates from existing Steam/Epic/Arcade local data.
@@ -261,10 +255,7 @@ pub fn discover_game_hibernation(
     if !steam_root.is_empty() {
         let vdf_path = "$steam_root\\steamapps\\libraryfolders.vdf"
         let roots: Vec<str> = [steam_root.clone()]
-        let vdf_raw = try { std.sys.Fs.read_text(vdf_path)? } catch {
-            std.sys.IoError { .. } => ""
-            std.Malformed { .. } => ""
-        }
+        let vdf_raw = std.sys.Fs.read_text(vdf_path) ?? ""
         if !vdf_raw.is_empty() {
             for r in parse_steam_library_roots(vdf_raw) {
                 if !roots.contains(r) { roots.push(r.clone()) }

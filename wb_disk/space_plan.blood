@@ -678,7 +678,7 @@ test "pure Blood space plan separates regenerable vs unique, blocks protected/On
 
         let (restored, rfail) = undo_plan_execution({ _ => true }, "/safe_q/ledger.json", live)
         assert restored == 1 && rfail == 0
-        let txt = try { std.sys.Fs.read_text("F:/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let txt = std.sys.Fs.read_text("F:/safe_test/tmp/stale.tmp") ?? ""
         assert txt == "RECOVERABLE_PAYLOAD"
     }
 }
