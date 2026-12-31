@@ -6,7 +6,7 @@
 ///   2. Blocks system roots, drive roots, traversal segments, and default OneDrive directories.
 ///   3. Defaults to dry-run; non-dry-run execution enforces an explicit allowed scope fence,
 ///      refuses `review_only`/`hibernation_hint` items, and records a reversible undo ledger
-///      (SHA-256 verified quarantine OR Windows Recycle Bin via `FOF_ALLOWUNDO`).
+///      (SHA-256 verified quarantine).
 namespace wb_disk
 
 @derive(std.Json, Eq, Show)
@@ -376,7 +376,7 @@ pub fn build_cleanup_plan(
         warnings.push("Dry-run plan only: no files, caches, or worktrees were modified.")
     }
     if sum.selected_unique_bytes > 0 {
-        warnings.push("Plan includes Unique data items — review paths carefully and verify undo/recycle before applying.")
+        warnings.push("Plan includes Unique data items — review paths carefully and verify quarantine and undo before applying.")
     }
     if has_worktree {
         warnings.push("Old git worktrees are marked review-only and never auto-deleted.")
@@ -402,15 +402,14 @@ pub fn build_cleanup_plan(
 ///     into `quarantine_root` with SHA-256 verification and atomic ledger persistence (full undo!).
 ///   - Refuses protected paths, OneDrive paths, out-of-scope paths, and `review_only`/`hibernation_hint` items!
 priv fn execute_cleanup_plan_quarantine(
-    safe_file: str -> bool,
-    safe_output: str -> bool,
+    store: Storage,
     plan: CleanupPlan,
     dry_run: bool,
     scope_fence: str,
     quarantine_root: str,
     ledger_path: str,
     now_unix: u64
-) -> PlanExecutionReport needs { std.sys.Fs } {
+) -> PlanExecutionReport needs { WbDiskWin, std.sys.Fs } {
     let entries: Vec<PlanExecutionEntry> = []
     let succeeded: u64 = 0
     let skipped: u64 = 0
@@ -434,7 +433,7 @@ priv fn execute_cleanup_plan_quarantine(
             })
             continue
         }
-        if !file_candidate(c) || !safe_file(c.path) {
+        if !file_candidate(c) || !source_ok(store, c.path) {
             failed += 1
             entries.push(PlanExecutionEntry {
                 candidate_id: c.id.clone(),
@@ -478,7 +477,7 @@ priv fn execute_cleanup_plan_quarantine(
             continue
         }
 
-        match quarantine_file(safe_file, safe_output, quarantine_root, ledger_path, c.path, c.category, now_unix, seq) {
+        match quarantine_file(store, c.sha256, quarantine_root, ledger_path, c.path, c.category, now_unix, seq) {
             .Ok(qe) => {
                 seq += 1
                 succeeded += 1
@@ -528,13 +527,13 @@ priv fn execute_cleanup_plan_quarantine(
 }
 
 /// Undoes every quarantined entry in a `PlanExecutionReport` byte-for-byte with SHA-256 verification!
-priv fn undo_plan_execution(safe_output: str -> bool, ledger_path: str, tx: PlanExecutionReport) -> (u64, u64) needs { std.sys.Fs } {
+priv fn undo_plan_execution(store: Storage, ledger_path: str, tx: PlanExecutionReport) -> (u64, u64) needs { WbDiskWin, std.sys.Fs } {
     let restored: u64 = 0
     let failed: u64 = 0
     for e in tx.entries {
         if e.action_taken == "quarantined" && !e.quarantine_id.is_empty() {
             if !path_within_scope(e.original_path, tx.scope_fence) { failed += 1; continue }
-            match restore_quarantined_file(safe_output, ledger_path, e.quarantine_id, e.original_path) {
+            match restore_quarantined_file(store, ledger_path, e.quarantine_id, e.original_path) {
                 .Ok(_) => { restored += 1 }
                 .Err(_) => { failed += 1 }
             }
@@ -621,7 +620,7 @@ test "pure Blood space plan separates regenerable vs unique, blocks protected/On
     let wt = classify_git_worktree("F:\\sandbox\\proj-old", "gitdir: F:/sandbox/proj/.git/worktrees/proj-old", 90000000, 1200, 45, false)
     assert wt is .Some(w) && w.category == "old_worktrees" && w.data_class == "unique" && w.regen_cost == "irreplaceable" && !w.selected && w.owner == "proj"
 
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, WbDiskWin } {
         let _ = try std.sys.Fs.make_dir_all("F:/safe_test/tmp")
         let _ = try std.sys.Fs.make_dir_all("/safe_q")
         let _ = try std.sys.write_text("F:/safe_test/tmp/stale.tmp", "RECOVERABLE_PAYLOAD")
@@ -663,20 +662,20 @@ test "pure Blood space plan separates regenerable vs unique, blocks protected/On
         assert plan.warnings.len() >= 2
 
         // Dry-run touches nothing
-        let dry = execute_cleanup_plan_quarantine({ _ => true }, { _ => true }, plan.clone(), true, "F:/safe_test", "/safe_q", "/safe_q/ledger.json", 200000)
+        let dry = execute_cleanup_plan_quarantine(.Model, plan.clone(), true, "F:/safe_test", "/safe_q", "/safe_q/ledger.json", 200000)
         assert dry.dry_run && dry.succeeded == 1 && dry.skipped == 1 && dry.failed == 0
         assert try { std.sys.Fs.exists("F:/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => false }
 
         // Out-of-scope fence refuses mutation!
-        let bad_scope = execute_cleanup_plan_quarantine({ _ => true }, { _ => true }, plan.clone(), false, "/other_dir", "/safe_q", "/safe_q/ledger.json", 200001)
+        let bad_scope = execute_cleanup_plan_quarantine(.Model, plan.clone(), false, "/other_dir", "/safe_q", "/safe_q/ledger.json", 200001)
         assert bad_scope.failed == 1 && bad_scope.succeeded == 0
 
         // In-scope quarantine + byte-exact SHA-256 Undo!
-        let live = execute_cleanup_plan_quarantine({ _ => true }, { _ => true }, plan, false, "F:/safe_test", "/safe_q", "/safe_q/ledger.json", 200002)
+        let live = execute_cleanup_plan_quarantine(.Model, plan, false, "F:/safe_test", "/safe_q", "/safe_q/ledger.json", 200002)
         assert !live.dry_run && live.succeeded == 1 && live.skipped == 1 && live.undo_available
         assert !(try { std.sys.Fs.exists("F:/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => true })
 
-        let (restored, rfail) = undo_plan_execution({ _ => true }, "/safe_q/ledger.json", live)
+        let (restored, rfail) = undo_plan_execution(.Model, "/safe_q/ledger.json", live)
         assert restored == 1 && rfail == 0
         let txt = std.sys.Fs.read_text("F:/safe_test/tmp/stale.tmp") ?? ""
         assert txt == "RECOVERABLE_PAYLOAD"

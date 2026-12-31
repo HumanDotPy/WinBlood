@@ -193,6 +193,10 @@ try {
     $null = Invoke-Cli $DiskExe @("plan-undo", $ledger, $txFile) 1
     if ((Test-Path $copyDoc) -or !(Test-Path $origDoc)) { throw "Forged undo changed fixture" }
     [IO.File]::WriteAllText($ledger, $prior)
+    [IO.File]::WriteAllText($copyDoc, "concurrent replacement")
+    $null = Invoke-Cli $DiskExe @("plan-undo", $ledger, $txFile) 1
+    if ([IO.File]::ReadAllText($copyDoc) -ne "concurrent replacement") { throw "Restore overwrote replacement" }
+    [IO.File]::Delete($copyDoc)
     $undoRes = Invoke-Cli $DiskExe @('plan-undo', (Join-Path $qDir 'ledger.json'), $txFile)
     $undoJson = $undoRes.Out | ConvertFrom-Json
     if ($undoJson.restored -ne 1 -or $undoJson.failed -ne 0) { throw "Undo failed: $($undoRes.Out)" }
@@ -213,12 +217,12 @@ try {
     }
     $recPlanFile = Join-Path $root 'rec-plan.json'
     [IO.File]::WriteAllText($recPlanFile, ($recPlan | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
-    $recRes = Invoke-Cli $DiskExe @('plan-apply', $recPlanFile, '--apply', '--scope', $ws, '--mode', 'recycle')
+    $recRes = Invoke-Cli $DiskExe @('plan-apply', $recPlanFile, '--apply', '--scope', $ws, '--mode', 'recycle') 1
     $recJson = $recRes.Out | ConvertFrom-Json
-    if ($recJson.succeeded -ne 1 -or $recJson.mode -ne 'recycle' -or (Test-Path $recCopy)) {
+    if ($recJson.failed -ne 1 -or $recJson.mode -ne 'recycle' -or !(Test-Path $recCopy)) {
         throw "Recycle test failed: $($recRes.Out)"
     }
-    Write-Host "  PASS: dry-run, scope-fence, protected-path block, SHA-256 quarantine+undo, and Recycle Bin verified"
+    Write-Host "  PASS: dry-run, scope-fence, protected-path block, SHA-256 quarantine+undo, and unsafe recycle refusal verified"
 
     if ($artCand.selected -or $depCand.selected -or $artCand.recommended_action -ne 'review_only') {
         throw 'Directory was mutable'

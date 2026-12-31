@@ -4,7 +4,7 @@ on:
     - cron: '23 7 * * *'
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, astra/base-space]
   push:
     branches: [main]
 
@@ -60,6 +60,17 @@ jobs:
           dotnet tool install wix --tool-path .blood/wix --version 4.0.6
           if($LASTEXITCODE){throw 'WiX installation failed'}
           .blood/wix/wix.exe extension add WixToolset.UI.wixext/4.0.6
+      - name: Test handle-bound cleanup on isolated fixtures
+        if: steps.plan.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/Assert-Blood.ps1
+          blood lint wb_disk
+          clang -Wno-deprecated-declarations scripts/test-disk-races.c wb_disk/c/disk_win32.c wb_native/c/theme.c -o .blood/disk-races.exe -luser32 -lgdi32 -lshell32 -ladvapi32 -ldwmapi -Xlinker /SUBSYSTEM:CONSOLE
+          ./.blood/disk-races.exe
+          blood build wb_disk.main -o .blood/disk.exe
+          ./scripts/test-space-management.ps1 -DiskExe (Resolve-Path .blood/disk.exe) -CleanupOnly
       - name: Test and build x64 MSI
         if: steps.plan.outputs.skip != 'true'
         shell: pwsh

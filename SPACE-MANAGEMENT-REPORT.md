@@ -14,7 +14,7 @@ No separate app — Disk Cleanup and App Storage are integrated directly as view
   - Explicitly separates **`regenerable`** data (user temp >24h, stale build artifacts `target`/`build`/`dist`/`.next`/`obj`/`cmake-build-*`/`__pycache__`/`.turbo`, dependency caches `node_modules`/`.venv`/`pip`/`npm`/`NuGet`/`Cargo`, game binaries) from **`unique`** data (exact duplicate copies, old git worktrees, Windows Recycle Bin contents, user AppData).
   - Annotates every candidate with **path**, **owner** (project, repository, package manager, app, or game), **size**, **file count**, **age**, **regeneration cost** (`instant`, `low`, `medium`, `high`, `irreplaceable`), **recommended action** (`quarantine`, `recycle`, `review_only`, `hibernation_hint`), and **undo availability**.
   - **Fail-closed safety guards:** blocks system roots (`C:\Windows`, `C:\Program Files*`, `C:\ProgramData`, drive roots), `..` path traversal, reparse points/junctions, and **OneDrive paths by default** (`is_onedrive_path` / `is_protected_path`).
-  - **Reviewable Plans with Undo/Recycle:** `space-scan` defaults strictly to `dry_run: true`. Non-dry-run `plan-apply` requires an explicit `--scope <DIR>` fence, refuses `review_only`/`hibernation_hint` items (such as old git worktrees), and supports both **SHA-256 verified 30-day Quarantine** (with byte-exact `plan-undo` restore and no-clobber checks) and **Windows Recycle Bin** (`SHFileOperationW` with `FOF_ALLOWUNDO`).
+  - `space-scan` defaults to dry-run. Apply with an explicit `--scope <DIR>` and `--mode quarantine`. The Windows backend locks the source and ancestor directories, checks planned hashes, verifies the staged copy and publishes without replacing an existing name. `--mode recycle` is preview-only because the shell reopens the path after validation. The Files app is unaffected.
 - **Pure-Blood Two-Stage Exact Duplicate Detector (`wb_disk/duplicates.blood`):**
   - Stage 1: `O(n)` exact non-zero size bucketing.
   - Stage 2: Fast partial fingerprint (SHA-256 of first 4 KiB + last 4 KiB + exact length).
@@ -24,7 +24,7 @@ No separate app — Disk Cleanup and App Storage are integrated directly as view
   - Read-only discovery from existing `%LOCALAPPDATA%\ZeroRequiem\arcade-library.json` & `arcade-sessions.json`, Steam `libraryfolders.vdf` + `appmanifest_*.acf` (via read-only `HKCU\Software\Valve\Steam\SteamPath`), and Epic `Manifests\*.item`.
   - Zero credential or account-ID reads (ignores `LastOwner`); excludes favorites and recently played titles; marks game installs as `regenerable` (`regen_cost = "high"`) with advisory hibernation hints while explicitly keeping save data marked `Unique/Irreplaceable` and untouched.
 - **Narrow Win32 Native Layer (`wb_disk/c/disk_win32.c`):**
-  - `wb_disk_query_recycle_bin` (`SHQueryRecycleBinW` per fixed drive, read-only), `wb_disk_scan_cleanup_tsv` (bounded artifact/cache/worktree walker skipping reparse points & OneDrive), `wb_disk_dir_stats`, `wb_disk_steam_root`, `wb_disk_recycle_path` (`FOF_ALLOWUNDO`), and integrated `Treemap` / `Disk Cleanup` / `App Storage` tabs + `"Installed Apps"` header link.
+  - `wb_disk_query_recycle_bin` (`SHQueryRecycleBinW` per fixed drive, read-only), `wb_disk_scan_cleanup_tsv` (bounded artifact/cache/worktree walker skipping reparse points & OneDrive), `wb_disk_dir_stats`, `wb_disk_steam_root`, `wb_disk_move_*` (handle-bound quarantine and undo), and integrated `Treemap` / `Disk Cleanup` / `App Storage` tabs + `"Installed Apps"` header link.
 
 ### Installed Apps Settings (`wb_setup`)
 Integrated into `wb-setup.exe` (`--apps` / `--settings`, plus seamless navigation button between **Personalization** and **Installed Apps** and cross-launch to **Disk Analyzer**).
@@ -53,7 +53,7 @@ All tests ran against the compiled staged binaries on isolated temporary fixture
 | `scripts/test-disk-scan.c` | Async background disk scan worker, progress counters, cancellation | **PASS** (`exit 0`) |
 | `scripts/test-disk-layout.c` | Treemap bounds, zero overlap, top-128 retention | **PASS** (`exit 0`) |
 | `scripts/audit_theme_roles.py` | 10 Blood presets, 530 WCAG contrast checks, semantic folder icons | **PASS** (`exit 0`) |
-| `scripts/test-space-management.ps1` | 8-stage E2E suite: SHA-256 duplicates + OneDrive exclusion, Regenerable vs Unique classification, dry-run/scope-fence/protected-path block/quarantine+SHA-256 undo/Recycle Bin on isolated test copy, read-only game hibernation, app-storage bridge, Installed Apps cold/warm/incremental/official uninstall plans (zero MSI repair), watcher idle CPU | **PASS** (`8/8` stages passed) |
+| `scripts/test-space-management.ps1` | Original 8-stage E2E baseline before recycle became preview-only. SHA-256 duplicates + OneDrive exclusion, Regenerable vs Unique classification, dry-run/scope-fence/protected-path block/quarantine+SHA-256 undo/Recycle Bin on isolated test copy, read-only game hibernation, app-storage bridge, Installed Apps cold/warm/incremental/official uninstall plans (zero MSI repair), watcher idle CPU | **PASS** (`8/8` stages passed) |
 | `wb-setup.exe verify <stage>` | Pure-Blood SHA-256 manifest verification on staged payload | **PASS** (`2/2` matched, `0` mismatches) |
 | Live-system & storage integrity check | `HKCU\...\Winlogon\Shell` empty, `HKLM` Explorer unchanged, `wb_files/` untouched, zero storage warnings during run | **PASS** |
 
@@ -99,4 +99,4 @@ Full raw JSON: `artifacts/space-management-candidate/space-management-benchmark.
 - **No Live Cutover Performed:** Live installs under `%LOCALAPPDATA%\Programs\ZeroRequiem`, `%LOCALAPPDATA%\WinBlood\theme.json`, Windows Explorer, Winlogon, and all user files/caches/worktrees remain completely untouched.
 - **Rollback Procedure:**
   - Because this workstream is staged only on branch `neon/space-management`, rollback is simply removing `artifacts/space-management-candidate/` or checking out `5661d75`.
-  - Any quarantined test cleanup plan can be rolled back byte-for-byte via `wb-disk.exe plan-undo <ledger.json> <tx.json>` (SHA-256 verified, no-clobber), and recycled test items can be restored from Windows Recycle Bin.
+  - Any quarantined test cleanup plan can be rolled back byte-for-byte via `wb-disk.exe plan-undo <ledger.json> <tx.json>` (SHA-256 verified, no-clobber).

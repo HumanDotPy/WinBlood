@@ -79,72 +79,104 @@ pub fn scan_clean_dir(
     }
 }
 
-/// Model only. Real filesystem operations require handle-bound removal and atomic no-clobber restore.
+// The model is confined to MemFs fixtures. Windows retains the source and
+// ancestor handles until ledger persistence and deletion have both finished.
+priv enum Storage { Windows, Model }
+
+priv fn source_ok(store: Storage, path: str) -> bool needs { WbDiskWin } {
+    if store is .Model { return true }
+    WbDiskWin.safe_source(path, 0) == 1
+}
+
+priv fn output_ok(store: Storage, path: str) -> bool needs { WbDiskWin } {
+    if store is .Model { return true }
+    WbDiskWin.safe_output(path) == 1
+}
+
+priv fn begin_move(store: Storage, src: str, dst: str, ledger: str, undo: bool) -> u64 needs { WbDiskWin } {
+    if store is .Model { return 1 }
+    WbDiskWin.move_begin(src, dst, ledger, if undo { 1 } else { 0 })
+}
+
+priv fn close_move(store: Storage, token: u64) needs { WbDiskWin } {
+    if store is .Windows { WbDiskWin.move_close(token) }
+}
+
+priv fn publish_move(store: Storage, token: u64, dst: str, data: Vec<u8>) -> bool needs { WbDiskWin, std.sys.Fs } {
+    if store is .Windows { return WbDiskWin.move_publish(token, data) == 1 }
+    if std.sys.Fs.exists(dst) ?? true { return false }
+    (try std.sys.Fs.write_atomic(dst, data)).is_ok()
+}
+
+priv fn finish_move(store: Storage, token: u64, src: str) -> bool needs { WbDiskWin, std.sys.Fs } {
+    if store is .Windows { return WbDiskWin.move_finish(token) == 1 }
+    (try std.sys.Fs.remove(src)).is_ok()
+}
+
 priv fn quarantine_file(
-    safe_file: str -> bool,
-    safe_output: str -> bool,
+    store: Storage,
+    expected_hash: str,
     quarantine_root: str,
     ledger_path: str,
     src_path: str,
     category: str,
     now_unix: u64,
     seq: u64
-) -> Result<QuarantineEntry, str> needs { std.sys.Fs } {
-    if !safe_file(src_path) { return .Err("Unsafe quarantine source") }
+) -> Result<QuarantineEntry, str> needs { WbDiskWin, std.sys.Fs } {
+    if !source_ok(store, src_path) { return .Err("Unsafe quarantine source") }
     let st = std.sys.Fs.lstat(src_path) ?? return .Err("Cannot inspect source")
     if st.kind != std.sys.FileKind.File { return .Err("Quarantine requires a regular file") }
+    let id = "q_${now_unix}_$seq"
+    let qdir = "$quarantine_root\\$id"
+    let dst_p = "$qdir\\payload.bin"
+    if !output_ok(store, ledger_path) || !output_ok(store, dst_p) { return .Err("Unsafe quarantine destination") }
+    let token = begin_move(store, src_path, dst_p, ledger_path, false)
+    if token == 0 { return .Err("Cannot lock quarantine paths") }
+    defer { close_move(store, token) }
     let data = try { std.sys.Fs.read(src_path)? } catch {
         std.sys.IoError { .. } => return .Err("Cannot read file (may be in use): $src_path")
     }
     let h = wb_core.sha256_hex(data)
-    let id = "q_${now_unix}_$seq"
-    let qdir = "$quarantine_root\\$id"
-    let dst_p = "$qdir\\payload.bin"
-    if !safe_output(ledger_path) || !safe_output(dst_p) { return .Err("Unsafe quarantine destination") }
+    if !expected_hash.is_empty() && to_lower_ascii(h) != to_lower_ascii(expected_hash) { return .Err("Planned file changed") }
     let prior = try { std.sys.Fs.exists(ledger_path)? } catch { std.sys.IoError { .. } => true }
     let led = if prior { read_ledger(ledger_path) ?? return .Err("Unreadable existing ledger") } else { QuarantineLedger {} }
     for e in led.entries { if e.id == id { return .Err("Duplicate quarantine ID") } }
-    let _ = try std.sys.Fs.make_dir_all(qdir)
-    if !safe_output(dst_p) { return .Err("Quarantine path changed") }
-    let exists = try { std.sys.Fs.exists(dst_p)? } catch { std.sys.IoError { .. } => true }
-    if exists { return .Err("Payload already exists") }
-    let _ = try { std.sys.Fs.write_atomic(dst_p, data.clone())? } catch {
-        std.sys.IoError { .. } => return .Err("Failed writing quarantine payload")
-    }
-    let copied = try { std.sys.Fs.read(dst_p)? } catch { std.sys.IoError { .. } => return .Err("Cannot verify quarantine copy") }
-    if wb_core.sha256_hex(copied) != h { return .Err("Payload verification failed") }
+    if store is .Model { let _ = try std.sys.Fs.make_dir_all(qdir) }
+    let size = data.len()
+    if !publish_move(store, token, dst_p, data) { return .Err("Could not publish verified quarantine copy") }
     let ent = QuarantineEntry {
         id: id,
         original_path: src_path.clone(),
         stored_path: dst_p,
         category: category.clone(),
         sha256: h,
-        bytes: data.len(),
+        bytes: size,
         quarantined_unix: now_unix,
         expires_unix: now_unix + (30 * 86400),
         restored: false
     }
-    if !safe_output(ledger_path) { return .Err("Ledger path changed") }
+    if !output_ok(store, ledger_path) { return .Err("Ledger path changed") }
     led.entries.push(ent.clone())
     if !save_ledger(ledger_path, led) { return .Err("Cannot persist ledger. Source retained") }
-    let current = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return .Err("Cannot recheck source") }
-    if wb_core.sha256_hex(current) != ent.sha256 { return .Err("Source changed. Both copies retained") }
-    if !safe_file(src_path) { return .Err("Source path changed. Both copies retained") }
-    let _ = try { std.sys.Fs.remove(src_path)? } catch { std.sys.IoError { .. } => return .Err("Source locked. Both copies retained") }
+    if !finish_move(store, token, src_path) { return .Err("Source retained with verified copy") }
     .Ok(ent)
 }
 
 /// Restores a quarantined file byte-for-byte with SHA-256 integrity verification!
-priv fn restore_quarantined_file(safe_output: str -> bool, ledger_path: str, id: str, expected_path: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn restore_quarantined_file(store: Storage, ledger_path: str, id: str, expected_path: str) -> Result<str, str> needs { WbDiskWin, std.sys.Fs } {
     let lp = norm_win_slash(ledger_path)
-    if !lp.ends_with("\\ledger.json") || !safe_output(ledger_path) || !id.starts_with("q_") || id.contains("\\") || id.contains("/") { return .Err("Invalid quarantine reference") }
+    if !lp.ends_with("\\ledger.json") || !output_ok(store, ledger_path) || !id.starts_with("q_") || id.contains("\\") || id.contains("/") { return .Err("Invalid quarantine reference") }
     let root = lp[0..lp.len() - 12].clone()
     let led = load_ledger(ledger_path)
     for i in 0..led.entries.len() {
         if led.entries[i].id == id && !led.entries[i].restored {
             let sp = led.entries[i].stored_path.clone()
             let op = led.entries[i].original_path.clone()
-            if op != expected_path || norm_win_slash(sp) != "$root\\$id\\payload.bin" || !safe_output(op) || !safe_output(sp) { return .Err("Unsafe restore path") }
+            if op != expected_path || norm_win_slash(sp) != "$root\\$id\\payload.bin" || !output_ok(store, op) || !output_ok(store, sp) { return .Err("Unsafe restore path") }
+            let token = begin_move(store, sp, op, ledger_path, true)
+            if token == 0 { return .Err("Cannot lock restore paths") }
+            defer { close_move(store, token) }
+            if load_ledger(ledger_path) != led { return .Err("Ledger changed") }
             let exp_h = led.entries[i].sha256.clone()
             let data = try { std.sys.Fs.read(sp)? } catch {
                 std.sys.IoError { .. } => return .Err("Quarantine payload missing: $sp")
@@ -152,15 +184,10 @@ priv fn restore_quarantined_file(safe_output: str -> bool, ledger_path: str, id:
             if wb_core.sha256_hex(data) != exp_h {
                 return .Err("Quarantine SHA-256 mismatch — refusing corrupted restore")
             }
-            let exists = try { std.sys.Fs.exists(op)? } catch { std.sys.IoError { .. } => true }
-            if exists { return .Err("Restore destination exists or cannot be checked") }
-            let _ = try { std.sys.Fs.write_atomic(op, data)? } catch {
-                std.sys.IoError { .. } => return .Err("Failed restoring to $op")
-            }
+            if !publish_move(store, token, op, data) { return .Err("Restore target exists or copy failed") }
             led.entries[i].restored = true
             if !save_ledger(ledger_path, led) { return .Err("Restored but ledger unavailable. Both copies retained") }
-            if !safe_output(sp) { return .Err("Payload path changed") }
-            let _ = try std.sys.Fs.remove(sp)
+            if !finish_move(store, token, sp) { return .Err("Restored with payload retained") }
             return .Ok(op)
         }
     }
