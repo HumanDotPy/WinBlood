@@ -210,46 +210,102 @@ typedef struct {
     int accepted;
 } BulkRenameCtx;
 
+static void br_append_checked(char* dst, size_t cap, size_t* off, const char* src, size_t n, int* overflowed) {
+    if (!cap) { *overflowed = 1; return; }
+    if (*off >= cap - 1) {
+        if (n > 0) *overflowed = 1;
+        dst[cap - 1] = '\0';
+        return;
+    }
+    size_t rem = cap - 1 - *off;
+    if (n > rem) {
+        if (rem > 0) { memcpy(dst + *off, src, rem); *off += rem; }
+        dst[*off] = '\0';
+        *overflowed = 1;
+        return;
+    }
+    if (n > 0) { memcpy(dst + *off, src, n); *off += n; }
+    dst[*off] = '\0';
+}
+
+static int br_is_reserved_win_name(const char* name) {
+    char stem[16];
+    size_t n = 0;
+    while (name[n] && name[n] != '.' && n + 1 < sizeof(stem)) {
+        char ch = name[n];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
+        stem[n++] = ch;
+    }
+    // Trim trailing spaces before dot (Windows treats "CON .txt" as reserved)
+    while (n > 0 && stem[n - 1] == ' ') n--;
+    stem[n] = '\0';
+    if (n == 3) {
+        if (!strcmp(stem, "CON") || !strcmp(stem, "PRN") || !strcmp(stem, "AUX") || !strcmp(stem, "NUL")) return 1;
+    } else if (n == 4) {
+        if ((!strncmp(stem, "COM", 3) || !strncmp(stem, "LPT", 3)) && stem[3] >= '1' && stem[3] <= '9') return 1;
+    }
+    return 0;
+}
+
 static void br_compute_plan(BulkRenameCtx* c, const char* pref, const char* fnd, const char* rep) {
     c->has_conflict = 0;
     size_t flen = strlen(fnd);
+    size_t rlen = strlen(rep);
     for (int i = 0; i < c->count; ++i) {
         c->conflicts[i] = 0;
-        // 1. Expand {n} in prefix
-        char pexp[256]; size_t po = 0;
-        for (size_t k = 0; pref[k] && po + 16 < sizeof(pexp); ++k) {
+        int overflowed = 0;
+
+        // 1. Bounds-safe {n} expansion in prefix
+        char pexp[256];
+        size_t po = 0;
+        pexp[0] = '\0';
+        for (size_t k = 0; pref[k]; ++k) {
             if (pref[k] == '{' && pref[k + 1] == 'n' && pref[k + 2] == '}') {
-                po += (size_t)snprintf(pexp + po, sizeof(pexp) - po, "%d", i + 1);
+                char num[32];
+                int nlen = snprintf(num, sizeof(num), "%d", i + 1);
+                if (nlen > 0) br_append_checked(pexp, sizeof(pexp), &po, num, (size_t)nlen, &overflowed);
                 k += 2;
             } else {
-                pexp[po++] = pref[k];
+                br_append_checked(pexp, sizeof(pexp), &po, &pref[k], 1, &overflowed);
             }
         }
-        pexp[po] = '\0';
 
-        // 2. Apply Find/Replace on old name
+        // 2. Bounds-safe Find/Replace on old name (never advances past sizeof(body) - 1)
         char body[780];
+        size_t bo = 0;
+        body[0] = '\0';
         if (flen > 0) {
-            size_t bo = 0;
             const char* s = c->old_names[i];
-            while (*s && bo + 2 < sizeof(body)) {
+            while (*s) {
                 const char* hit = strstr(s, fnd);
-                if (!hit) { bo += (size_t)snprintf(body + bo, sizeof(body) - bo, "%s", s); break; }
-                size_t seg = (size_t)(hit - s);
-                if (bo + seg >= sizeof(body) - 1) seg = sizeof(body) - 1 - bo;
-                memcpy(body + bo, s, seg); bo += seg;
-                bo += (size_t)snprintf(body + bo, sizeof(body) - bo, "%s", rep);
+                if (!hit) {
+                    br_append_checked(body, sizeof(body), &bo, s, strlen(s), &overflowed);
+                    break;
+                }
+                br_append_checked(body, sizeof(body), &bo, s, (size_t)(hit - s), &overflowed);
+                br_append_checked(body, sizeof(body), &bo, rep, rlen, &overflowed);
                 s = hit + flen;
             }
-            body[bo] = '\0';
         } else {
-            snprintf(body, sizeof(body), "%s", c->old_names[i]);
+            br_append_checked(body, sizeof(body), &bo, c->old_names[i], strlen(c->old_names[i]), &overflowed);
         }
-        snprintf(c->new_names[i], 780, "%s%s", pexp, body);
 
-        // Validate filename characters
-        size_t nl = strlen(c->new_names[i]);
-        if (nl == 0 || strpbrk(c->new_names[i], "\\/:*?\"<>|") || c->new_names[i][nl - 1] == '.' || c->new_names[i][nl - 1] == ' ') {
+        // 3. Combine prefix + body with exact overflow tracking
+        size_t no = 0;
+        c->new_names[i][0] = '\0';
+        br_append_checked(c->new_names[i], 780, &no, pexp, po, &overflowed);
+        br_append_checked(c->new_names[i], 780, &no, body, bo, &overflowed);
+
+        // 4. Validate filename characters, UTF-16 length (<= 255 code units), and reserved names
+        int bad_ctrl = 0;
+        for (size_t k = 0; k < no; ++k) {
+            if ((unsigned char)c->new_names[i][k] < 0x20) { bad_ctrl = 1; break; }
+        }
+        int wlen = (no > 0) ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, c->new_names[i], -1, NULL, 0) : 0;
+        if (overflowed || no == 0 || bad_ctrl || wlen <= 1 || (wlen - 1) > 255 ||
+            strpbrk(c->new_names[i], "\\/:*?\"<>|") ||
+            c->new_names[i][no - 1] == '.' || c->new_names[i][no - 1] == ' ' ||
+            br_is_reserved_win_name(c->new_names[i])) {
             c->conflicts[i] = 1;
             c->has_conflict = 1;
         }
@@ -395,12 +451,13 @@ static void fm_show_bulk_rename_dialog(HWND parent) {
             for (int i = 0; i < ctx.count; ++i) {
                 if (_stricmp(ctx.old_names[i], ctx.new_names[i]) == 0) continue;
                 WCHAR wo[1400], wn[1400], old_c[400], new_c[400];
-                MultiByteToWideChar(CP_UTF8, 0, ctx.old_names[i], -1, old_c, 399);
-                MultiByteToWideChar(CP_UTF8, 0, ctx.new_names[i], -1, new_c, 399);
-                _snwprintf(wo, 1399, L"%ls%ls%ls", base_w, (bl && base_w[bl - 1] == L'\\') ? L"" : L"\\", old_c);
-                _snwprintf(wn, 1399, L"%ls%ls%ls", base_w, (bl && base_w[bl - 1] == L'\\') ? L"" : L"\\", new_c);
-                wo[1399] = wn[1399] = L'\0';
-                if (wb_extend(wo, 1400) && wb_extend(wn, 1400) && record_rename(wo, wn)) renamed++;
+                int lo = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ctx.old_names[i], -1, old_c, ARRAYSIZE(old_c));
+                int ln = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ctx.new_names[i], -1, new_c, ARRAYSIZE(new_c));
+                if (lo <= 1 || ln <= 1 || (ln - 1) > 255) { failed++; continue; }
+                int no_w = _snwprintf(wo, ARRAYSIZE(wo), L"%ls%ls%ls", base_w, (bl && base_w[bl - 1] == L'\\') ? L"" : L"\\", old_c);
+                int nn_w = _snwprintf(wn, ARRAYSIZE(wn), L"%ls%ls%ls", base_w, (bl && base_w[bl - 1] == L'\\') ? L"" : L"\\", new_c);
+                if (no_w <= 0 || no_w >= (int)ARRAYSIZE(wo) || nn_w <= 0 || nn_w >= (int)ARRAYSIZE(wn)) { failed++; continue; }
+                if (wb_extend(wo, ARRAYSIZE(wo)) && wb_extend(wn, ARRAYSIZE(wn)) && record_rename(wo, wn)) renamed++;
                 else failed++;
             }
             fm_load_dir(g_tabs[g_tab_cur].path);
