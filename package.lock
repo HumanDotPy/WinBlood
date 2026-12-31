@@ -1,12 +1,11 @@
 Lock {
   deps: [
     LockedDep {
-      name: "zrq_archive_core"
-      url: "file:///F:/ZeroRequiemTools-v2"
+      name: "requiem_archive"
+      url: "https://github.com/HumanDotPy/RequiemArchive.git"
       version: "0.1.0"
-      commit: "a5dcc11722f715089e1d725d8756cfc5f983df39"
-      hash: "blake3:1615168c78435a5e24188207577e2de7ebd688a0a163fa732231ae00cf9b239c"
-      path: "arcade/zrq_archive_core"
+      commit: "398fcdfeb6716a75da8fa0ad898fa768fd660cbe"
+      hash: "blake3:978d72740ca9b1eae9bd8fa39aa17fa283e3b708335c18ad9daf08e3d8b018d8"
       caps: [.Clock, .Fs, .Scheduler]
     }
   ]

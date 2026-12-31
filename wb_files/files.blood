@@ -325,7 +325,7 @@ test "native ZIP64 create/browse/extract/preview, traversal defense, and exact d
         }
         assert fc_full == 3
         assert std.sys.Fs.read_text("out_full/unique.txt")? == "UNIQUE-CONTENT"
-        // Verify L5-02 destination symlink escape is blocked directly via canonical zrq_archive_core!
+        // Verify L5-02 destination symlink escape is blocked directly via canonical requiem_archive!
         std.sys.Fs.make_dir_all("victim_dir")?
         std.sys.Fs.make_dir_all("dest_sym")?
         std.sys.Fs.symlink("victim_dir", "dest_sym/sub")?

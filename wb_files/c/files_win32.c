@@ -246,7 +246,7 @@ int32_t wb_files_parallel_copy(const uint8_t* src_u8, size_t slen, const uint8_t
 // 3. Fast Native ZIP Packer (Zero PowerShell Overhead, Standard ZIP + CRC-32!)
 // ============================================================================
 
-// Legacy C ZIP32 packer deleted (L5-10 / B4-02): all archive creation routes through canonical `zrq_archive_core`.
+// Legacy C ZIP32 packer deleted (L5-10 / B4-02): all archive creation routes through canonical `requiem_archive`.
 static volatile LONG cancel_archive;
 
 // ============================================================================

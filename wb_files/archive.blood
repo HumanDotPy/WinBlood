@@ -1,7 +1,7 @@
-/// WinBlood Files — Thin Archive Adapter over Canonical `zrq_archive_core` +
+/// WinBlood Files — Thin Archive Adapter over Canonical `requiem_archive` +
 /// L5-02 Hardened Read-Only 7z/RAR Interop via Windows in-box bsdtar + Exact Duplicate Finder.
 /// Zero duplicate ZIP64/CRC/path-safety/bounds implementation: all ZIP64 streaming, path hardening,
-/// collision defense, junction/reparse containment, and zip-bomb guards live in `zrq_archive_core`.
+/// collision defense, junction/reparse containment, and zip-bomb guards live in `requiem_archive`.
 namespace wb_files
 
 pub const ZIP_METHOD_STORE: u16 = 0
@@ -72,8 +72,8 @@ pub struct DuplicateReport {
     pub groups: Vec<DuplicateGroup> = []
 }
 
-priv fn to_core_limits(lim: ArchiveLimits) -> zrq_archive_core.ExtractLimits {
-    zrq_archive_core.ExtractLimits {
+priv fn to_core_limits(lim: ArchiveLimits) -> requiem_archive.ExtractLimits {
+    requiem_archive.ExtractLimits {
         max_entries: lim.max_entries,
         max_total_bytes: lim.max_total_bytes,
         max_single_file_bytes: lim.max_single_file_bytes,
@@ -85,7 +85,7 @@ priv fn to_core_limits(lim: ArchiveLimits) -> zrq_archive_core.ExtractLimits {
     }
 }
 
-priv fn entry_from_core(e: zrq_archive_core.ZipEntryInfo) -> ArchiveEntry {
+priv fn entry_from_core(e: requiem_archive.ZipEntryInfo) -> ArchiveEntry {
     ArchiveEntry {
         path: e.path.clone(),
         method: e.method,
@@ -102,37 +102,37 @@ priv fn entry_from_core(e: zrq_archive_core.ZipEntryInfo) -> ArchiveEntry {
 }
 
 // ============================================================================
-// 1. Canonical Safety, Bounds & ZIP64 Adapters (100% delegated to zrq_archive_core)
+// 1. Canonical Safety, Bounds & ZIP64 Adapters (100% delegated to requiem_archive)
 // ============================================================================
 
 pub fn is_windows_reserved_seg(seg: str) -> bool {
-    zrq_archive_core.is_windows_reserved_name(seg)
+    requiem_archive.is_windows_reserved_name(seg)
 }
 
 pub fn safe_archive_member_path(raw: str, is_dir: bool) -> Result<str, str> {
-    zrq_archive_core.normalize_member_path(raw, is_dir)
+    requiem_archive.normalize_member_path(raw, is_dir)
 }
 
 pub fn check_archive_bounds(lim: ArchiveLimits, idx: u64, total_so_far: u64, comp: u64, uncomp: u64) -> Result<(), str> {
-    zrq_archive_core.check_extract_bounds(to_core_limits(lim), idx, total_so_far, comp, uncomp)
+    requiem_archive.check_extract_bounds(to_core_limits(lim), idx, total_so_far, comp, uncomp)
 }
 
 pub fn zip64_list(archive_path: str, max_entries: u64 = 100000) -> Result<Vec<ArchiveEntry>, str> needs { std.sys.Fs } {
-    let core_es = zrq_archive_core.list_zip64(archive_path, max_entries)?
+    let core_es = requiem_archive.list_zip64(archive_path, max_entries)?
     let out: Vec<ArchiveEntry> = Vec.with_capacity(core_es.len())
     for e in core_es { out.push(entry_from_core(e)) }
     .Ok(out)
 }
 
 /// Creates a compressed ZIP64 archive (Zstd-93, Deflate-6, or Store) from one or more files/folders
-/// via canonical `zrq_archive_core.create_zip64_sources` (streaming >=16 MiB, atomic publish).
+/// via canonical `requiem_archive.create_zip64_sources` (streaming >=16 MiB, atomic publish).
 pub fn zip64_create_multi(
     sources: [str],
     dest_zip: str,
     method: u16,
     smart_store: bool
 ) -> Result<(u64, u64, u64, bool), str> needs { std.sys.Fs } {
-    let opts = zrq_archive_core.ZipCreateOptions {
+    let opts = requiem_archive.ZipCreateOptions {
         method,
         smart_store,
         deflate_level: 6,
@@ -140,21 +140,21 @@ pub fn zip64_create_multi(
         compute_sha256: false,
         force_zip64: false,
     }
-    let sum = zrq_archive_core.create_zip64_sources(sources, dest_zip, opts, |_| {}, || { false })?
+    let sum = requiem_archive.create_zip64_sources(sources, dest_zip, opts, |_| {}, || { false })?
     .Ok((sum.entries_written, sum.total_uncompressed, sum.archive_bytes, sum.used_zip64))
 }
 
 /// Creates an Explorer/.NET-compatible ZIP64 archive from a directory without overwriting an
 /// existing destination file (replaces legacy C ZIP32 `wb_files_pack_zip`).
 pub fn zip_pack_no_overwrite(src_dir: str, dest_zip: str) -> Result<(u64, u64, u64), str> needs { std.sys.Fs } {
-    if zrq_archive_core.is_reparse_or_symlink(src_dir) {
+    if requiem_archive.is_reparse_or_symlink(src_dir) {
         return .Err("Refusing to pack symlink/reparse source directory: $src_dir")
     }
     let st = try { std.sys.Fs.stat(src_dir)? } catch { e => return .Err("Cannot stat source dir: $e") }
     if st.kind != .Dir { return .Err("Source path is not a directory: $src_dir") }
     let exists = try { std.sys.Fs.exists(dest_zip)? } catch { std.sys.IoError { .. } => false }
     if exists { return .Err("Destination archive already exists: $dest_zip") }
-    let opts = zrq_archive_core.ZipCreateOptions {
+    let opts = requiem_archive.ZipCreateOptions {
         method: ZIP_METHOD_DEFLATE,
         smart_store: true,
         deflate_level: 6,
@@ -162,14 +162,14 @@ pub fn zip_pack_no_overwrite(src_dir: str, dest_zip: str) -> Result<(u64, u64, u
         compute_sha256: false,
         force_zip64: false,
     }
-    let sum = zrq_archive_core.create_zip64_dir(src_dir, dest_zip, opts, |_| {}, || { false })?
+    let sum = requiem_archive.create_zip64_dir(src_dir, dest_zip, opts, |_| {}, || { false })?
     let files_packed = if sum.entries_written >= sum.dirs_written { sum.entries_written - sum.dirs_written } else { sum.entries_written }
     .Ok((files_packed, sum.archive_bytes, sum.elapsed_ms))
 }
 
 // ============================================================================
 // 2. Hardened Read-Only 7z / RAR / TAR Interop via Windows in-box bsdtar
-//    (L5-02 private staging + post-extract audit using zrq_archive_core)
+//    (L5-02 private staging + post-extract audit using requiem_archive)
 // ============================================================================
 
 priv fn run_bsdtar(move args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
@@ -221,7 +221,7 @@ priv fn parse_tar_tvf_line(line: str) -> (bool, bool, bool, u64, str) {
 }
 
 pub fn list_any_archive(archive_path: str, lim: ArchiveLimits) -> Result<(str, Vec<ArchiveEntry>), str> needs { std.sys.Fs, std.sys.Process } {
-    let ext = zrq_archive_core.path_ext_lower(archive_path)
+    let ext = requiem_archive.path_ext_lower(archive_path)
     if ext == ".zip" {
         let es = zip64_list(archive_path, lim.max_entries)?
         return .Ok(("zip64", es))
@@ -250,9 +250,9 @@ pub fn list_any_archive(archive_path: str, lim: ArchiveLimits) -> Result<(str, V
         if is_special { return .Err("Blocked special entry in archive: $tr") }
         if is_link && lim.reject_symlinks { return .Err("Blocked symlink/hardlink in archive: $tr") }
         if path.is_empty() { continue }
-        let norm = zrq_archive_core.normalize_member_path(path, is_dir)?
+        let norm = requiem_archive.normalize_member_path(path, is_dir)?
         if !is_dir {
-            zrq_archive_core.check_extract_bounds(core_lim, list.len(), total_uncomp, archive_size, sz)?
+            requiem_archive.check_extract_bounds(core_lim, list.len(), total_uncomp, archive_size, sz)?
             total_uncomp += sz
         } else if list.len() + 1 > lim.max_entries {
             return .Err("Archive exceeds max_entries (${lim.max_entries})")
@@ -267,15 +267,15 @@ pub fn list_any_archive(archive_path: str, lim: ArchiveLimits) -> Result<(str, V
             return .Err("Potential zip bomb blocked: expansion ratio ${total_uncomp / denom}x exceeds ${core_lim.max_expansion_ratio}x")
         }
     }
-    zrq_archive_core.validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+    requiem_archive.validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
     .Ok((ext[1..ext.len()].clone(), list))
 }
 
 /// Browses any `.zip`/ZIP64/`.7z`/`.rar`/`.tar` archive as a virtual folder hierarchy!
 pub fn browse_any_archive(archive_path: str, subdir: str) -> Result<ArchiveBrowseView, str> needs { std.sys.Fs, std.sys.Process } {
-    let ext = zrq_archive_core.path_ext_lower(archive_path)
+    let ext = requiem_archive.path_ext_lower(archive_path)
     if ext == ".zip" {
-        let v = zrq_archive_core.browse_zip64_folder(archive_path, subdir)?
+        let v = requiem_archive.browse_zip64_folder(archive_path, subdir)?
         let rows: Vec<ArchiveFolderRow> = Vec.with_capacity(v.entries.len())
         for r in v.entries {
             rows.push(ArchiveFolderRow {
@@ -354,8 +354,8 @@ pub fn browse_any_archive(archive_path: str, subdir: str) -> Result<ArchiveBrows
     rows.sort_by { a, b =>
         if a.is_dir != b.is_dir { if a.is_dir { .Less } else { .Greater } }
         else {
-            let la = zrq_archive_core.ascii_lower(a.name)
-            let lb = zrq_archive_core.ascii_lower(b.name)
+            let la = requiem_archive.ascii_lower(a.name)
+            let lb = requiem_archive.ascii_lower(b.name)
             if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
         }
     }
@@ -379,7 +379,7 @@ priv fn audit_staged_interop_rec(
     cur_dir: str,
     rel_prefix: str,
     archive_size: u64,
-    lim: zrq_archive_core.ExtractLimits,
+    lim: requiem_archive.ExtractLimits,
     depth: u64,
     mut items: Vec<StagedInteropItem>,
     mut total_bytes: u64
@@ -389,8 +389,8 @@ priv fn audit_staged_interop_rec(
     for de in entries {
         if de.name == "." || de.name == ".." { continue }
         let rel = if rel_prefix.is_empty() { de.name.clone() } else { "$rel_prefix/${de.name}" }
-        let full = zrq_archive_core.join_win_path(cur_dir, de.name)
-        if zrq_archive_core.is_reparse_or_symlink(full) {
+        let full = requiem_archive.join_win_path(cur_dir, de.name)
+        if requiem_archive.is_reparse_or_symlink(full) {
             return .Err("Post-extract audit blocked symlink/reparse point: $rel")
         }
         let st = try { std.sys.Fs.stat(full)? } catch { e => return .Err("Post-extract stat failed on $rel: $e") }
@@ -398,9 +398,9 @@ priv fn audit_staged_interop_rec(
             return .Err("Post-extract audit blocked non-regular entry: $rel")
         }
         let is_d = st.kind == .Dir
-        let norm = zrq_archive_core.normalize_member_path(rel, is_d)?
+        let norm = requiem_archive.normalize_member_path(rel, is_d)?
         if !is_d {
-            zrq_archive_core.check_extract_bounds(lim, items.len(), total_bytes, archive_size, st.len)?
+            requiem_archive.check_extract_bounds(lim, items.len(), total_bytes, archive_size, st.len)?
             total_bytes += st.len
         } else if items.len() + 1 > lim.max_entries {
             return .Err("Post-extract audit exceeded max_entries")
@@ -414,27 +414,27 @@ priv fn audit_staged_interop_rec(
 }
 
 /// Extracts a full archive or single selected member with full L5-02 containment, streaming
-/// ZIP64 support via `zrq_archive_core`, and private-staging audit for 7z/RAR/tar.
+/// ZIP64 support via `requiem_archive`, and private-staging audit for 7z/RAR/tar.
 pub fn extract_any_archive(
     archive_path: str,
     dest_dir: str,
     member_filter: str,
     lim: ArchiveLimits
 ) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let ext = zrq_archive_core.path_ext_lower(archive_path)
+    let ext = requiem_archive.path_ext_lower(archive_path)
     let core_lim = to_core_limits(lim)
 
     if ext == ".zip" {
         if !member_filter.is_empty() {
-            let want = zrq_archive_core.normalize_member_path(member_filter, false)?
-            let dest_root_real = zrq_archive_core.ensure_safe_dest_root(dest_dir)?
-            let target = zrq_archive_core.ensure_safe_extract_path(dest_root_real, dest_dir, want, false, core_lim.overwrite_existing)?
-            let written = zrq_archive_core.extract_single_zip64(archive_path, want, target, core_lim)?
+            let want = requiem_archive.normalize_member_path(member_filter, false)?
+            let dest_root_real = requiem_archive.ensure_safe_dest_root(dest_dir)?
+            let target = requiem_archive.ensure_safe_extract_path(dest_root_real, dest_dir, want, false, core_lim.overwrite_existing)?
+            let written = requiem_archive.extract_single_zip64(archive_path, want, target, core_lim)?
             return .Ok((1, written))
         }
-        let cfg = zrq_archive_core.ParallelConfig {}
-        let ctrl = zrq_archive_core.HybridControl.new()
-        let sum = zrq_archive_core.extract_zip64_hybrid(archive_path, dest_dir, core_lim, cfg, ctrl)?
+        let cfg = requiem_archive.ParallelConfig {}
+        let ctrl = requiem_archive.HybridControl.new()
+        let sum = requiem_archive.extract_zip64_hybrid(archive_path, dest_dir, core_lim, cfg, ctrl)?
         return .Ok((sum.files_extracted, sum.bytes_written))
     }
 
@@ -442,11 +442,11 @@ pub fn extract_any_archive(
     let (_, _) = list_any_archive(archive_path, lim)?
     let arch_st = try { std.sys.Fs.stat(archive_path)? } catch { e => return .Err("Cannot stat archive: $e") }
     let archive_size = arch_st.len
-    let dest_root_real = zrq_archive_core.ensure_safe_dest_root(dest_dir)?
-    let want_member = if member_filter.is_empty() { "" } else { zrq_archive_core.normalize_member_path(member_filter, false)? }
+    let dest_root_real = requiem_archive.ensure_safe_dest_root(dest_dir)?
+    let want_member = if member_filter.is_empty() { "" } else { requiem_archive.normalize_member_path(member_filter, false)? }
 
     let (pid, seed) = std.sys.Fs.temp_seed("wb_interop")
-    let stage_dir = zrq_archive_core.join_win_path(dest_dir, ".wb-interop-stage-${pid}-${seed}-${std.perf.now_ns()}")
+    let stage_dir = requiem_archive.join_win_path(dest_dir, ".wb-interop-stage-${pid}-${seed}-${std.perf.now_ns()}")
     try { std.sys.Fs.create_dir_mode(stage_dir, 0o700)? } catch { e => return .Err("Cannot create private stage dir: $e") }
     defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
 
@@ -470,11 +470,11 @@ pub fn extract_any_archive(
     let clean_paths: Vec<str> = Vec.with_capacity(staged.len())
     let is_dirs: Vec<bool> = Vec.with_capacity(staged.len())
     for it in staged { clean_paths.push(it.rel.clone()); is_dirs.push(it.is_dir) }
-    zrq_archive_core.validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+    requiem_archive.validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
 
     let targets: Vec<str> = Vec.with_capacity(staged.len())
     for it in staged {
-        let t = zrq_archive_core.ensure_safe_extract_path(dest_root_real, dest_dir, it.rel, it.is_dir, core_lim.overwrite_existing)?
+        let t = requiem_archive.ensure_safe_extract_path(dest_root_real, dest_dir, it.rel, it.is_dir, core_lim.overwrite_existing)?
         targets.push(t)
     }
     let files_ok: u64 = 0
@@ -483,7 +483,7 @@ pub fn extract_any_archive(
         let it = staged[i]
         if it.is_dir { continue }
         let target = targets[i]
-        if zrq_archive_core.is_reparse_or_symlink(target) {
+        if requiem_archive.is_reparse_or_symlink(target) {
             return .Err("Blocked destination symlink/junction during publish: $target")
         }
         let _ = try std.sys.Fs.remove(target)
@@ -494,26 +494,26 @@ pub fn extract_any_archive(
     .Ok((files_ok, bytes_ok))
 }
 
-/// Extracts a single archive member to a temp preview file (ZIP via `zrq_archive_core` directly,
+/// Extracts a single archive member to a temp preview file (ZIP via `requiem_archive` directly,
 /// 7z/RAR via private-staging audit). Enforces 64 MiB preview ceiling and L5-02 safety.
 pub fn preview_archive_member(archive_path: str, member_path: str, out_file: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
-    let want = zrq_archive_core.normalize_member_path(member_path, false)?
-    let pv_lim = zrq_archive_core.ExtractLimits {
+    let want = requiem_archive.normalize_member_path(member_path, false)?
+    let pv_lim = requiem_archive.ExtractLimits {
         max_single_file_bytes: 67_108_864,
         max_total_bytes: 67_108_864,
         overwrite_existing: true,
     }
-    let ext = zrq_archive_core.path_ext_lower(archive_path)
+    let ext = requiem_archive.path_ext_lower(archive_path)
     if ext == ".zip" {
-        return zrq_archive_core.extract_single_zip64(archive_path, want, out_file, pv_lim)
+        return requiem_archive.extract_single_zip64(archive_path, want, out_file, pv_lim)
     }
-    zrq_archive_core.ensure_safe_dest_file(out_file, true)?
-    let par = zrq_archive_core.parent_dir(out_file)
+    requiem_archive.ensure_safe_dest_file(out_file, true)?
+    let par = requiem_archive.parent_dir(out_file)
     let stage_parent = if par.is_empty() { "." } else { par }
     let (_, _) = list_any_archive(archive_path, ArchiveLimits { max_single_file_bytes: 67_108_864 })?
     let arch_st = try { std.sys.Fs.stat(archive_path)? } catch { e => return .Err("Cannot stat archive: $e") }
     let (pid, seed) = std.sys.Fs.temp_seed("wb_pv")
-    let stage_dir = zrq_archive_core.join_win_path(stage_parent, ".wb-pv-stage-${pid}-${seed}-${std.perf.now_ns()}")
+    let stage_dir = requiem_archive.join_win_path(stage_parent, ".wb-pv-stage-${pid}-${seed}-${std.perf.now_ns()}")
     try { std.sys.Fs.create_dir_mode(stage_dir, 0o700)? } catch { e => return .Err("Cannot create preview stage: $e") }
     defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
 
@@ -541,7 +541,7 @@ priv fn collect_files_for_dups(dir: str, recursive: bool, depth: u64, mut out: V
     if depth > 24 || out.len() >= 100000 { return }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
     for e in entries {
-        let full = zrq_archive_core.join_win_path(dir, e.name)
+        let full = requiem_archive.join_win_path(dir, e.name)
         let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
         if st.kind == .Symlink { continue }
         if st.kind == .Dir {
