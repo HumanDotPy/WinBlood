@@ -1,3 +1,4 @@
 Workspace {
+    toolchain: "0.0.22"
     members: ["zrq_gov", "zrq_gov_tray", "zrq_find", "zrq_find_svc", "zrq_ui", "wb_core", "wb_native", "wb_files", "wb_disk", "wb_bar", "wb_setup"]
 }

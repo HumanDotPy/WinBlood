@@ -13,6 +13,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
+& "$PSScriptRoot/Assert-Blood.ps1"
 $ver=[version]$Version
 if($ver.Major -gt 255 -or $ver.Minor -gt 255 -or $ver.Build -gt 65535){throw 'Version exceeds MSI limits'}
 if($Repository.Length -gt 150 -or $Repository.Contains('..')){throw 'Invalid repository'}
