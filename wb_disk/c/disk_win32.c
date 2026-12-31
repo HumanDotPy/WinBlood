@@ -223,7 +223,7 @@ static void strip_tabs_newlines(char* s) {
 
 // Existing sources must resolve to the exact long DOS path supplied by
 // the caller. Never follow a junction to establish an ancestor's identity.
-static int cleanup_path(const uint8_t *src, size_t len, int directory, WCHAR *path) {
+static int cleanup_path(const uint8_t *src, size_t len, int directory, int output, WCHAR *path) {
     if (!src || len < 4 || len >= 4 * MAX_PATH || memchr(src, 0, len)) return 0;
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)src,
                                 (int)len, path, MAX_PATH - 2);
@@ -235,6 +235,12 @@ static int cleanup_path(const uint8_t *src, size_t len, int directory, WCHAR *pa
     WCHAR drive[] = L"C:\\";
     drive[0] = path[0];
     if (GetDriveTypeW(drive) != DRIVE_FIXED) return 0;
+    // Permit the default ledger and payload store beneath the profile only.
+    WCHAR local[MAX_PATH];
+    DWORD count = output ? GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) : 0;
+    int profile_store = count && count < MAX_PATH && count < (DWORD)n &&
+        CompareStringOrdinal(path, count, local, count, TRUE) == CSTR_EQUAL &&
+        !_wcsnicmp(path + count, L"\\WinBlood\\quarantine\\", 21);
     WCHAR *part = path + 3;
     for (WCHAR *end = part; ; end++) {
         if (*end && *end != '\\') {
@@ -244,10 +250,17 @@ static int cleanup_path(const uint8_t *src, size_t len, int directory, WCHAR *pa
         if (end == part || end[-1] == '.' || end[-1] == ' ') return 0;
         int last = !*end;
         *end = 0;
-        if (is_system_skip_dir(part)) return 0;
+        if (is_system_skip_dir(part) && !(profile_store && part == path + 3 && !_wcsicmp(part, L"Users"))) return 0;
         HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
             NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        if (h == INVALID_HANDLE_VALUE) return 0;
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (!output || (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)) return 0;
+            if (last) return 1;
+            *end = '\\';
+            part = end + 1;
+            continue;
+        }
         WCHAR resolved[MAX_PATH + 8];
         BY_HANDLE_FILE_INFORMATION info;
         DWORD size = GetFinalPathNameByHandleW(h, resolved, MAX_PATH + 8, FILE_NAME_NORMALIZED);
@@ -265,7 +278,12 @@ static int cleanup_path(const uint8_t *src, size_t len, int directory, WCHAR *pa
 
 int32_t wb_disk_safe_source(const uint8_t *src, size_t len, uint8_t directory) {
     WCHAR path[MAX_PATH];
-    return cleanup_path(src, len, directory != 0, path);
+    return cleanup_path(src, len, directory != 0, 0, path);
+}
+
+int32_t wb_disk_safe_output(const uint8_t *src, size_t len) {
+    WCHAR path[MAX_PATH];
+    return cleanup_path(src, len, 0, 1, path);
 }
 
 static void walk_cleanup_rec(
@@ -375,7 +393,7 @@ int32_t wb_disk_scan_cleanup_tsv(const uint8_t* root_u8, size_t rlen, uint64_t s
 
 int32_t wb_disk_recycle_path(const uint8_t* path_u8, size_t plen) {
     WCHAR wp[MAX_PATH];
-    if (!cleanup_path(path_u8, plen, 0, wp)) return -4;
+    if (!cleanup_path(path_u8, plen, 0, 0, wp)) return -4;
 
     SHFILEOPSTRUCTW op;
     memset(&op, 0, sizeof(op));

@@ -33,12 +33,16 @@ pub struct QuarantineLedger {
 }
 
 pub fn load_ledger(path: str) -> QuarantineLedger needs { std.sys.Fs } {
+    read_ledger(path) ?? QuarantineLedger {}
+}
+
+priv fn read_ledger(path: str) -> Option<QuarantineLedger> needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => return QuarantineLedger {}
-        std.Malformed { .. } => return QuarantineLedger {}
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
     }
-    try { std.json.decode<QuarantineLedger>(wb_core.strip_bom(raw))? } catch {
-        std.json.Bad { .. } => QuarantineLedger {}
+    try { .Some(std.json.decode<QuarantineLedger>(wb_core.strip_bom(raw))?) } catch {
+        std.json.Bad { .. } => .None
     }
 }
 
@@ -78,6 +82,7 @@ pub fn scan_clean_dir(
 /// Model only. Real filesystem operations require handle-bound removal and atomic no-clobber restore.
 priv fn quarantine_file(
     safe_file: str -> bool,
+    safe_output: str -> bool,
     quarantine_root: str,
     ledger_path: str,
     src_path: str,
@@ -94,8 +99,13 @@ priv fn quarantine_file(
     let h = wb_core.sha256_hex(data)
     let id = "q_${now_unix}_$seq"
     let qdir = "$quarantine_root\\$id"
-    let _ = try std.sys.Fs.make_dir_all(qdir)
     let dst_p = "$qdir\\payload.bin"
+    if !safe_output(ledger_path) || !safe_output(dst_p) { return .Err("Unsafe quarantine destination") }
+    let prior = try { std.sys.Fs.exists(ledger_path)? } catch { std.sys.IoError { .. } => true }
+    let led = if prior { read_ledger(ledger_path) ?? return .Err("Unreadable existing ledger") } else { QuarantineLedger {} }
+    for e in led.entries { if e.id == id { return .Err("Duplicate quarantine ID") } }
+    let _ = try std.sys.Fs.make_dir_all(qdir)
+    if !safe_output(dst_p) { return .Err("Quarantine path changed") }
     let exists = try { std.sys.Fs.exists(dst_p)? } catch { std.sys.IoError { .. } => true }
     if exists { return .Err("Payload already exists") }
     let _ = try { std.sys.Fs.write_atomic(dst_p, data.clone())? } catch {
@@ -114,7 +124,7 @@ priv fn quarantine_file(
         expires_unix: now_unix + (30 * 86400),
         restored: false
     }
-    let led = load_ledger(ledger_path)
+    if !safe_output(ledger_path) { return .Err("Ledger path changed") }
     led.entries.push(ent.clone())
     if !save_ledger(ledger_path, led) { return .Err("Cannot persist ledger. Source retained") }
     let current = try { std.sys.Fs.read(src_path)? } catch { std.sys.IoError { .. } => return .Err("Cannot recheck source") }
@@ -125,12 +135,16 @@ priv fn quarantine_file(
 }
 
 /// Restores a quarantined file byte-for-byte with SHA-256 integrity verification!
-pub fn restore_quarantined_file(ledger_path: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+priv fn restore_quarantined_file(safe_output: str -> bool, ledger_path: str, id: str, expected_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let lp = norm_win_slash(ledger_path)
+    if !lp.ends_with("\\ledger.json") || !safe_output(ledger_path) || !id.starts_with("q_") || id.contains("\\") || id.contains("/") { return .Err("Invalid quarantine reference") }
+    let root = lp[0..lp.len() - 12].clone()
     let led = load_ledger(ledger_path)
     for i in 0..led.entries.len() {
         if led.entries[i].id == id && !led.entries[i].restored {
             let sp = led.entries[i].stored_path.clone()
             let op = led.entries[i].original_path.clone()
+            if op != expected_path || norm_win_slash(sp) != "$root\\$id\\payload.bin" || !safe_output(op) || !safe_output(sp) { return .Err("Unsafe restore path") }
             let exp_h = led.entries[i].sha256.clone()
             let data = try { std.sys.Fs.read(sp)? } catch {
                 std.sys.IoError { .. } => return .Err("Quarantine payload missing: $sp")
@@ -145,6 +159,7 @@ pub fn restore_quarantined_file(ledger_path: str, id: str) -> Result<str, str> n
             }
             led.entries[i].restored = true
             if !save_ledger(ledger_path, led) { return .Err("Restored but ledger unavailable. Both copies retained") }
+            if !safe_output(sp) { return .Err("Payload path changed") }
             let _ = try std.sys.Fs.remove(sp)
             return .Ok(op)
         }
@@ -153,7 +168,7 @@ pub fn restore_quarantined_file(ledger_path: str, id: str) -> Result<str, str> n
 }
 
 /// Purges only expired (`now_unix >= expires_unix`) quarantine payloads cleanly!
-pub fn purge_expired_quarantine(ledger_path: str, now_unix: u64) -> u64 needs { std.sys.Fs } {
+priv fn purge_expired_quarantine(ledger_path: str, now_unix: u64) -> u64 needs { std.sys.Fs } {
     let led = load_ledger(ledger_path)
     let kept: Vec<QuarantineEntry> = []
     let purged: u64 = 0

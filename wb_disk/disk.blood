@@ -10,6 +10,7 @@ extern service WbDiskWin {
     fn query_recycle_bin(mut out_buf: [u8]) -> i32 = "wb_disk_query_recycle_bin"
     fn scan_cleanup_tsv(root: [u8], stale_days: u64, mut out_buf: [u8]) -> i32 = "wb_disk_scan_cleanup_tsv"
     fn steam_root(mut out_buf: [u8]) -> i32 = "wb_disk_steam_root"
+    fn safe_output(path: [u8]) -> i32 = "wb_disk_safe_output"
     fn safe_source(path: [u8], directory: u8) -> i32 = "wb_disk_safe_source"
     fn recycle_path(path: [u8]) -> i32 = "wb_disk_recycle_path"
     fn dir_stats(path: [u8], mut out_bytes: [u64], mut out_files: [u64]) -> i32 = "wb_disk_dir_stats"
@@ -71,10 +72,11 @@ priv fn now_sec() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0 } else { (ns / 1000000000).to_u64() }
 }
 
-priv fn temp_candidates() -> Vec<CleanCandidate> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn temp_candidates() -> Vec<CleanCandidate> needs { WbDiskWin, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let cands: Vec<CleanCandidate> = []
     let now = now_sec()
     if std.sys.Env.var("TEMP") is .Some(td) {
+        if is_protected_path(td) || WbDiskWin.safe_source(td, 1) != 1 { return cands }
         scan_clean_dir(td, "User Temp (>24h)", now, 86400, mut cands)
     }
     cands
@@ -103,7 +105,7 @@ priv fn add_cache_dir_cand(
 ) needs { WbDiskWin, std.sys.Fs } {
     if path.is_empty() || is_protected_path(path) { return }
     let ex = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !ex { return }
+    if !ex || WbDiskWin.safe_source(path, 1) != 1 { return }
     let (bytes, files) = measure_dir_native(path)
     if bytes == 0 { return }
     let id_h = wb_core.sha256_hex(std.bytes.of_str(path).view_of())
@@ -538,9 +540,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let rep = if mode == "recycle" {
                 execute_plan_recycle_native(plan, dry_run, scope, now)
             } else {
-                let qr = if qdir.is_empty() { "${wb_core.winblood_data_dir()}\\quarantine" } else { qdir.clone() }
+                let base = std.sys.Env.var("LOCALAPPDATA") ?? ""
+                let qr = if qdir.is_empty() { "$base\\WinBlood\\quarantine" } else { qdir.clone() }
                 let lp = "$qr\\ledger.json"
-                execute_cleanup_plan_quarantine({ path => WbDiskWin.safe_source(path, 0) == 1 }, plan, dry_run, scope, qr, lp, now)
+                execute_cleanup_plan_quarantine({ path => WbDiskWin.safe_source(path, 0) == 1 }, { path => WbDiskWin.safe_output(path) == 1 }, plan, dry_run, scope, qr, lp, now)
             }
             out_ln(std.json.encode<PlanExecutionReport>(rep))
             return if rep.failed > 0 && rep.succeeded == 0 { 1 } else { 0 }
@@ -555,7 +558,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let tx = try { std.json.decode<PlanExecutionReport>(wb_core.strip_bom(raw))? } catch {
                 std.json.Bad { .. } => { out_ln("{\"error\":\"invalid tx json\"}"); return 2 }
             }
-            let (restored, failed) = undo_plan_execution(lp, tx)
+            let (restored, failed) = undo_plan_execution({ path => WbDiskWin.safe_output(path) == 1 }, lp, tx)
             out_ln("{\"restored\":$restored,\"failed\":$failed}")
             return if failed > 0 { 1 } else { 0 }
         }
@@ -644,19 +647,19 @@ test "pure Blood 30-day quarantine cleaner protects fresh files, verifies SHA-25
         let _ = try std.sys.write_text("/tmp_clean/old.tmp", "STALE_CACHE_DATA")
         let lp = "/wb_q/ledger.json"
 
-        let q = quarantine_file({ _ => true }, "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 1)
+        let q = quarantine_file({ _ => true }, { _ => true }, "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 1)
         assert q is .Ok(ent) && ent.bytes == 16 && ent.expires_unix == 100000 + (30 * 86400)
         assert !(try { std.sys.Fs.exists("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => true })
 
         let _ = try std.sys.write_text("/tmp_clean/old.tmp", "replacement")
-        assert !restore_quarantined_file(lp, "q_100000_1").is_ok()
+        assert !restore_quarantined_file({ _ => true }, lp, "q_100000_1", "/tmp_clean/old.tmp").is_ok()
         let _ = try std.sys.Fs.remove("/tmp_clean/old.tmp")
-        let r = restore_quarantined_file(lp, "q_100000_1")
+        let r = restore_quarantined_file({ _ => true }, lp, "q_100000_1", "/tmp_clean/old.tmp")
         assert r is .Ok(_)
         let restored_txt = try { std.sys.Fs.read_text("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
         assert restored_txt == "STALE_CACHE_DATA"
 
-        let q2 = quarantine_file({ _ => true }, "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 2)
+        let q2 = quarantine_file({ _ => true }, { _ => true }, "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 2)
         assert q2.is_ok()
         assert purge_expired_quarantine(lp, 100000 + (10 * 86400)) == 0
         assert purge_expired_quarantine(lp, 100000 + (31 * 86400)) == 1

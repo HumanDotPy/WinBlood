@@ -14,6 +14,7 @@ function Invoke-Cli([string]$Exe, [string[]]$ArgList, [int]$ExpectCode = 0) {
         if ($_ -match '\s') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
     }) -join ' '
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe, $argStr)
+    if ($CleanupOnly) { $psi.EnvironmentVariables["LOCALAPPDATA"] = Join-Path $root "local-fixture" }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -163,6 +164,13 @@ try {
     }
     if (-not (Test-Path $copyDoc)) { throw "Dry-run modified test copy!" }
 
+    if ($CleanupOnly -and (Test-Path (Join-Path $root "local-fixture"))) { throw "Dry-run created storage" }
+    $redirect = Join-Path $root "redirect"
+    $null = New-Item -ItemType Junction -Path $redirect -Target $backup
+    try {
+        $null = Invoke-Cli $DiskExe @("plan-apply", $planFile, "--apply", "--scope", $ws, "--quarantine-dir", $redirect) 1
+        if (!(Test-Path $copyDoc) -or (Test-Path (Join-Path $backup "ledger.json"))) { throw "Wrote through a junction" }
+    } finally { [IO.Directory]::Delete($redirect) }
     $qDir = Join-Path $root 'quarantine'
     $null = Invoke-Cli $DiskExe @('plan-apply', $planFile, '--apply', '--scope', 'C:\UnrelatedScope', '--quarantine-dir', $qDir) 1
     if (-not (Test-Path $copyDoc)) { throw "Out-of-scope apply modified test copy!" }
@@ -177,6 +185,14 @@ try {
 
     $txFile = Join-Path $root 'tx.json'
     [IO.File]::WriteAllText($txFile, $liveRes.Out, [Text.Encoding]::UTF8)
+    $ledger = Join-Path $qDir "ledger.json"
+    $prior = [IO.File]::ReadAllText($ledger)
+    $forged = $prior | ConvertFrom-Json
+    $forged.entries[0].stored_path = $origDoc
+    [IO.File]::WriteAllText($ledger, ($forged | ConvertTo-Json -Depth 6))
+    $null = Invoke-Cli $DiskExe @("plan-undo", $ledger, $txFile) 1
+    if ((Test-Path $copyDoc) -or !(Test-Path $origDoc)) { throw "Forged undo changed fixture" }
+    [IO.File]::WriteAllText($ledger, $prior)
     $undoRes = Invoke-Cli $DiskExe @('plan-undo', (Join-Path $qDir 'ledger.json'), $txFile)
     $undoJson = $undoRes.Out | ConvertFrom-Json
     if ($undoJson.restored -ne 1 -or $undoJson.failed -ne 0) { throw "Undo failed: $($undoRes.Out)" }
