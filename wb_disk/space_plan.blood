@@ -6,7 +6,7 @@
 ///   2. Blocks system roots, drive roots, traversal segments, and default OneDrive directories.
 ///   3. Defaults to dry-run; non-dry-run execution enforces an explicit allowed scope fence,
 ///      refuses `review_only`/`hibernation_hint` items, and records a reversible undo ledger
-///      (SHA-256 verified quarantine OR Windows Recycle Bin via `FOF_ALLOWUNDO`).
+///      (SHA-256 verified quarantine).
 namespace wb_disk
 
 @derive(std.Json, Eq, Show)
@@ -121,34 +121,32 @@ pub fn is_onedrive_path(path: str) -> bool {
 
 /// Fail-closed protection against system roots, drive roots, traversal, and OneDrive paths.
 pub fn is_protected_path(path: str) -> bool {
-    let trimmed = path.trim()
-    if trimmed.is_empty() { return true }
-    let norm = norm_win_slash(trimmed)
-    let lo = to_lower_ascii(norm)
-    if lo.contains("..\\") || lo.contains("\\..") || lo == ".." { return true }
-    // Drive roots like "C:" or "C:\" or "/"
-    if lo.len() <= 3 && (lo.ends_with(":") || lo.ends_with(":\\") || lo == "\\") { return true }
-    if is_onedrive_path(norm) { return true }
-    let blocked: Vec<str> = [
-        "c:\\windows",
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:\\programdata",
-        "c:\\users",
-        "c:\\system volume information",
-        "c:\\$$recycle.bin"
-    ]
-    for b in blocked {
-        if lo == b || lo.starts_with("$b\\system32") || lo.starts_with("$b\\syswow64") || lo.starts_with("$b\\winsxs") {
-            return true
-        }
+    let lo = to_lower_ascii(path.replace("/", "\\"))
+    if lo.len() <= 3 || lo.byte(0) < 97 || lo.byte(0) > 122 ||
+       lo.byte(1) != 58 || lo.byte(2) != 92 { return true }
+    for i in 3..lo.len() {
+        let b = lo.byte(i)
+        if b < 32 || b == 58 || b == 126 || b == 42 || b == 63 { return true }
+    }
+    for part in lo[3..lo.len()].clone().split("\\") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") ||
+           part == "windows" || part == "winsxs" || part == "users" ||
+           part == "program files" || part == "program files (x86)" ||
+           part == "programdata" || part == "system volume information" ||
+           part == "$$recycle.bin" || part.starts_with("onedrive") { return true }
     }
     false
 }
 
+priv fn file_candidate(c: SpaceCandidate) -> bool {
+    (c.category == "duplicates" || c.category == "temp") &&
+    (c.recommended_action == "quarantine" || c.recommended_action == "recycle") &&
+    c.file_count == 1 && c.id != "temp_user_24h" && !is_protected_path(c.path)
+}
+
 /// Enforces that `candidate_path` lies strictly inside `scope_fence` (case-insensitive, boundary-checked).
 pub fn path_within_scope(candidate_path: str, scope_fence: str) -> bool {
-    if scope_fence.trim().is_empty() { return false }
+    if is_protected_path(scope_fence) || is_protected_path(candidate_path) { return false }
     let cand = to_lower_ascii(norm_win_slash(candidate_path))
     let fence = to_lower_ascii(norm_win_slash(scope_fence))
     if cand == fence { return false } // never delete the scope root itself!
@@ -186,9 +184,9 @@ pub fn classify_artifact_or_cache(
             file_count: file_count,
             age_days: age_days,
             reason: "Stale build output '$dir_name' (regenerable by rebuilding project '$owner')",
-            recommended_action: "recycle",
-            undo_supported: true,
-            selected: age_days >= 14 && size_bytes >= 1048576
+            recommended_action: "review_only",
+            undo_supported: false,
+            selected: false
         })
     }
 
@@ -207,9 +205,9 @@ pub fn classify_artifact_or_cache(
             file_count: file_count,
             age_days: age_days,
             reason: "Dependency cache '$dir_name' (regenerable via package restore for '$owner')",
-            recommended_action: "recycle",
-            undo_supported: true,
-            selected: age_days >= 30 && size_bytes >= 1048576 && lo != ".blood"
+            recommended_action: "review_only",
+            undo_supported: false,
+            selected: false
         })
     }
     .None
@@ -378,7 +376,7 @@ pub fn build_cleanup_plan(
         warnings.push("Dry-run plan only: no files, caches, or worktrees were modified.")
     }
     if sum.selected_unique_bytes > 0 {
-        warnings.push("Plan includes Unique data items — review paths carefully and verify undo/recycle before applying.")
+        warnings.push("Plan includes Unique data items — review paths carefully and verify quarantine and undo before applying.")
     }
     if has_worktree {
         warnings.push("Old git worktrees are marked review-only and never auto-deleted.")
@@ -403,14 +401,15 @@ pub fn build_cleanup_plan(
 ///   - `dry_run == false` + `mode == "quarantine"`: moves selected single files inside `scope_fence`
 ///     into `quarantine_root` with SHA-256 verification and atomic ledger persistence (full undo!).
 ///   - Refuses protected paths, OneDrive paths, out-of-scope paths, and `review_only`/`hibernation_hint` items!
-pub fn execute_cleanup_plan_quarantine(
+priv fn execute_cleanup_plan_quarantine(
+    store: Storage,
     plan: CleanupPlan,
     dry_run: bool,
     scope_fence: str,
     quarantine_root: str,
     ledger_path: str,
     now_unix: u64
-) -> PlanExecutionReport needs { std.sys.Fs } {
+) -> PlanExecutionReport needs { WbDiskWin, std.sys.Fs } {
     let entries: Vec<PlanExecutionEntry> = []
     let succeeded: u64 = 0
     let skipped: u64 = 0
@@ -434,7 +433,7 @@ pub fn execute_cleanup_plan_quarantine(
             })
             continue
         }
-        if is_protected_path(c.path) {
+        if !file_candidate(c) || !source_ok(store, c.path) {
             failed += 1
             entries.push(PlanExecutionEntry {
                 candidate_id: c.id.clone(),
@@ -444,7 +443,7 @@ pub fn execute_cleanup_plan_quarantine(
                 action_taken: "failed",
                 bytes: 0,
                 undo_supported: false,
-                note: "Refused protected system or OneDrive path"
+                note: "Refused directory, reparse point, protected or invalid file"
             })
             continue
         }
@@ -478,7 +477,7 @@ pub fn execute_cleanup_plan_quarantine(
             continue
         }
 
-        match quarantine_file(quarantine_root, ledger_path, c.path, c.category, now_unix, seq) {
+        match quarantine_file(store, c.sha256, quarantine_root, ledger_path, c.path, c.category, now_unix, seq) {
             .Ok(qe) => {
                 seq += 1
                 succeeded += 1
@@ -528,12 +527,13 @@ pub fn execute_cleanup_plan_quarantine(
 }
 
 /// Undoes every quarantined entry in a `PlanExecutionReport` byte-for-byte with SHA-256 verification!
-pub fn undo_plan_execution(ledger_path: str, tx: PlanExecutionReport) -> (u64, u64) needs { std.sys.Fs } {
+priv fn undo_plan_execution(store: Storage, ledger_path: str, tx: PlanExecutionReport) -> (u64, u64) needs { WbDiskWin, std.sys.Fs } {
     let restored: u64 = 0
     let failed: u64 = 0
     for e in tx.entries {
         if e.action_taken == "quarantined" && !e.quarantine_id.is_empty() {
-            match restore_quarantined_file(ledger_path, e.quarantine_id) {
+            if !path_within_scope(e.original_path, tx.scope_fence) { failed += 1; continue }
+            match restore_quarantined_file(store, ledger_path, e.quarantine_id, e.original_path) {
                 .Ok(_) => { restored += 1 }
                 .Err(_) => { failed += 1 }
             }
@@ -584,7 +584,7 @@ pub fn parse_space_scan_tsv(tsv: str) -> Vec<SpaceCandidate> {
                     reason: "User temporary file older than 24h (instant regeneration)",
                     recommended_action: "quarantine",
                     undo_supported: true,
-                    selected: age_days >= 1
+                    selected: false
                 })
             }
         } else if kind == "recycle_bin" {
@@ -615,22 +615,22 @@ test "pure Blood space plan separates regenerable vs unique, blocks protected/On
     assert !is_protected_path("F:\\sandbox\\proj\\target")
 
     let art = classify_artifact_or_cache("target", "F:\\sandbox\\proj\\target", "proj", 50000000, 420, 21)
-    assert art is .Some(a) && a.data_class == "regenerable" && a.regen_cost == "medium" && a.selected
+    assert art is .Some(a) && a.data_class == "regenerable" && a.regen_cost == "medium" && !a.selected && a.recommended_action == "review_only"
 
     let wt = classify_git_worktree("F:\\sandbox\\proj-old", "gitdir: F:/sandbox/proj/.git/worktrees/proj-old", 90000000, 1200, 45, false)
     assert wt is .Some(w) && w.category == "old_worktrees" && w.data_class == "unique" && w.regen_cost == "irreplaceable" && !w.selected && w.owner == "proj"
 
-    provide { std.sys.MemFs } {
-        let _ = try std.sys.Fs.make_dir_all("/safe_test/tmp")
+    provide { std.sys.MemFs, WbDiskWin } {
+        let _ = try std.sys.Fs.make_dir_all("F:/safe_test/tmp")
         let _ = try std.sys.Fs.make_dir_all("/safe_q")
-        let _ = try std.sys.write_text("/safe_test/tmp/stale.tmp", "RECOVERABLE_PAYLOAD")
+        let _ = try std.sys.write_text("F:/safe_test/tmp/stale.tmp", "RECOVERABLE_PAYLOAD")
 
         let c1 = SpaceCandidate {
             id: "tmp_1",
             category: "temp",
             data_class: "regenerable",
             regen_cost: "instant",
-            path: "/safe_test/tmp/stale.tmp",
+            path: "F:/safe_test/tmp/stale.tmp",
             owner: "User Temp",
             size_bytes: 19,
             file_count: 1,
@@ -645,7 +645,7 @@ test "pure Blood space plan separates regenerable vs unique, blocks protected/On
             category: "old_worktrees",
             data_class: "unique",
             regen_cost: "irreplaceable",
-            path: "/safe_test/old_wt",
+            path: "F:/safe_test/old_wt",
             owner: "repo",
             size_bytes: 1000,
             file_count: 10,
@@ -656,28 +656,42 @@ test "pure Blood space plan separates regenerable vs unique, blocks protected/On
             selected: true // Even if toggled, review_only MUST be skipped!
         }
 
-        let plan = build_cleanup_plan([c1, c2], "/safe_test", true, 200000)
+        let plan = build_cleanup_plan([c1, c2], "F:/safe_test", true, 200000)
         assert plan.summary.regenerable_bytes == 19
         assert plan.summary.unique_bytes == 1000
         assert plan.warnings.len() >= 2
 
         // Dry-run touches nothing
-        let dry = execute_cleanup_plan_quarantine(plan.clone(), true, "/safe_test", "/safe_q", "/safe_q/ledger.json", 200000)
+        let dry = execute_cleanup_plan_quarantine(.Model, plan.clone(), true, "F:/safe_test", "/safe_q", "/safe_q/ledger.json", 200000)
         assert dry.dry_run && dry.succeeded == 1 && dry.skipped == 1 && dry.failed == 0
-        assert try { std.sys.Fs.exists("/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => false }
+        assert try { std.sys.Fs.exists("F:/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => false }
 
         // Out-of-scope fence refuses mutation!
-        let bad_scope = execute_cleanup_plan_quarantine(plan.clone(), false, "/other_dir", "/safe_q", "/safe_q/ledger.json", 200001)
+        let bad_scope = execute_cleanup_plan_quarantine(.Model, plan.clone(), false, "/other_dir", "/safe_q", "/safe_q/ledger.json", 200001)
         assert bad_scope.failed == 1 && bad_scope.succeeded == 0
 
         // In-scope quarantine + byte-exact SHA-256 Undo!
-        let live = execute_cleanup_plan_quarantine(plan, false, "/safe_test", "/safe_q", "/safe_q/ledger.json", 200002)
+        let live = execute_cleanup_plan_quarantine(.Model, plan, false, "F:/safe_test", "/safe_q", "/safe_q/ledger.json", 200002)
         assert !live.dry_run && live.succeeded == 1 && live.skipped == 1 && live.undo_available
-        assert !(try { std.sys.Fs.exists("/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => true })
+        assert !(try { std.sys.Fs.exists("F:/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => true })
 
-        let (restored, rfail) = undo_plan_execution("/safe_q/ledger.json", live)
+        let (restored, rfail) = undo_plan_execution(.Model, "/safe_q/ledger.json", live)
         assert restored == 1 && rfail == 0
-        let txt = try { std.sys.Fs.read_text("/safe_test/tmp/stale.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let txt = std.sys.Fs.read_text("F:/safe_test/tmp/stale.tmp") ?? ""
         assert txt == "RECOVERABLE_PAYLOAD"
     }
+}
+
+test "cleanup rejects ambiguous and protected paths on any volume" {
+    let paths: Vec<str> = ["C:/Windows/Temp", "c:/WINDOWS/temp/a", "D:/Windows",
+        "D:/pRoGrAmDaTa/a", "C:/PROGRA~1/a", "F:/Users/x/Documents/a",
+        "G:/Program Files (x86)/a", "F:/System Volume Information/a", "F:/$$Recycle.Bin/a",
+        "F:/dir/OnEdRiVe - Team/a", "D:/", "F:/w/../a", "F:/w\\.\\a", "F:/w/a:stream",
+        "F:/w//a", "F:/w/a.", "F:/w/a ", "\\\\?\\F:\\w\\a", "relative/x", "/root/x"]
+    for path in paths { assert is_protected_path(path) }
+    assert !path_within_scope("F:/ws/x", "F:/")
+    assert !path_within_scope("F:/ws/../x", "F:/ws")
+    assert !path_within_scope("F:/ws2/x", "F:/ws")
+    assert path_within_scope("f:/Ws/x", "F:\\ws")
+    assert !file_candidate(SpaceCandidate { category: "temp", id: "temp_user_24h", file_count: 1, path: "F:/Temp", recommended_action: "quarantine" })
 }

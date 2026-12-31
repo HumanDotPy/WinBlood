@@ -31,13 +31,14 @@ static uint64_t now_unix_sec(void) {
 
 static int is_onedrive_wide(const WCHAR* name) {
     if (!name || !name[0]) return 0;
-    if (_wcsicmp(name, L"OneDrive") == 0) return 1;
-    if (_wcsnicmp(name, L"OneDrive - ", 11) == 0) return 1;
+    if (_wcsnicmp(name, L"OneDrive", 8) == 0) return 1;
     return 0;
 }
 
 static int is_system_skip_dir(const WCHAR* name) {
-    return _wcsicmp(name, L"Windows") == 0 ||
+    return _wcsicmp(name, L"Users") == 0 ||
+           _wcsicmp(name, L"ProgramData") == 0 ||
+           _wcsicmp(name, L"Windows") == 0 ||
            _wcsicmp(name, L"Program Files") == 0 ||
            _wcsicmp(name, L"Program Files (x86)") == 0 ||
            _wcsicmp(name, L"$Recycle.Bin") == 0 ||
@@ -220,11 +221,103 @@ static void strip_tabs_newlines(char* s) {
     for (; *s; ++s) if (*s == '\t' || *s == '\r' || *s == '\n') *s = ' ';
 }
 
+// Mutation keeps each ancestor open without write/delete sharing until both
+// the verified destination and ledger have been published.
+typedef struct {
+    HANDLE dirs[3 * MAX_PATH];
+    size_t count;
+    HANDLE source, target, lock;
+    int published;
+    WCHAR dst[MAX_PATH];
+} DiskMove;
+enum PathUse { CHECK_PATH, PIN_SOURCE, PIN_TARGET, PIN_LEDGER };
+
+// Existing sources must resolve to the exact long DOS path supplied by
+// the caller. Never follow a junction to establish an ancestor's identity.
+static int cleanup_path(const uint8_t *src, size_t len, int directory, int output, WCHAR *path, DiskMove *m, enum PathUse use) {
+    if (!src || len < 4 || len >= 4 * MAX_PATH || memchr(src, 0, len)) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)src,
+                                (int)len, path, MAX_PATH - 2);
+    if (n < 4 || !((path[0] >= 'A' && path[0] <= 'Z') ||
+                   (path[0] >= 'a' && path[0] <= 'z')) || path[1] != ':') return 0;
+    for (int i = 0; i < n; ++i) if (path[i] == '/') path[i] = '\\';
+    path[n] = path[n+1] = 0;
+    if (path[2] != '\\' || wcspbrk(path + 3, L":*?\"<>|~")) return 0;
+    WCHAR drive[] = L"C:\\";
+    drive[0] = path[0];
+    if (GetDriveTypeW(drive) != DRIVE_FIXED) return 0;
+    // Permit the default ledger and payload store beneath the profile only.
+    WCHAR local[MAX_PATH];
+    DWORD count = output ? GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) : 0;
+    int profile_store = count && count < MAX_PATH && count < (DWORD)n &&
+        CompareStringOrdinal(path, count, local, count, TRUE) == CSTR_EQUAL &&
+        !_wcsnicmp(path + count, L"\\WinBlood\\quarantine\\", 21);
+    WCHAR *part = path + 3;
+    for (WCHAR *end = part; ; end++) {
+        if (*end && *end != '\\') {
+            if (*end < 32) return 0;
+            continue;
+        }
+        if (end == part || end[-1] == '.' || end[-1] == ' ') return 0;
+        int last = !*end;
+        *end = 0;
+        if (is_system_skip_dir(part) && !(profile_store && part == path + 3 && !_wcsicmp(part, L"Users"))) return 0;
+        DWORD access = last && use == PIN_SOURCE ? GENERIC_READ | DELETE : FILE_READ_ATTRIBUTES;
+        DWORD share = m ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE;
+        HANDLE h = CreateFileW(path, access, share,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (use == PIN_SOURCE || (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)) return 0;
+            if (last && use == PIN_TARGET) return 1;
+            if (!output) return 0;
+            if (last) return 1;
+            if (m) {
+                if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+                h = CreateFileW(path, access, share, NULL, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                if (h == INVALID_HANDLE_VALUE) return 0;
+            } else {
+                *end = '\\';
+                part = end + 1;
+                continue;
+            }
+        }
+        WCHAR resolved[MAX_PATH + 8];
+        BY_HANDLE_FILE_INFORMATION info;
+        DWORD size = GetFinalPathNameByHandleW(h, resolved, MAX_PATH + 8, FILE_NAME_NORMALIZED);
+        int ok = size > 4 && size < MAX_PATH + 8 && !wcsncmp(resolved, L"\\\\?\\", 4) &&
+            CompareStringOrdinal(resolved + 4, -1, path, -1, TRUE) == CSTR_EQUAL &&
+            GetFileInformationByHandle(h, &info) && GetFileType(h) == FILE_TYPE_DISK &&
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == (!last || directory);
+        if (ok && m && !last) m->dirs[m->count++] = h;
+        else if (ok && last && use == PIN_SOURCE && info.nNumberOfLinks == 1) m->source = h;
+        else {
+            CloseHandle(h);
+            if (use == PIN_SOURCE || use == PIN_TARGET) return 0;
+        }
+        if (!ok || last) return ok;
+        *end = '\\';
+        part = end + 1;
+    }
+}
+
+int32_t wb_disk_safe_source(const uint8_t *src, size_t len, uint8_t directory) {
+    WCHAR path[MAX_PATH];
+    return cleanup_path(src, len, directory != 0, 0, path, NULL, CHECK_PATH);
+}
+
+int32_t wb_disk_safe_output(const uint8_t *src, size_t len) {
+    WCHAR path[MAX_PATH];
+    return cleanup_path(src, len, 0, 1, path, NULL, CHECK_PATH);
+}
+
 static void walk_cleanup_rec(
     const WCHAR* dir_w,
     const char* dir_u8,
     const char* parent_name,
-    uint64_t now_u,
+    uint64_t now_u, uint64_t stale_days,
     int depth,
     char* dst,
     size_t cap,
@@ -270,7 +363,7 @@ static void walk_cleanup_rec(
         _snwprintf(git_f, 1099, L"%ls\\.git", sub_w);
         git_f[1099] = L'\0';
         DWORD ga = GetFileAttributesW(git_f);
-        if (ga != INVALID_FILE_ATTRIBUTES && !(ga & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (age_days >= stale_days && ga != INVALID_FILE_ATTRIBUTES && !(ga & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
             HANDLE gh = CreateFileW(git_f, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             if (gh != INVALID_HANDLE_VALUE) {
                 char gbuf[384]; DWORD gr = 0;
@@ -290,6 +383,7 @@ static void walk_cleanup_rec(
         }
 
         if (is_artifact_dir_w(fd.cFileName) || is_cache_dir_w(fd.cFileName)) {
+            if (age_days < stale_days) continue;
             uint64_t b = 0, fc = 0;
             sum_subtree(sub_w, &b, &fc, 0);
             if (b > 0) {
@@ -303,13 +397,13 @@ static void walk_cleanup_rec(
             continue;
         }
 
-        walk_cleanup_rec(sub_w, sub_u8, nm, now_u, depth + 1, dst, cap, pos, emitted);
+        walk_cleanup_rec(sub_w, sub_u8, nm, now_u, stale_days, depth + 1, dst, cap, pos, emitted);
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
 }
 
 int32_t wb_disk_scan_cleanup_tsv(const uint8_t* root_u8, size_t rlen, uint64_t stale_days, uint8_t* out_buf, size_t out_cap) {
-    (void)stale_days;
+    if (stale_days > 36500 || !wb_disk_safe_source(root_u8, rlen, 1)) return 0;
     if (!root_u8 || rlen == 0 || !out_buf || out_cap < 128) return 0;
     char root[4096];
     if (rlen >= sizeof(root)) return 0;
@@ -319,32 +413,97 @@ int32_t wb_disk_scan_cleanup_tsv(const uint8_t* root_u8, size_t rlen, uint64_t s
     const char* base = strrchr(root, '\\');
     const char* owner = (base && base[1]) ? (base + 1) : root;
     size_t pos = 0; int emitted = 0;
-    walk_cleanup_rec(wroot, root, owner, now_unix_sec(), 0, (char*)out_buf, out_cap, &pos, &emitted);
+    walk_cleanup_rec(wroot, root, owner, now_unix_sec(), stale_days, 0, (char*)out_buf, out_cap, &pos, &emitted);
     out_buf[pos] = '\0';
     return (int32_t)pos;
 }
 
-int32_t wb_disk_recycle_path(const uint8_t* path_u8, size_t plen) {
-    if (!path_u8 || plen < 4 || plen >= 3800) return -1;
-    char p[4096];
-    memcpy(p, path_u8, plen); p[plen] = '\0';
-    // Defense in depth: refuse drive roots, Windows, OneDrive, traversal
-    if (strstr(p, "..") != NULL) return -2;
-    WCHAR wp[4096];
-    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, -1, wp, 4094);
-    if (wn <= 3) return -3;
-    for (int i = 0; i < wn; ++i) if (wp[i] == L'/') wp[i] = L'\\';
-    wp[wn] = L'\0'; // double NUL terminator required by SHFileOperationW!
-    if (wcsstr(wp, L"\\Windows") || wcsstr(wp, L"\\OneDrive")) return -4;
+void wb_disk_move_close(uint64_t token) {
+    DiskMove *m = (DiskMove *)(uintptr_t)token;
+    if (!m) return;
+    if (m->target) CloseHandle(m->target);
+    if (m->source) CloseHandle(m->source);
+    if (m->lock) CloseHandle(m->lock);
+    while (m->count) CloseHandle(m->dirs[--m->count]);
+    free(m);
+}
 
-    SHFILEOPSTRUCTW op;
-    memset(&op, 0, sizeof(op));
-    op.wFunc = FO_DELETE;
-    op.pFrom = wp;
-    op.fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
-    int rc = SHFileOperationW(&op);
-    if (rc != 0 || op.fAnyOperationsAborted) return rc ? rc : -5;
+uint64_t wb_disk_move_begin(const uint8_t *src, size_t slen,
+                            const uint8_t *dst, size_t dlen,
+                            const uint8_t *ledger, size_t llen, uint8_t restore) {
+    DiskMove *m = calloc(1, sizeof(*m));
+    if (!m) return 0;
+    WCHAR path[MAX_PATH];
+    if (!cleanup_path(src, slen, 0, restore, path, m, PIN_SOURCE) ||
+        !cleanup_path(ledger, llen, 0, 1, path, m, PIN_LEDGER)) goto fail;
+    // CREATE_NEW never takes ownership of a pre-existing lock or reparse point.
+    if (wcslen(path) + 5 >= MAX_PATH) goto fail;
+    wcscat(path, L".lock");
+    HANDLE lock = CreateFileW(path, DELETE, 0, NULL, CREATE_NEW,
+                              FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (lock == INVALID_HANDLE_VALUE) goto fail;
+    m->lock = lock;
+    if (!cleanup_path(dst, dlen, 0, !restore, m->dst, m, PIN_TARGET)) goto fail;
+    return (uint64_t)(uintptr_t)m;
+fail:
+    wb_disk_move_close((uint64_t)(uintptr_t)m);
     return 0;
+}
+
+static int discard_handle(HANDLE h) {
+    FILE_DISPOSITION_INFO info = { TRUE };
+    return SetFileInformationByHandle(h, FileDispositionInfo, &info, sizeof(info));
+}
+
+static int same_bytes(HANDLE h, const uint8_t *data, size_t len) {
+    LARGE_INTEGER size, zero = {0};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart != (LONGLONG)len ||
+        !SetFilePointerEx(h, zero, NULL, FILE_BEGIN)) return 0;
+    BYTE buf[65536];
+    while (len) {
+        DWORD n = (DWORD)(len > sizeof(buf) ? sizeof(buf) : len), got = 0;
+        if (!ReadFile(h, buf, n, &got, NULL) || got != n || memcmp(buf, data, n)) return 0;
+        len -= n;
+        data += n;
+    }
+    return 1;
+}
+
+int32_t wb_disk_move_publish(uint64_t token, const uint8_t *data, size_t len) {
+    DiskMove *m = (DiskMove *)(uintptr_t)token;
+    if (!m || m->target || !same_bytes(m->source, data, len)) return 0;
+    WCHAR staging[MAX_PATH];
+    wcscpy(staging, m->dst);
+    WCHAR *name = wcsrchr(staging, '\\') + 1;
+    if (name - staging + 26 >= MAX_PATH) return 0;
+    swprintf(name, 26, L".wb-%08lx-%08lx", GetCurrentProcessId(), GetCurrentThreadId());
+    HANDLE h = CreateFileW(staging, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL,
+                           CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    m->target = h;
+    for (size_t pos = 0; pos < len;) {
+        DWORD n = (DWORD)(len - pos > 65536 ? 65536 : len - pos), wrote;
+        if (!WriteFile(h, data + pos, n, &wrote, NULL) || wrote != n) goto fail;
+        pos += wrote;
+    }
+    if (!FlushFileBuffers(h) || !same_bytes(h, data, len)) goto fail;
+    // NTFS decides whether the final name is free in the rename operation.
+    // Never delete or replace a file created by another process in the interim.
+    union { FILE_RENAME_INFO info; BYTE bytes[sizeof(FILE_RENAME_INFO) + MAX_PATH * sizeof(WCHAR)]; } dest = {0};
+    dest.info.ReplaceIfExists = FALSE;
+    dest.info.FileNameLength = (DWORD)(wcslen(m->dst) * sizeof(WCHAR));
+    memcpy(dest.info.FileName, m->dst, dest.info.FileNameLength);
+    if (!SetFileInformationByHandle(h, FileRenameInfo, &dest.info, sizeof(dest))) goto fail;
+    m->published = 1;
+    return 1;
+fail:
+    discard_handle(h);
+    return 0;
+}
+
+int32_t wb_disk_move_finish(uint64_t token) {
+    DiskMove *m = (DiskMove *)(uintptr_t)token;
+    return m && m->published && discard_handle(m->source);
 }
 
 // ============================================================================

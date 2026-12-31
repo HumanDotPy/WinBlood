@@ -4,7 +4,8 @@
 # NEVER invokes MSI repair APIs, and NEVER executes any real uninstall.
 param(
     [Parameter(Mandatory)][string]$DiskExe,
-    [Parameter(Mandatory)][string]$SetupExe
+    [string]$SetupExe,
+    [switch]$CleanupOnly
 )
 $ErrorActionPreference = 'Stop'
 
@@ -13,6 +14,7 @@ function Invoke-Cli([string]$Exe, [string[]]$ArgList, [int]$ExpectCode = 0) {
         if ($_ -match '\s') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
     }) -join ' '
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe, $argStr)
+    if ($CleanupOnly) { $psi.EnvironmentVariables["LOCALAPPDATA"] = Join-Path $root "local-fixture" }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -34,7 +36,8 @@ function Invoke-Cli([string]$Exe, [string[]]$ArgList, [int]$ExpectCode = 0) {
     return [pscustomobject]@{ Code = $code; Out = $txt; Err = $err; Ms = $sw.ElapsedMilliseconds }
 }
 
-$root = Join-Path ([IO.Path]::GetTempPath()) ("wb-space-e2e-" + [guid]::NewGuid().ToString('N'))
+if (!$CleanupOnly -and !$SetupExe) { throw "Supply SetupExe or use -CleanupOnly" }
+$root = Join-Path (Resolve-Path "$PSScriptRoot/..") ("wb-space-e2e-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 
 try {
@@ -161,6 +164,13 @@ try {
     }
     if (-not (Test-Path $copyDoc)) { throw "Dry-run modified test copy!" }
 
+    if ($CleanupOnly -and (Test-Path (Join-Path $root "local-fixture"))) { throw "Dry-run created storage" }
+    $redirect = Join-Path $root "redirect"
+    $null = New-Item -ItemType Junction -Path $redirect -Target $backup
+    try {
+        $null = Invoke-Cli $DiskExe @("plan-apply", $planFile, "--apply", "--scope", $ws, "--quarantine-dir", $redirect) 1
+        if (!(Test-Path $copyDoc) -or (Test-Path (Join-Path $backup "ledger.json"))) { throw "Wrote through a junction" }
+    } finally { [IO.Directory]::Delete($redirect) }
     $qDir = Join-Path $root 'quarantine'
     $null = Invoke-Cli $DiskExe @('plan-apply', $planFile, '--apply', '--scope', 'C:\UnrelatedScope', '--quarantine-dir', $qDir) 1
     if (-not (Test-Path $copyDoc)) { throw "Out-of-scope apply modified test copy!" }
@@ -175,6 +185,18 @@ try {
 
     $txFile = Join-Path $root 'tx.json'
     [IO.File]::WriteAllText($txFile, $liveRes.Out, [Text.Encoding]::UTF8)
+    $ledger = Join-Path $qDir "ledger.json"
+    $prior = [IO.File]::ReadAllText($ledger)
+    $forged = $prior | ConvertFrom-Json
+    $forged.entries[0].stored_path = $origDoc
+    [IO.File]::WriteAllText($ledger, ($forged | ConvertTo-Json -Depth 6))
+    $null = Invoke-Cli $DiskExe @("plan-undo", $ledger, $txFile) 1
+    if ((Test-Path $copyDoc) -or !(Test-Path $origDoc)) { throw "Forged undo changed fixture" }
+    [IO.File]::WriteAllText($ledger, $prior)
+    [IO.File]::WriteAllText($copyDoc, "concurrent replacement")
+    $null = Invoke-Cli $DiskExe @("plan-undo", $ledger, $txFile) 1
+    if ([IO.File]::ReadAllText($copyDoc) -ne "concurrent replacement") { throw "Restore overwrote replacement" }
+    [IO.File]::Delete($copyDoc)
     $undoRes = Invoke-Cli $DiskExe @('plan-undo', (Join-Path $qDir 'ledger.json'), $txFile)
     $undoJson = $undoRes.Out | ConvertFrom-Json
     if ($undoJson.restored -ne 1 -or $undoJson.failed -ne 0) { throw "Undo failed: $($undoRes.Out)" }
@@ -195,13 +217,40 @@ try {
     }
     $recPlanFile = Join-Path $root 'rec-plan.json'
     [IO.File]::WriteAllText($recPlanFile, ($recPlan | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
-    $recRes = Invoke-Cli $DiskExe @('plan-apply', $recPlanFile, '--apply', '--scope', $ws, '--mode', 'recycle')
+    $recRes = Invoke-Cli $DiskExe @('plan-apply', $recPlanFile, '--apply', '--scope', $ws, '--mode', 'recycle') 1
     $recJson = $recRes.Out | ConvertFrom-Json
-    if ($recJson.succeeded -ne 1 -or $recJson.mode -ne 'recycle' -or (Test-Path $recCopy)) {
+    if ($recJson.failed -ne 1 -or $recJson.mode -ne 'recycle' -or !(Test-Path $recCopy)) {
         throw "Recycle test failed: $($recRes.Out)"
     }
-    Write-Host "  PASS: dry-run, scope-fence, protected-path block, SHA-256 quarantine+undo, and Recycle Bin verified"
+    Write-Host "  PASS: dry-run, scope-fence, protected-path block, SHA-256 quarantine+undo, and unsafe recycle refusal verified"
 
+    if ($artCand.selected -or $depCand.selected -or $artCand.recommended_action -ne 'review_only') {
+        throw 'Directory was mutable'
+    }
+    (Get-Item $projTarget).LastWriteTime = (Get-Date).AddDays(-2)
+    (Get-Item $projNode).LastWriteTime = Get-Date
+    foreach ($days in 0,1,30) {
+        $probe = (Invoke-Cli $DiskExe @('space-scan',$ws,'--no-system-caches','--stale-days',$days,'--max-files','0')).Out | ConvertFrom-Json
+        if (@($probe.candidates).Count -ne @{0=3;1=2;30=1}[$days]) { throw "Age filter $days failed" }
+    }
+    foreach ($invalid in '-1','bad','36501','18446744073709551616') {
+        $null = Invoke-Cli $DiskExe @('space-scan',$ws,'--no-system-caches','--stale-days',$invalid) 2
+    }
+    $null = Invoke-Cli $DiskExe @('space-scan',$ws,'--no-system-caches','--stale-days') 2
+    $junction = Join-Path $ws 'junction'
+    $null = New-Item -ItemType Junction -Path $junction -Target $backup
+    try {
+        foreach ($target in $backup, (Join-Path $junction 'report_copy.txt'), (Join-Path $backup '..\backup\report_copy.txt')) {
+            $recPlan.candidates[0].path = $target
+            [IO.File]::WriteAllText($recPlanFile, ($recPlan | ConvertTo-Json -Depth 6), [Text.Encoding]::UTF8)
+            foreach ($action in 'recycle','quarantine') {
+                $bad = Invoke-Cli $DiskExe @('plan-apply',$recPlanFile,'--apply','--scope',$ws,'--mode',$action,'--quarantine-dir',$qDir) 1
+                if (($bad.Out | ConvertFrom-Json).failed -ne 1) { throw "Accepted $target" }
+                if ((Get-FileHash $copyDoc).Hash -ne $origCopyHash) { throw 'Fixture damaged' }
+            }
+        }
+    } finally { [IO.Directory]::Delete($junction) }
+    if ($CleanupOnly) { Write-Host 'All isolated cleanup checks passed'; return }
     Write-Host "[5/8] Verifying Game Hibernation (read-only) & App Storage bridge"
     $gameRes = Invoke-Cli $DiskExe @('game-hibernation', '--min-days', '0', '--min-mb', '512')
     $games = $gameRes.Out | ConvertFrom-Json

@@ -10,7 +10,12 @@ extern service WbDiskWin {
     fn query_recycle_bin(mut out_buf: [u8]) -> i32 = "wb_disk_query_recycle_bin"
     fn scan_cleanup_tsv(root: [u8], stale_days: u64, mut out_buf: [u8]) -> i32 = "wb_disk_scan_cleanup_tsv"
     fn steam_root(mut out_buf: [u8]) -> i32 = "wb_disk_steam_root"
-    fn recycle_path(path: [u8]) -> i32 = "wb_disk_recycle_path"
+    fn safe_output(path: [u8]) -> i32 = "wb_disk_safe_output"
+    fn safe_source(path: [u8], directory: u8) -> i32 = "wb_disk_safe_source"
+    fn move_begin(src: [u8], dst: [u8], ledger: [u8], restore: u8) -> u64 = "wb_disk_move_begin"
+    fn move_publish(token: u64, data: [u8]) -> i32 = "wb_disk_move_publish"
+    fn move_finish(token: u64) -> i32 = "wb_disk_move_finish"
+    fn move_close(token: u64) = "wb_disk_move_close"
     fn dir_stats(path: [u8], mut out_bytes: [u64], mut out_files: [u64]) -> i32 = "wb_disk_dir_stats"
     fn set_cleanup_tsv(tsv: [u8], include_games: u8) -> i32 = "wb_disk_set_cleanup_tsv"
     fn set_app_storage_tsv(app_name: [u8], tsv: [u8]) -> i32 = "wb_disk_set_app_storage_tsv"
@@ -24,7 +29,7 @@ priv fn read_disk_str(cap: u64, f: (mut [u8]) -> i32) -> str {
     if n <= 0 { return "" }
     let len = n.to_u64()
     let clamped = if len > cap { cap } else { len }
-    std.text.from_utf8_slice(b.view_of()[0..clamped]) catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_slice(b.view_of()[0..clamped]) ?? ""
 }
 
 pub fn scan_disk_report(root: str, w: i64, h: i64) -> DiskScanReport needs { WbDiskWin, std.sys.Clock } {
@@ -70,10 +75,11 @@ priv fn now_sec() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0 } else { (ns / 1000000000).to_u64() }
 }
 
-priv fn temp_candidates() -> Vec<CleanCandidate> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn temp_candidates() -> Vec<CleanCandidate> needs { WbDiskWin, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let cands: Vec<CleanCandidate> = []
     let now = now_sec()
     if std.sys.Env.var("TEMP") is .Some(td) {
+        if is_protected_path(td) || WbDiskWin.safe_source(td, 1) != 1 { return cands }
         scan_clean_dir(td, "User Temp (>24h)", now, 86400, mut cands)
     }
     cands
@@ -102,7 +108,7 @@ priv fn add_cache_dir_cand(
 ) needs { WbDiskWin, std.sys.Fs } {
     if path.is_empty() || is_protected_path(path) { return }
     let ex = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !ex { return }
+    if !ex || WbDiskWin.safe_source(path, 1) != 1 { return }
     let (bytes, files) = measure_dir_native(path)
     if bytes == 0 { return }
     let id_h = wb_core.sha256_hex(std.bytes.of_str(path).view_of())
@@ -118,8 +124,8 @@ priv fn add_cache_dir_cand(
         file_count: files,
         age_days: 0,
         reason: reason.clone(),
-        recommended_action: "recycle",
-        undo_supported: true,
+        recommended_action: "review_only",
+        undo_supported: false,
         selected: false
     })
 }
@@ -143,7 +149,8 @@ pub fn run_space_scan(
     let all: Vec<SpaceCandidate> = []
 
     // 1. Root scan for stale build artifacts, dependency caches, and old git worktrees
-    if !root.is_empty() && !is_onedrive_path(root) {
+    let scan_root = !is_protected_path(root) && WbDiskWin.safe_source(root, 1) == 1
+    if scan_root {
         let tsv = read_disk_str(262144) { buf => WbDiskWin.scan_cleanup_tsv(root, stale_days, mut buf) }
         for sc in parse_space_scan_tsv(tsv) {
             all.push(sc.clone())
@@ -151,7 +158,7 @@ pub fn run_space_scan(
     }
 
     // 2. Exact duplicates under `root` (bounded for responsiveness; skips OneDrive & symlinks)
-    if !root.is_empty() && !is_protected_path(root) && max_dup_files > 0 {
+    if scan_root && max_dup_files > 0 {
         let drep = scan_duplicates_dir(root, dup_min_bytes, max_dup_files)
         for dc in candidates_from_duplicates(drep) {
             all.push(dc.clone())
@@ -178,9 +185,9 @@ pub fn run_space_scan(
                     file_count: tcount,
                     age_days: 1,
                     reason: "$tcount user temporary files older than 24h (instant regeneration)",
-                    recommended_action: "quarantine",
-                    undo_supported: true,
-                    selected: true
+                    recommended_action: "review_only",
+                    undo_supported: false,
+                    selected: false
                 })
             }
         }
@@ -304,7 +311,7 @@ priv fn encode_plan_tsv(plan: CleanupPlan) -> str {
         let line = "${sanitize_tsv_cell(c.id)}\t${sanitize_tsv_cell(c.category)}\t${sanitize_tsv_cell(c.data_class)}\t${sanitize_tsv_cell(c.regen_cost)}\t${sanitize_tsv_cell(c.path)}\t${sanitize_tsv_cell(c.owner)}\t${c.size_bytes}\t${c.age_days}\t${sanitize_tsv_cell(c.recommended_action)}\t$undo\t$sel\t${sanitize_tsv_cell(c.reason)}\n"
         b.push_str(line)
     }
-    b.to_str() catch { std.Malformed { .. } => "" }
+    b.to_str() ?? ""
 }
 
 priv fn execute_plan_recycle_native(
@@ -335,7 +342,7 @@ priv fn execute_plan_recycle_native(
             })
             continue
         }
-        if is_protected_path(c.path) {
+        if !file_candidate(c) || WbDiskWin.safe_source(c.path, 0) != 1 {
             failed += 1
             entries.push(PlanExecutionEntry {
                 candidate_id: c.id.clone(),
@@ -345,7 +352,7 @@ priv fn execute_plan_recycle_native(
                 action_taken: "failed",
                 bytes: 0,
                 undo_supported: false,
-                note: "Refused protected system or OneDrive path"
+                note: "Refused directory, reparse point, protected or invalid file"
             })
             continue
         }
@@ -360,7 +367,7 @@ priv fn execute_plan_recycle_native(
                 action_taken: "dry_run",
                 bytes: c.size_bytes,
                 undo_supported: true,
-                note: "Dry-run verified for Windows Recycle Bin (FOF_ALLOWUNDO)"
+                note: "Preview only. Live recycle is unavailable. Use --mode quarantine."
             })
             continue
         }
@@ -378,33 +385,17 @@ priv fn execute_plan_recycle_native(
             })
             continue
         }
-        let rc = WbDiskWin.recycle_path(c.path)
-        if rc == 0 {
-            succeeded += 1
-            reclaimed += c.size_bytes
-            entries.push(PlanExecutionEntry {
-                candidate_id: c.id.clone(),
-                original_path: c.path.clone(),
-                category: c.category.clone(),
-                data_class: c.data_class.clone(),
-                action_taken: "recycled",
-                bytes: c.size_bytes,
-                undo_supported: true,
-                note: "Moved to Windows Recycle Bin (reversible via Recycle Bin restore)"
-            })
-        } else {
-            failed += 1
-            entries.push(PlanExecutionEntry {
-                candidate_id: c.id.clone(),
-                original_path: c.path.clone(),
-                category: c.category.clone(),
-                data_class: c.data_class.clone(),
-                action_taken: "failed",
-                bytes: 0,
-                undo_supported: false,
-                note: "Recycle failed (code $rc)"
-            })
-        }
+        // SHFileOperationW resolves the name again after validation. It cannot
+        // consume the locked source handle, so a live request must fail closed.
+        failed += 1
+        entries.push(PlanExecutionEntry {
+            candidate_id: c.id.clone(),
+            original_path: c.path.clone(),
+            category: c.category.clone(),
+            data_class: c.data_class.clone(),
+            action_taken: "failed",
+            note: "Path-based recycling is unsafe. Use --mode quarantine for reversible cleanup."
+        })
     }
 
     PlanExecutionReport {
@@ -454,9 +445,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 let a = args[i].clone()
                 if a == "--include-games" { include_games = true }
                 else if a == "--no-system-caches" { include_sys = false }
-                else if a == "--stale-days" && i + 1 < args.len() {
+                else if a == "--stale-days" {
                     i += 1
-                    stale_days = std.num.parse_u64(args[i]) ?? 14
+                    if i >= args.len() { return 2 }
+                    stale_days = std.num.parse_u64(args[i]) ?? 36501
+                    if stale_days > 36500 { out_ln("Expected --stale-days 0..36500"); return 2 }
                 } else if a == "--dup-min-bytes" && i + 1 < args.len() {
                     i += 1
                     dup_min = std.num.parse_u64(args[i]) ?? 4096
@@ -530,12 +523,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 std.json.Bad { .. } => { out_ln("{\"error\":\"invalid plan json\"}"); return 2 }
             }
             let now = now_sec()
+            if mode != "recycle" && mode != "quarantine" { return 2 }
             let rep = if mode == "recycle" {
                 execute_plan_recycle_native(plan, dry_run, scope, now)
             } else {
-                let qr = if qdir.is_empty() { "${wb_core.winblood_data_dir()}\\quarantine" } else { qdir.clone() }
+                let base = std.sys.Env.var("LOCALAPPDATA") ?? ""
+                let qr = if qdir.is_empty() { "$base\\WinBlood\\quarantine" } else { qdir.clone() }
                 let lp = "$qr\\ledger.json"
-                execute_cleanup_plan_quarantine(plan, dry_run, scope, qr, lp, now)
+                execute_cleanup_plan_quarantine(.Windows, plan, dry_run, scope, qr, lp, now)
             }
             out_ln(std.json.encode<PlanExecutionReport>(rep))
             return if rep.failed > 0 && rep.succeeded == 0 { 1 } else { 0 }
@@ -550,7 +545,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let tx = try { std.json.decode<PlanExecutionReport>(wb_core.strip_bom(raw))? } catch {
                 std.json.Bad { .. } => { out_ln("{\"error\":\"invalid tx json\"}"); return 2 }
             }
-            let (restored, failed) = undo_plan_execution(lp, tx)
+            let (restored, failed) = undo_plan_execution(.Windows, lp, tx)
             out_ln("{\"restored\":$restored,\"failed\":$failed}")
             return if failed > 0 { 1 } else { 0 }
         }
@@ -633,25 +628,25 @@ test "pure Blood squarified treemap preserves bounds and zero overlap" {
 }
 
 test "pure Blood 30-day quarantine cleaner protects fresh files, verifies SHA-256 restore, and purges expired" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, WbDiskWin } {
         let _ = try std.sys.Fs.make_dir_all("/tmp_clean")
         let _ = try std.sys.Fs.make_dir_all("/wb_q")
         let _ = try std.sys.write_text("/tmp_clean/old.tmp", "STALE_CACHE_DATA")
         let lp = "/wb_q/ledger.json"
 
-        let q = quarantine_file("/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 1)
+        let q = quarantine_file(.Model, "", "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 1)
         assert q is .Ok(ent) && ent.bytes == 16 && ent.expires_unix == 100000 + (30 * 86400)
         assert !(try { std.sys.Fs.exists("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => true })
 
         let _ = try std.sys.write_text("/tmp_clean/old.tmp", "replacement")
-        assert !restore_quarantined_file(lp, "q_100000_1").is_ok()
+        assert !restore_quarantined_file(.Model, lp, "q_100000_1", "/tmp_clean/old.tmp").is_ok()
         let _ = try std.sys.Fs.remove("/tmp_clean/old.tmp")
-        let r = restore_quarantined_file(lp, "q_100000_1")
+        let r = restore_quarantined_file(.Model, lp, "q_100000_1", "/tmp_clean/old.tmp")
         assert r is .Ok(_)
-        let restored_txt = try { std.sys.Fs.read_text("/tmp_clean/old.tmp")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let restored_txt = std.sys.Fs.read_text("/tmp_clean/old.tmp") ?? ""
         assert restored_txt == "STALE_CACHE_DATA"
 
-        let q2 = quarantine_file("/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 2)
+        let q2 = quarantine_file(.Model, "", "/wb_q", lp, "/tmp_clean/old.tmp", "Temp", 100000, 2)
         assert q2.is_ok()
         assert purge_expired_quarantine(lp, 100000 + (10 * 86400)) == 0
         assert purge_expired_quarantine(lp, 100000 + (31 * 86400)) == 1
