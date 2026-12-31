@@ -57,6 +57,10 @@ jobs:
           $bin >> $env:GITHUB_PATH
           "BLOOD_LLVM_DLL=$llvm\LLVM-C.dll" >> $env:GITHUB_ENV
           "BLOOD_LIBLLVM=$llvm\LLVM-C.dll" >> $env:GITHUB_ENV
+          "BLOOD_PKG_CACHE=$tools\blood-pkg" >> $env:GITHUB_ENV
+          $env:BLOOD_PKG_CACHE = "$tools\blood-pkg"
+          & "$bin\blood.exe" pkg fetch
+          if($LASTEXITCODE){throw 'Blood package fetch failed'}
           dotnet tool install wix --tool-path .blood/wix --version 4.0.6
           if($LASTEXITCODE){throw 'WiX installation failed'}
           .blood/wix/wix.exe extension add WixToolset.UI.wixext/4.0.6
@@ -66,7 +70,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           ./scripts/Assert-Blood.ps1
-          blood lint wb_disk
+          blood --frozen lint wb_disk
           clang -Wno-deprecated-declarations scripts/test-disk-races.c wb_disk/c/disk_win32.c wb_native/c/theme.c -o .blood/disk-races.exe -luser32 -lgdi32 -lshell32 -ladvapi32 -ldwmapi -Xlinker /SUBSYSTEM:CONSOLE
           ./.blood/disk-races.exe
           blood build wb_disk.main -o .blood/disk.exe
@@ -85,9 +89,9 @@ jobs:
           if($LASTEXITCODE){throw 'Disk layout test build failed'}
           $diskTest=Start-Process ./.blood/test-disk-layout.exe -Wait -PassThru -WindowStyle Hidden
           if($diskTest.ExitCode){throw 'Disk layout tests failed'}
-          blood test
+          blood --frozen test
           if($LASTEXITCODE){throw 'Blood tests failed'}
-          blood check
+          blood --frozen check
           if($LASTEXITCODE){throw 'Blood check failed'}
           ./scripts/build-winblood-msi.ps1 -PublicNightly -Version "0.3.$env:GITHUB_RUN_NUMBER"
           $payload="artifacts/WinBlood-0.3.$env:GITHUB_RUN_NUMBER-Nightly-prerelease/payload"
@@ -113,9 +117,10 @@ jobs:
           ./scripts/test-search-review.ps1
           ./scripts/test-files-transfer.ps1
           ./scripts/test-archive.ps1 -Exe "$payload/wb-files.exe"
+          ./scripts/test-files-next.ps1 -Exe "$payload/wb-files.exe"
           ./scripts/test-desktop.ps1 -Payload $payload
-      - name: Exercise install, repair and removal on the disposable runner
-        if: steps.plan.outputs.skip != 'true' && github.ref == 'refs/heads/main' && github.repository == 'HumanDotPy/WinBlood'
+      - name: Exercise install, rollback, upgrade, downgrade-block, repair and removal on the disposable runner
+        if: steps.plan.outputs.skip != 'true' && github.repository == 'HumanDotPy/WinBlood' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'HumanDotPy/WinBlood')
         shell: pwsh
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

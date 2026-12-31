@@ -3,8 +3,8 @@
 param([Parameter(Mandatory)][string]$Version)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-   $env:GITHUB_REPOSITORY -cne 'HumanDotPy/WinBlood' -or $env:GITHUB_REF -ne 'refs/heads/main'){
-    throw 'This test requires the WinBlood GitHub-hosted main branch runner.'
+   $env:GITHUB_REPOSITORY -cne 'HumanDotPy/WinBlood'){
+    throw 'This test requires a WinBlood GitHub-hosted runner.'
 }
 $folder=Join-Path $env:ProgramFiles 'WinBlood'
 $menu=Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'WinBlood'
@@ -15,11 +15,18 @@ function Assert-Clean {
         throw 'WinBlood service, app directory, shortcuts or registration already present'
     }
 }
-function Invoke-Installer([string]$Action,[string]$Package=$msi,[switch]$Rollback) {
-    $log=Join-Path $env:RUNNER_TEMP "winblood-$Action.log"
+function Invoke-Installer([string]$Action,[string]$Package=$msi,[switch]$Rollback,[switch]$Downgrade) {
+    $tag = if($Rollback){"$Action-rollback"}elseif($Downgrade){"$Action-downgrade"}else{"$Action-$(Split-Path $Package -LeafBase)"}
+    $log=Join-Path $env:RUNNER_TEMP "winblood-$tag.log"
     $p=Start-Process msiexec.exe -ArgumentList "/$Action ""$Package"" /qn /norestart /L*v ""$log""" -WindowStyle Hidden -PassThru -Wait
     if($Rollback){
         if($p.ExitCode -ne 1603 -or !(Select-String -Quiet -Path $log -SimpleMatch 'WinBlood rollback fixture')){throw 'Injected upgrade failure did not execute'}
+        Write-Host 'Windows Installer rollback fixture verified (exit 1603)'
+        return
+    }
+    if($Downgrade){
+        if($p.ExitCode -ne 1603 -or !(Select-String -Quiet -Path $log -SimpleMatch 'WIX_DOWNGRADE_DETECTED')){throw "Downgrade was not blocked (exit $($p.ExitCode))"}
+        Write-Host 'Windows Installer downgrade block verified (exit 1603, WIX_DOWNGRADE_DETECTED)'
         return
     }
     if($p.ExitCode -ne 0){
@@ -70,6 +77,11 @@ try {
     Invoke-Installer i
     $installed=$msi
     Assert-Installed
+    Invoke-Installer i $old -Downgrade
+    Assert-Installed
+    # Execute installed entry points directly from Program Files.
+    & "$PSScriptRoot/test-files-next.ps1" -Exe (Join-Path $folder 'wb-files.exe')
+    & "$PSScriptRoot/test-space-management.ps1" -DiskExe (Join-Path $folder 'wb-disk.exe') -CleanupOnly
     # Execute the same private-desktop launch path, including the tray Search command, from Program Files.
     & "$PSScriptRoot/test-desktop.ps1" -Payload $folder
     Invoke-Installer fvomus
