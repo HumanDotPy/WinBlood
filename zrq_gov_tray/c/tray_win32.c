@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include "../../zrq_gov/c/probe_win32.h"
+#include "../../zrq_gov_core/c/probe_win32.h"
 #include "tm_model.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE

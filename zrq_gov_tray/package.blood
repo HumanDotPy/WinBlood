@@ -12,8 +12,8 @@ Package {
             allow_ffi: true
         },
         Dep {
-            name: "zrq_gov"
-            source: .Path { path: "../zrq_gov" }
+            name: "zrq_gov_core"
+            source: .Path { path: "../zrq_gov_core" }
             caps: [.Clock, .Env, .Fs, .Stdio]
             allow_ffi: true
         }

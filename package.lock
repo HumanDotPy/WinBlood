@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "zrq_archive_core"
+      url: "file:///F:/ZeroRequiemTools-v2"
+      version: "0.1.0"
+      commit: "a5dcc11722f715089e1d725d8756cfc5f983df39"
+      hash: "blake3:1615168c78435a5e24188207577e2de7ebd688a0a163fa732231ae00cf9b239c"
+      path: "arcade/zrq_archive_core"
+      caps: [.Clock, .Fs, .Scheduler]
+    }
+  ]
+}

@@ -1,9 +1,9 @@
 Package {
     name: "wb_files"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "wb_files.main"
-    caps: [.Clock, .Env, .Fs, .Stdio, .Process]
-    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Stdio, .Process, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep {
             name: "wb_native"
@@ -15,6 +15,15 @@ Package {
             name: "wb_core"
             source: .Path { path: "../wb_core" }
             caps: [.Clock, .Env, .Fs]
+        },
+        Dep {
+            name: "zrq_archive_core"
+            source: .Git {
+                url: "file:///F:/ZeroRequiemTools-v2"
+                rev: "a5dcc11722f715089e1d725d8756cfc5f983df39"
+                path: "arcade/zrq_archive_core"
+            }
+            caps: [.Clock, .Fs, .Scheduler]
         }
     ]
     ffi: Ffi {

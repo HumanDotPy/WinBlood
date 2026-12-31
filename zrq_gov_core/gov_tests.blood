@@ -1,4 +1,4 @@
-namespace zrq_gov
+namespace zrq_gov_core
 
 priv fn healthy_snapshot() -> Snapshot {
     Snapshot {
