@@ -1,0 +1,474 @@
+// GENERATED FILE — do not hand-edit. Source: WinBlood Theme R&D round-2 families/*.json
+// Round-2 explicit role presets: five families x dark/light, plus family/base helpers.
+namespace wb_core
+
+pub fn is_round2_token(name: str) -> bool {
+    return name == "CrimsonCarbon" || name == "CrimsonCarbonLight" || name == "RoyalAmethyst" || name == "RoyalAmethystLight" || name == "GammaBlue" || name == "GammaBlueLight" || name == "EmeraldCircuit" || name == "EmeraldCircuitLight" || name == "SolarAmber" || name == "SolarAmberLight"
+}
+
+pub fn round2_family_base(name: str) -> str {
+    if name == "CrimsonCarbon" { return "CrimsonCarbon" }
+    if name == "CrimsonCarbonLight" { return "CrimsonCarbon" }
+    if name == "RoyalAmethyst" { return "RoyalAmethyst" }
+    if name == "RoyalAmethystLight" { return "RoyalAmethyst" }
+    if name == "GammaBlue" { return "GammaBlue" }
+    if name == "GammaBlueLight" { return "GammaBlue" }
+    if name == "EmeraldCircuit" { return "EmeraldCircuit" }
+    if name == "EmeraldCircuitLight" { return "EmeraldCircuit" }
+    if name == "SolarAmber" { return "SolarAmber" }
+    if name == "SolarAmberLight" { return "SolarAmber" }
+    ""
+}
+
+pub fn round2_dark_name(name: str) -> str {
+    if name == "CrimsonCarbon" { return "CrimsonCarbon" }
+    if name == "CrimsonCarbonLight" { return "CrimsonCarbon" }
+    if name == "RoyalAmethyst" { return "RoyalAmethyst" }
+    if name == "RoyalAmethystLight" { return "RoyalAmethyst" }
+    if name == "GammaBlue" { return "GammaBlue" }
+    if name == "GammaBlueLight" { return "GammaBlue" }
+    if name == "EmeraldCircuit" { return "EmeraldCircuit" }
+    if name == "EmeraldCircuitLight" { return "EmeraldCircuit" }
+    if name == "SolarAmber" { return "SolarAmber" }
+    if name == "SolarAmberLight" { return "SolarAmber" }
+    ""
+}
+
+pub fn round2_light_name(base: str) -> str {
+    if base == "CrimsonCarbon" { return "CrimsonCarbonLight" }
+    if base == "RoyalAmethyst" { return "RoyalAmethystLight" }
+    if base == "GammaBlue" { return "GammaBlueLight" }
+    if base == "EmeraldCircuit" { return "EmeraldCircuitLight" }
+    if base == "SolarAmber" { return "SolarAmberLight" }
+    ""
+}
+
+pub fn round2_token_names() -> Vec<str> {
+    [
+        "CrimsonCarbon", "CrimsonCarbonLight", "RoyalAmethyst", "RoyalAmethystLight", "GammaBlue", "GammaBlueLight", "EmeraldCircuit", "EmeraldCircuitLight", "SolarAmber", "SolarAmberLight"
+    ]
+}
+
+pub fn preset_round2(name: str) -> ThemeTokens {
+    if name == "CrimsonCarbon" {
+        return ThemeTokens {
+            name: "CrimsonCarbon",
+            dark_mode: true,
+            follow_windows: false,
+            light_look: "CrimsonCarbonLight",
+            dark_look: "CrimsonCarbon",
+            corner_radius: 8,
+            bg_rgb: 0x121211,
+            surface_rgb: 0x171616,
+            surface2_rgb: 0x1C1B1A,
+            border_rgb: 0x6B6968,
+            text_rgb: 0xF5F4F4,
+            muted_rgb: 0x929190,
+            accent_rgb: 0xDC1F3A,
+            ok_rgb: 0x1CAD6C,
+            warn_rgb: 0xBB8E00,
+            err_rgb: 0xEE7E3A,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0x242322,
+            surface_top_rgb: 0x181716,
+            surface_bottom_rgb: 0x171616,
+            panel_top_rgb: 0x1C1B1A,
+            panel_bottom_rgb: 0x1C1A1A,
+            border_subtle_rgb: 0x363534,
+            border_control_rgb: 0x6B6968,
+            text_disabled_rgb: 0x5E5E5D,
+            accent_hover_rgb: 0xD00431,
+            accent_pressed_rgb: 0xC1002B,
+            accent_ink_rgb: 0xFF555D,
+            on_accent_rgb: 0xFFFFFF,
+            selection_rgb: 0x33201F,
+            selection_rail_rgb: 0xDC1F3A,
+            focus_rgb: 0xFF555D,
+            ok_bg_rgb: 0x222A23,
+            warn_bg_rgb: 0x2C271E,
+            err_bg_rgb: 0x372921,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "CrimsonCarbonLight" {
+        return ThemeTokens {
+            name: "CrimsonCarbonLight",
+            dark_mode: false,
+            follow_windows: false,
+            light_look: "CrimsonCarbonLight",
+            dark_look: "CrimsonCarbon",
+            corner_radius: 8,
+            bg_rgb: 0xE9E8E8,
+            surface_rgb: 0xF4F1F1,
+            surface2_rgb: 0xFCF9F8,
+            border_rgb: 0x7D7A79,
+            text_rgb: 0x272626,
+            muted_rgb: 0x5B5959,
+            accent_rgb: 0xDC1F3A,
+            ok_rgb: 0x00691F,
+            warn_rgb: 0x745C00,
+            err_rgb: 0xA54600,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0xFFFEFD,
+            surface_top_rgb: 0xF4F2F2,
+            surface_bottom_rgb: 0xF3F1F0,
+            panel_top_rgb: 0xFCF9F9,
+            panel_bottom_rgb: 0xFCF9F8,
+            border_subtle_rgb: 0xD0CCCC,
+            border_control_rgb: 0x7D7A79,
+            text_disabled_rgb: 0x9D9B9B,
+            accent_hover_rgb: 0xD51134,
+            accent_pressed_rgb: 0xCA002E,
+            accent_ink_rgb: 0xBF002B,
+            on_accent_rgb: 0xFFFFFF,
+            selection_rgb: 0xFDE5E3,
+            selection_rail_rgb: 0xDC1F3A,
+            focus_rgb: 0xBF002B,
+            ok_bg_rgb: 0xE6EBE2,
+            warn_bg_rgb: 0xEBE6DD,
+            err_bg_rgb: 0xF5E8E2,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "RoyalAmethyst" {
+        return ThemeTokens {
+            name: "RoyalAmethyst",
+            dark_mode: true,
+            follow_windows: false,
+            light_look: "RoyalAmethystLight",
+            dark_look: "RoyalAmethyst",
+            corner_radius: 8,
+            bg_rgb: 0x121212,
+            surface_rgb: 0x181717,
+            surface2_rgb: 0x1C1C1B,
+            border_rgb: 0x6B6B6A,
+            text_rgb: 0xF6F6F6,
+            muted_rgb: 0x9B9B9A,
+            accent_rgb: 0x974AE3,
+            ok_rgb: 0x00B06B,
+            warn_rgb: 0xD99500,
+            err_rgb: 0xFF694B,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0x262524,
+            surface_top_rgb: 0x181817,
+            surface_bottom_rgb: 0x181717,
+            panel_top_rgb: 0x1D1C1B,
+            panel_bottom_rgb: 0x1C1C1B,
+            border_subtle_rgb: 0x353534,
+            border_control_rgb: 0x6B6B6A,
+            text_disabled_rgb: 0x656464,
+            accent_hover_rgb: 0x8E3FD8,
+            accent_pressed_rgb: 0x8433CD,
+            accent_ink_rgb: 0xB573FF,
+            on_accent_rgb: 0xFFFFFF,
+            selection_rgb: 0x28232F,
+            selection_rail_rgb: 0x974AE3,
+            focus_rgb: 0xB573FF,
+            ok_bg_rgb: 0x222E26,
+            warn_bg_rgb: 0x332C20,
+            err_bg_rgb: 0x302421,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "RoyalAmethystLight" {
+        return ThemeTokens {
+            name: "RoyalAmethystLight",
+            dark_mode: false,
+            follow_windows: false,
+            light_look: "RoyalAmethystLight",
+            dark_look: "RoyalAmethyst",
+            corner_radius: 8,
+            bg_rgb: 0xE9E8E8,
+            surface_rgb: 0xF3F1F0,
+            surface2_rgb: 0xFBF9F7,
+            border_rgb: 0x7F7C7C,
+            text_rgb: 0x1E1D1D,
+            muted_rgb: 0x605F5E,
+            accent_rgb: 0x8D3EE3,
+            ok_rgb: 0x00653C,
+            warn_rgb: 0x765E00,
+            err_rgb: 0xBA252C,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0xFFFEFE,
+            surface_top_rgb: 0xF3F2F1,
+            surface_bottom_rgb: 0xF2F0F0,
+            panel_top_rgb: 0xFBF9F8,
+            panel_bottom_rgb: 0xFBF8F7,
+            border_subtle_rgb: 0xD0CDCC,
+            border_control_rgb: 0x7F7C7C,
+            text_disabled_rgb: 0x959393,
+            accent_hover_rgb: 0x8737DC,
+            accent_pressed_rgb: 0x802DD4,
+            accent_ink_rgb: 0x7F34D0,
+            on_accent_rgb: 0xFFFFFF,
+            selection_rgb: 0xEEE6F7,
+            selection_rail_rgb: 0x8D3EE3,
+            focus_rgb: 0x7F34D0,
+            ok_bg_rgb: 0xDEE6DE,
+            warn_bg_rgb: 0xEDE9E0,
+            err_bg_rgb: 0xF8E5E2,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "GammaBlue" {
+        return ThemeTokens {
+            name: "GammaBlue",
+            dark_mode: true,
+            follow_windows: false,
+            light_look: "GammaBlueLight",
+            dark_look: "GammaBlue",
+            corner_radius: 8,
+            bg_rgb: 0x131211,
+            surface_rgb: 0x181716,
+            surface2_rgb: 0x1F1D1B,
+            border_rgb: 0x6F6C6A,
+            text_rgb: 0xF2F1F0,
+            muted_rgb: 0x969492,
+            accent_rgb: 0x0092E7,
+            ok_rgb: 0x2EAB6F,
+            warn_rgb: 0xC8A038,
+            err_rgb: 0xF38475,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0x282523,
+            surface_top_rgb: 0x191716,
+            surface_bottom_rgb: 0x181615,
+            panel_top_rgb: 0x1F1D1B,
+            panel_bottom_rgb: 0x1F1C1B,
+            border_subtle_rgb: 0x393634,
+            border_control_rgb: 0x6F6C6A,
+            text_disabled_rgb: 0x5C5B59,
+            accent_hover_rgb: 0x0088D8,
+            accent_pressed_rgb: 0x007EC9,
+            accent_ink_rgb: 0x3B9EE9,
+            on_accent_rgb: 0x000000,
+            selection_rgb: 0x22282D,
+            selection_rail_rgb: 0x0092E7,
+            focus_rgb: 0x3B9EE9,
+            ok_bg_rgb: 0x252B24,
+            warn_bg_rgb: 0x332D22,
+            err_bg_rgb: 0x3B2C27,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "GammaBlueLight" {
+        return ThemeTokens {
+            name: "GammaBlueLight",
+            dark_mode: false,
+            follow_windows: false,
+            light_look: "GammaBlueLight",
+            dark_look: "GammaBlue",
+            corner_radius: 8,
+            bg_rgb: 0xE8E8E7,
+            surface_rgb: 0xF2F1F1,
+            surface2_rgb: 0xF9F8F8,
+            border_rgb: 0x7D7D7D,
+            text_rgb: 0x1C1C1B,
+            muted_rgb: 0x5D5C5C,
+            accent_rgb: 0x0065B7,
+            ok_rgb: 0x246224,
+            warn_rgb: 0x725800,
+            err_rgb: 0x924130,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0xFEFDFD,
+            surface_top_rgb: 0xF2F2F2,
+            surface_bottom_rgb: 0xF1F1F0,
+            panel_top_rgb: 0xF9F9F8,
+            panel_bottom_rgb: 0xF8F8F8,
+            border_subtle_rgb: 0xCDCDCD,
+            border_control_rgb: 0x7D7D7D,
+            text_disabled_rgb: 0x959494,
+            accent_hover_rgb: 0x0060AD,
+            accent_pressed_rgb: 0x0059A1,
+            accent_ink_rgb: 0x005DA9,
+            on_accent_rgb: 0xFFFFFF,
+            selection_rgb: 0xD5E1EF,
+            selection_rail_rgb: 0x0065B7,
+            focus_rgb: 0x005DA9,
+            ok_bg_rgb: 0xE2E8E1,
+            warn_bg_rgb: 0xE9E5DE,
+            err_bg_rgb: 0xEFE4E2,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "EmeraldCircuit" {
+        return ThemeTokens {
+            name: "EmeraldCircuit",
+            dark_mode: true,
+            follow_windows: false,
+            light_look: "EmeraldCircuitLight",
+            dark_look: "EmeraldCircuit",
+            corner_radius: 8,
+            bg_rgb: 0x100F0E,
+            surface_rgb: 0x181716,
+            surface2_rgb: 0x201E1D,
+            border_rgb: 0x706E6C,
+            text_rgb: 0xF2F1F1,
+            muted_rgb: 0xA19E9D,
+            accent_rgb: 0x00C37A,
+            ok_rgb: 0x00B8B3,
+            warn_rgb: 0xC4A22E,
+            err_rgb: 0xF28B7C,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0x242120,
+            surface_top_rgb: 0x181716,
+            surface_bottom_rgb: 0x181616,
+            panel_top_rgb: 0x201E1D,
+            panel_bottom_rgb: 0x201E1D,
+            border_subtle_rgb: 0x3D3B39,
+            border_control_rgb: 0x706E6C,
+            text_disabled_rgb: 0x636261,
+            accent_hover_rgb: 0x00B873,
+            accent_pressed_rgb: 0x00AC6B,
+            accent_ink_rgb: 0x00B36F,
+            on_accent_rgb: 0x000000,
+            selection_rgb: 0x273229,
+            selection_rail_rgb: 0x00C37A,
+            focus_rgb: 0x00B36F,
+            ok_bg_rgb: 0x252D2B,
+            warn_bg_rgb: 0x312C22,
+            err_bg_rgb: 0x342927,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "EmeraldCircuitLight" {
+        return ThemeTokens {
+            name: "EmeraldCircuitLight",
+            dark_mode: false,
+            follow_windows: false,
+            light_look: "EmeraldCircuitLight",
+            dark_look: "EmeraldCircuit",
+            corner_radius: 8,
+            bg_rgb: 0xE9E9E9,
+            surface_rgb: 0xF1F1F1,
+            surface2_rgb: 0xF9F8F8,
+            border_rgb: 0x858484,
+            text_rgb: 0x1C1C1C,
+            muted_rgb: 0x5B5B5A,
+            accent_rgb: 0x009753,
+            ok_rgb: 0x00625D,
+            warn_rgb: 0x765D00,
+            err_rgb: 0xA2443A,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0xFEFDFD,
+            surface_top_rgb: 0xF2F2F1,
+            surface_bottom_rgb: 0xF1F0F0,
+            panel_top_rgb: 0xF9F9F8,
+            panel_bottom_rgb: 0xF9F8F8,
+            border_subtle_rgb: 0xD7D6D6,
+            border_control_rgb: 0x858484,
+            text_disabled_rgb: 0x969595,
+            accent_hover_rgb: 0x00904F,
+            accent_pressed_rgb: 0x00874A,
+            accent_ink_rgb: 0x007740,
+            on_accent_rgb: 0x000000,
+            selection_rgb: 0xE0ECE3,
+            selection_rail_rgb: 0x009753,
+            focus_rgb: 0x007740,
+            ok_bg_rgb: 0xDDE5E4,
+            warn_bg_rgb: 0xE8E4DC,
+            err_bg_rgb: 0xF1E4E2,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "SolarAmber" {
+        return ThemeTokens {
+            name: "SolarAmber",
+            dark_mode: true,
+            follow_windows: false,
+            light_look: "SolarAmberLight",
+            dark_look: "SolarAmber",
+            corner_radius: 8,
+            bg_rgb: 0x101010,
+            surface_rgb: 0x181717,
+            surface2_rgb: 0x1D1C1C,
+            border_rgb: 0x6E6D6C,
+            text_rgb: 0xF4F3F3,
+            muted_rgb: 0x9A9998,
+            accent_rgb: 0xFF9C32,
+            ok_rgb: 0x46AE6E,
+            warn_rgb: 0xB89C1E,
+            err_rgb: 0xF28376,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0x222121,
+            surface_top_rgb: 0x181717,
+            surface_bottom_rgb: 0x171716,
+            panel_top_rgb: 0x1D1C1C,
+            panel_bottom_rgb: 0x1D1C1C,
+            border_subtle_rgb: 0x383736,
+            border_control_rgb: 0x6E6D6C,
+            text_disabled_rgb: 0x636261,
+            accent_hover_rgb: 0xF49222,
+            accent_pressed_rgb: 0xE9880B,
+            accent_ink_rgb: 0xE4881E,
+            on_accent_rgb: 0x000000,
+            selection_rgb: 0x332A22,
+            selection_rail_rgb: 0xFF9C32,
+            focus_rgb: 0xE4881E,
+            ok_bg_rgb: 0x242B25,
+            warn_bg_rgb: 0x2C2920,
+            err_bg_rgb: 0x312625,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    if name == "SolarAmberLight" {
+        return ThemeTokens {
+            name: "SolarAmberLight",
+            dark_mode: false,
+            follow_windows: false,
+            light_look: "SolarAmberLight",
+            dark_look: "SolarAmber",
+            corner_radius: 8,
+            bg_rgb: 0xE8E8E8,
+            surface_rgb: 0xF1F0F0,
+            surface2_rgb: 0xFBFAF9,
+            border_rgb: 0x838282,
+            text_rgb: 0x201F1F,
+            muted_rgb: 0x656464,
+            accent_rgb: 0xAB6100,
+            ok_rgb: 0x186E3C,
+            warn_rgb: 0x72610D,
+            err_rgb: 0x944744,
+            role_tokens: true,
+            accent_custom: false,
+            raised_rgb: 0xFFFEFD,
+            surface_top_rgb: 0xF2F1F0,
+            surface_bottom_rgb: 0xF0EFEF,
+            panel_top_rgb: 0xFCFAFA,
+            panel_bottom_rgb: 0xFBFAF9,
+            border_subtle_rgb: 0xCECCCC,
+            border_control_rgb: 0x838282,
+            text_disabled_rgb: 0x9B9A9A,
+            accent_hover_rgb: 0xA35C00,
+            accent_pressed_rgb: 0x995600,
+            accent_ink_rgb: 0x955300,
+            on_accent_rgb: 0xFFFFFF,
+            selection_rgb: 0xF3EAE1,
+            selection_rail_rgb: 0xAB6100,
+            focus_rgb: 0x955300,
+            ok_bg_rgb: 0xE7EDE6,
+            warn_bg_rgb: 0xEFECE5,
+            err_bg_rgb: 0xEFE2E0,
+            radius_panel_px: 10,
+            radius_window_px: 12,
+        }
+    }
+    ThemeTokens {}
+}

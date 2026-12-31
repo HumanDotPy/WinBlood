@@ -67,7 +67,30 @@ static int roundtrip(void) {
     }
     return 1;
 }
+// An already-running switcher is left running. No wb-bar command participates
+// in the return. Keep a separate Default handle in case the helper fails.
+static int rescue_test(WCHAR *helper) {
+    HWND shell=GetShellWindow(),tray=FindWindowW(L"Shell_TrayWnd",NULL);
+    if(!shell||!tray||!on_desktop(L"Default")||GetFileAttributesW(helper)==INVALID_FILE_ATTRIBUTES) return 6;
+    HDESK home=OpenDesktopW(L"Default",0,FALSE,DESKTOP_SWITCHDESKTOP);
+    HANDLE enter=OpenEventW(EVENT_MODIFY_STATE,FALSE,L"Local\\WinBloodEnter");
+    if(!home||!enter||!SetEvent(enter)) return 7;
+    for(int i=0;i<250&&!on_desktop(L"WinBloodTrial");i++) Sleep(20);
+    int entered=on_desktop(L"WinBloodTrial");
+    HANDLE recovery=entered?run(helper,L"--restore-explorer"):NULL;
+    DWORD code=1;
+    if(recovery&&WaitForSingleObject(recovery,5000)==WAIT_OBJECT_0) GetExitCodeProcess(recovery,&code);
+    int returned=on_desktop(L"Default");
+    if(!returned&&on_desktop(L"WinBloodTrial")) SwitchDesktop(home);
+    int intact=GetShellWindow()==shell&&FindWindowW(L"Shell_TrayWnd",NULL)==tray&&
+        SendMessageTimeoutW(shell,WM_NULL,0,0,SMTO_ABORTIFHUNG,1000,NULL)&&
+        SendMessageTimeoutW(tray,WM_NULL,0,0,SMTO_ABORTIFHUNG,1000,NULL);
+    printf("Trial entered %d, independent rescue %lu, Default active %d, original Explorer responsive %d\n",
+        entered,code,returned,intact);
+    return entered&&!code&&returned&&intact?0:8;
+}
 int wmain(int argc,WCHAR **argv) {
+    if(argc==3&&!wcscmp(argv[2],L"--test-rescue")) return rescue_test(argv[1]);
     int toggle=argc==3&&!wcscmp(argv[2],L"--test-toggle");
     if(argc!=3||(!toggle&&wcscmp(argv[2],L"--switch-and-return"))) return 1;
     HWND shell=GetShellWindow();

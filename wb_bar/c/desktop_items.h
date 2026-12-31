@@ -94,7 +94,7 @@ static void open_item(HWND h,int index,int properties) {
         WCHAR path[MAX_PATH],args[1030];
         swprintf(args,1030,L"\"%ls\"",file);
         if(!wb_neighbor(path,L"wb-files.exe")||!spawn(path,args)) MessageBeep(MB_ICONWARNING);
-    } else if((INT_PTR)ShellExecuteW(h,L"open",file,NULL,NULL,SW_SHOWNORMAL)<=32) MessageBeep(MB_ICONWARNING);
+    } else if(FAILED(open_shortcut(file,shortcuts[index].label))) MessageBeep(MB_ICONWARNING);
 }
 static void select_item(int index) {
     chosen=index;

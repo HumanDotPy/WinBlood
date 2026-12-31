@@ -9,7 +9,7 @@ $ErrorActionPreference='Stop'
 $bin=if($Action -eq 'Undo'){
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Payload)
 }else{(Resolve-Path -LiteralPath $Payload).Path}
-$exe=Join-Path $bin 'wb-bar.exe'
+$exe=Join-Path $bin 'wb-login.exe'
 $command='"'+$exe+'" --sign-in-once'
 $path='Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 function Set-OneLogin([Microsoft.Win32.RegistryKey]$Key) {
@@ -20,7 +20,8 @@ function Set-OneLogin([Microsoft.Win32.RegistryKey]$Key) {
 }
 function Undo-OneLogin([Microsoft.Win32.RegistryKey]$Key) {
     if($Key.GetValueNames() -notcontains 'Shell'){return}
-    if($Key.GetValueKind('Shell') -ne 'String' -or $Key.GetValue('Shell') -cne $command){throw 'Refusing to remove another shell'}
+    $legacy='"'+(Join-Path $bin 'wb-bar.exe')+'" --sign-in-once'
+    if($Key.GetValueKind('Shell') -ne 'String' -or $Key.GetValue('Shell') -cnotin @($command,$legacy)){throw 'Refusing to remove another shell'}
     $Key.DeleteValue('Shell')
     $Key.Flush()
     if($Key.GetValueNames() -contains 'Shell'){throw 'Shell override is still present'}
@@ -44,7 +45,7 @@ if($Action -eq 'Test'){
         if($LASTEXITCODE){throw 'Could not build login test'}
         & $driver $mock $exe
         if($LASTEXITCODE -or $key.GetValueNames() -contains 'Shell'){throw 'Automatic rollback failed'}
-        Write-Host 'Isolated user key passed stage, manual and automatic undo, and foreign shell protection'
+        Write-Host 'Isolated user key passed stage, manual and automatic undo before forced startup failure, and foreign shell protection'
     } finally {
         $key.Dispose()
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($mock)
@@ -57,14 +58,19 @@ if($Action -eq 'Undo'){
     return
 }
 if($exe -notmatch '^[a-zA-Z]:\\' -or $command.Length -ge 260 -or $exe.Contains(',')){throw 'Use a short, local installation path without commas'}
-foreach($name in 'wb-bar','wb-setup','wb-files','wb-disk','zrq-ui','zrq-gov-tray'){
+foreach($name in 'wb-login','wb-bar','wb-setup','wb-files','wb-disk','zrq-ui','zrq-gov-tray'){
     if(!(Test-Path -LiteralPath "$bin\$name.exe" -PathType Leaf)){throw "Missing $name.exe"}
 }
 if(!(Test-Path "$env:WINDIR\explorer.exe") -or (Get-ItemProperty "HKLM:\$path").Shell -ne 'explorer.exe'){throw 'Expected Explorer as the machine fallback'}
 foreach($location in "HKCU:\$path",'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System','HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System'){
     if((Test-Path $location) -and ((Get-Item $location).GetValueNames() -contains 'Shell')){throw "Existing override at $location"}
 }
-Write-Host "Explorer fallback present. Candidate $command"
+if(!(Test-Path "$env:WINDIR\System32\Taskmgr.exe" -PathType Leaf)){throw 'Windows Task Manager is missing'}
+foreach($hive in 'HKCU:','HKLM:'){
+    $policy="$hive\Software\Microsoft\Windows\CurrentVersion\Policies\System"
+    if((Test-Path $policy) -and (Get-Item $policy).GetValue('DisableTaskMgr',0)){throw 'Task Manager disabled by policy'}
+}
+Write-Host "Explorer fallback and Windows Task Manager present. Candidate $command"
 if($Action -eq 'Stage'){
     & "$PSScriptRoot/test-desktop.ps1" -Payload $bin
     $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($path)

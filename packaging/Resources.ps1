@@ -47,7 +47,7 @@ public static class WinBloodResources {
 function Set-WinBloodResources([string]$File,[string]$Version,[string]$IconDir,[string]$Scratch) {
     $name=[IO.Path]::GetFileName($File)
     $apps=@{
-        'wb-bar.exe'='Bar'; 'wb-files.exe'='Files'; 'wb-disk.exe'='Disk'
+        'wb-login.exe'='Desktop Recovery'; 'wb-bar.exe'='Bar'; 'wb-files.exe'='Files'; 'wb-disk.exe'='Disk'
         'wb-setup.exe'='Personalization'; 'zrq-ui.exe'='Search'; 'zrq-gov-tray.exe'='Task Manager'
         'zrq-gov.exe'='Governor'; 'zrq-find.exe'='Search CLI'; 'zrq-find-svc.exe'='Search Service'
     }
@@ -70,7 +70,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "HumanDotPy\0"
-      VALUE "FileDescription", "WinBlood $label\0"
+      VALUE "FileDescription", "$label\0"
       VALUE "FileVersion", "$Version.0\0"
       VALUE "OriginalFilename", "$name\0"
       VALUE "ProductName", "WinBlood\0"
@@ -87,5 +87,5 @@ END
     if($LASTEXITCODE){throw "Resource compilation failed for $name"}
     [WinBloodResources]::Apply($File,"$Scratch.res")
     $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($File)
-    if($info.FileVersion -ne "$Version.0" -or $info.FileDescription -ne "WinBlood $label"){throw 'Version resource verification failed'}
+    if($info.FileVersion -ne "$Version.0" -or $info.FileDescription -ne $label){throw 'Version resource verification failed'}
 }

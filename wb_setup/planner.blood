@@ -39,7 +39,7 @@ pub fn winblood_catalog() -> Vec<WbComponent> {
     [
         WbComponent {
             id: "wb_search",
-            display_name: "WinBlood Search",
+            display_name: "Search",
             binary_name: "zrq-ui.exe",
             tier: "standalone",
             description: "Find apps, files and settings on this PC. Web search is never used.",
@@ -49,7 +49,7 @@ pub fn winblood_catalog() -> Vec<WbComponent> {
         },
         WbComponent {
             id: "wb_taskmgr",
-            display_name: "WinBlood Task Manager",
+            display_name: "Task Manager",
             binary_name: "zrq-gov-tray.exe",
             tier: "standalone",
             description: "See what’s running, check resource use and review recent warnings.",
@@ -59,7 +59,7 @@ pub fn winblood_catalog() -> Vec<WbComponent> {
         },
         WbComponent {
             id: "wb_files",
-            display_name: "WinBlood Files",
+            display_name: "Files",
             binary_name: "wb-files.exe",
             tier: "standalone",
             description: "Browse folders in tabs, filter files and open a terminal here.",
@@ -69,7 +69,7 @@ pub fn winblood_catalog() -> Vec<WbComponent> {
         },
         WbComponent {
             id: "wb_disk",
-            display_name: "WinBlood Disk",
+            display_name: "Disk",
             binary_name: "wb-disk.exe",
             tier: "standalone",
             description: "See what takes up space and check for old temporary files.",
@@ -79,7 +79,7 @@ pub fn winblood_catalog() -> Vec<WbComponent> {
         },
         WbComponent {
             id: "wb_bar",
-            display_name: "WinBlood Bar & Watchdog",
+            display_name: "Bar & Watchdog",
             binary_name: "wb-bar.exe",
             tier: "overlay",
             description: "Keep apps and recent clipboard text within reach above the Windows desktop.",

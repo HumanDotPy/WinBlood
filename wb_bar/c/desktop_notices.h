@@ -52,6 +52,10 @@ static void cancel_banners(UINT serial) {
 static void enqueue_banner(Icon *icon,const TrayWire *data) {
     cancel_banners(icon->serial);
     if(!data->body[0]) return;
+    for(int i=0;i<ndisplays;i++) if(displays[i].fullscreen) {
+        balloon_event(icon->serial,NIN_BALLOONHIDE);
+        return;
+    }
     if(quiet||!ndisplays||!IsWindowVisible(displays[primary].rail)||queued>=ARRAYSIZE(pending)||
         (queued&&(data->flags&NIF_REALTIME))) {
         balloon_event(icon->serial,NIN_BALLOONHIDE);

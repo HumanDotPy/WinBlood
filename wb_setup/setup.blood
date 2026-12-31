@@ -6,7 +6,7 @@ extern service WbSetupWin {
     fn update_config(scheduled: u8, mut version: [u8]) -> i32 = "wb_setup_update_config"
     fn fetch_releases(mut data: [u8]) -> i32 = "wb_setup_fetch_releases"
     fn update_notice(state: u8, version: [u8]) -> u8 = "wb_setup_update_notice"
-    fn edit(selected: u8, swatches: [u8], following: u8, failed: u8) -> u64 = "wb_setup_edit"
+    fn edit(family_idx: u8, legacy_idx: u8, mode: u8, swatches: [u8], custom_accent: u8, failed: u8) -> u64 = "wb_setup_edit"
     fn component(title: [u8], binary: [u8], summary: [u8], selected: u8) -> u8 = "wb_setup_component"
     fn ui_run(dist_dir: [u8], preview_mode: u8) -> i32 = "wb_setup_ui_run"
 }
@@ -68,6 +68,9 @@ test "wb_setup resolves transitive component dependencies and verifies SHA-256 s
     let steps = resolve_install_order(["wb_bar"])
     assert steps.len() == 3
     assert steps[2].component_id == "wb_bar"
+    let names: Vec<str> = []
+    for c in winblood_catalog() { names.push(c.display_name.clone()) }
+    assert names == ["Search", "Task Manager", "Files", "Disk", "Bar & Watchdog"]
 
     provide { std.sys.MemFs } {
         let _ = try std.sys.Fs.make_dir_all("/stage")
@@ -85,9 +88,16 @@ test "wb_setup resolves transitive component dependencies and verifies SHA-256 s
 priv fn personalize() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.Env, std.sys.Fs } {
     let path = wb_native.theme_path()
     let t = wb_core.load_theme(path)
-    let looks = ["Blood", "RequiemDark", "RequiemLight", "Terminal", "Ruby", "Classic"]
+    let families = wb_core.family_bases()
+    let legacy = wb_core.legacy_looks()
     let swatches: Vec<u8> = []
-    for look in looks {
+    for base in families {
+        let rgb = wb_core.preset_theme(base).accent_rgb
+        swatches.push((rgb / 65536).to_u8())
+        swatches.push(((rgb / 256) % 256).to_u8())
+        swatches.push((rgb % 256).to_u8())
+    }
+    for look in legacy {
         let rgb = wb_core.preset_theme(look).accent_rgb
         swatches.push((rgb / 65536).to_u8())
         swatches.push(((rgb / 256) % 256).to_u8())
@@ -96,27 +106,34 @@ priv fn personalize() -> u8 needs { WbSetupWin, wb_native.Appearance, std.sys.En
     let failed: u8 = 0
     loop {
         wb_native.preview(t)
-        let selected: u8 = 0
-        for i in 0..looks.len() {
-            if t.name == looks[i] { selected = (10 + i).to_u8() }
-        }
-        let action = WbSetupWin.edit(selected, swatches.view_of(), if t.follow_windows { 1 } else { 0 }, failed)
+        let active = wb_core.active_family(t)
+        let family_idx: u8 = 5
+        for i in 0..families.len() { if active == families[i] { family_idx = i.to_u8() } }
+        let legacy_idx: u8 = 5
+        for i in 0..legacy.len() { if t.name == legacy[i] { legacy_idx = i.to_u8() } }
+        let mode: u8 = if t.follow_windows { 0 } else if t.dark_mode { 1 } else { 2 }
+        let custom: u8 = if wb_core.accent_is_custom(t) { 1 } else { 0 }
+        let action = WbSetupWin.edit(family_idx, legacy_idx, mode, swatches.view_of(), custom, failed)
         if action == 0 { return 0 }
         if action == 1 {
             if wb_core.save_theme(path, t) { return 0 }
             failed = 1
-        } else if action >= 10 && action < 16 {
-            t = wb_core.change_look(t, looks[action - 10])
-        } else if action == 27 { t.follow_windows = !t.follow_windows }
-        else if action == 16 { t.accent_rgb = 0x1000000 }
-        else if action == 17 { t.accent_rgb = wb_core.preset_theme(t.name).accent_rgb }
-        else if action == 18 { t.corner_radius = if t.corner_radius == 0 { 8 } else { 0 } }
+        } else if action >= 10 && action < 15 {
+            t = wb_core.change_family(t, families[action - 10])
+        } else if action == 30 { t = wb_core.set_mode(t, 0) }
+        else if action == 31 { t = wb_core.set_mode(t, 1) }
+        else if action == 32 { t = wb_core.set_mode(t, 2) }
+        else if action >= 40 && action < 45 {
+            t = wb_core.select_legacy(t, legacy[action - 40])
+        } else if action == 16 { t.accent_rgb = 0x1000000; t.accent_custom = false }
+        else if action == 17 { t.accent_rgb = wb_core.preset_accent(t); t.accent_custom = false }
+        else if action == 18 { t = wb_core.toggle_rounded(t) }
         else if action == 19 { t.bar_edge = if t.bar_edge == "bottom" { "top" } else { "bottom" } }
         else if action == 20 { t.bar_centered = !t.bar_centered }
         else if action == 21 { t.bar_height_px = if t.bar_height_px >= 60 { 36 } else { t.bar_height_px + 4 } }
         else if action == 22 { t.bar_opacity_pct = if t.bar_opacity_pct >= 100 { 80 } else { std.num.min(t.bar_opacity_pct + 4, 100) } }
         else if action == 23 { t.bar_auto_hide = !t.bar_auto_hide }
         else if action == 24 { t.enable_gpu_glass = !t.enable_gpu_glass }
-        else if action >= 0x2000000 { t.accent_rgb = action - 0x2000000 }
+        else if action >= 0x2000000 { t = wb_core.mark_custom_accent(t, action - 0x2000000) }
     }
 }
