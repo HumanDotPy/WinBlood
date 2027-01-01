@@ -33,9 +33,10 @@ if ($InstallSchedule) {
     if ($IncludeCaches) { $argList += ' -IncludeCaches' }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argList
     $tDaily = New-ScheduledTaskTrigger -Daily -At '03:30'
-    $tIdle = New-ScheduledTaskTrigger -AtLogOn
+    $tIdle = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($tDaily, $tIdle) -Settings $settings -Description 'Deterministic Blood-native WinBlood Worktree Manager maintenance (dry-run until owner-approved).' -Force | Out-Null
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($tDaily, $tIdle) -Principal $principal -Settings $settings -Description 'Deterministic Blood-native WinBlood Worktree Manager maintenance (dry-run until owner-approved).' -Force | Out-Null
     Write-Output "Registered per-user task '$TaskName' (mode=$(if ($Apply) { 'policy-gated-apply' } else { 'dry-run' }))."
     return
 }
@@ -50,7 +51,7 @@ if ($IncludeCaches) { $args += '--include-caches' }
 
 $raw = & $WbDisk @args
 $exitCode = $LASTEXITCODE
-if ($exitCode -ne 0) {
+if ($exitCode -and $exitCode -ne 0) {
     Write-Warning "wb-disk worktree-maintain exited with code $exitCode"
 }
 $rep = $raw | ConvertFrom-Json
