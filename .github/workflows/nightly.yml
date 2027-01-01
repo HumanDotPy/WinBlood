@@ -43,7 +43,7 @@ jobs:
           }
           $tools = $env:RUNNER_TEMP
           $pin = ./scripts/Assert-Blood.ps1 -PinOnly
-          Get-Tool "https://github.com/anomalyco/blood/releases/download/v$pin/blood-$pin-windows-x86_64.zip" "$tools\blood.zip" '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb'
+          Get-Tool "https://github.com/anomalyco/blood/releases/download/v$pin/blood-$pin-windows-x86_64.zip" "$tools\blood.zip" 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
           Expand-Archive "$tools\blood.zip" "$tools\blood"
           $bin=(Get-ChildItem "$tools\blood" -Recurse -Filter blood.exe -File | Select-Object -First 1).DirectoryName
           if(!$bin){throw 'Missing Blood compiler'}

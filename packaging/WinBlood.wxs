@@ -35,6 +35,8 @@
       <Component><File Id="Find" Source="$(Payload)\zrq-find.exe"/></Component>
       <Component><File Id="TaskManager" Source="$(Payload)\zrq-gov-tray.exe"/></Component>
       <Component><File Id="Files" Source="$(Payload)\wb-files.exe"/></Component>
+      <Component><File Id="WorktreeLease" Source="$(Payload)\worktree-lease.ps1"/></Component>
+      <Component><File Id="WorktreeMaintenance" Source="$(Payload)\worktree-maintenance.ps1"/></Component>
       <Component><File Id="Disk" Source="$(Payload)\wb-disk.exe"/></Component>
       <Component><File Id="VCRuntime" Source="$(Payload)\vcruntime140.dll"/></Component>
       <Component><File Id="Recovery" Source="$(Payload)\WinBlood-Recover-Explorer.cmd"/></Component>

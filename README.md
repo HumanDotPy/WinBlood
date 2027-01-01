@@ -85,7 +85,7 @@ The optional update feature checks GitHub Releases while a WinBlood app is runni
 
 ## Building
 
-Use PowerShell 7 on Windows x64 with Blood 0.0.22, LLVM 21.1.8, the Windows SDK, Visual Studio C++ tools and .NET SDK. The [workflow](.github/workflows/nightly.yml) pins tool downloads and checks the assembled installer.
+Use PowerShell 7 on Windows x64 with Blood 0.0.30, LLVM 21.1.8, the Windows SDK, Visual Studio C++ tools and .NET SDK. The [workflow](.github/workflows/nightly.yml) pins tool downloads and checks the assembled installer.
 
 ~~~powershell
 dotnet tool install wix --tool-path .blood/wix --version 4.0.6

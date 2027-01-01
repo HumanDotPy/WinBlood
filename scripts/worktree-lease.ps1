@@ -11,7 +11,11 @@ param(
     [int]$TtlHours = 4,
     [int]$PidValue = $PID,
     [string]$LeaseFile = "$env:LOCALAPPDATA\WinBlood\worktree-leases.json",
-    [string]$WbDisk = "$env:LOCALAPPDATA\Programs\ZeroRequiem\bin\wb-disk.exe"
+    [string]$WbDisk = $(if (Test-Path -LiteralPath "$PSScriptRoot\wb-disk.exe" -PathType Leaf) {
+        "$PSScriptRoot\wb-disk.exe"
+    } else {
+        "$env:LOCALAPPDATA\Programs\ZeroRequiem\bin\wb-disk.exe"
+    })
 )
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $WbDisk)) { throw "wb-disk.exe not found at $WbDisk" }

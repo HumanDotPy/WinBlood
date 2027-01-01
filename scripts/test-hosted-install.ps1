@@ -44,7 +44,7 @@ function Assert-Installed([string]$Expected=$Version,[string]$Package=$msi) {
     $settings=Get-Content "$folder\updates.ini"
     if("Version=$Expected" -notin $settings -or 'Repository=HumanDotPy/WinBlood' -notin $settings -or
         'Nightly=1' -notin $settings -or !(Test-Path "$folder\automatic.ini")){throw 'Incorrect update settings'}
-    foreach($exe in Get-ChildItem (Join-Path (Split-Path $Package) 'payload') -File | Where-Object Extension -in '.exe','.dll','.cmd'){
+    foreach($exe in Get-ChildItem (Join-Path (Split-Path $Package) 'payload') -File | Where-Object Extension -in '.exe','.dll','.cmd','.ps1'){
         if((Get-FileHash $exe.FullName).Hash -ne (Get-FileHash (Join-Path $folder $exe.Name)).Hash){throw "Mismatch for $($exe.Name)"}
     }
 }

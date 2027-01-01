@@ -5,7 +5,11 @@
 # ambiguous/protected cases read-only as a last-resort digest.
 [CmdletBinding()]
 param(
-    [string]$WbDisk = "$env:LOCALAPPDATA\Programs\ZeroRequiem\bin\wb-disk.exe",
+    [string]$WbDisk = $(if (Test-Path -LiteralPath "$PSScriptRoot\wb-disk.exe" -PathType Leaf) {
+        "$PSScriptRoot\wb-disk.exe"
+    } else {
+        "$env:LOCALAPPDATA\Programs\ZeroRequiem\bin\wb-disk.exe"
+    }),
     [string]$Drive = 'F',
     [string]$PolicyFile = "$env:LOCALAPPDATA\WinBlood\worktree-policy.json",
     [string]$LeaseFile = "$env:LOCALAPPDATA\WinBlood\worktree-leases.json",

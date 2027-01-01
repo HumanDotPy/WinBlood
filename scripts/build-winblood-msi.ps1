@@ -52,6 +52,9 @@ try {
     }
     Copy-Item -LiteralPath $crt -Destination "$stage\vcruntime140.dll" -Force
     Copy-Item -LiteralPath "$root\packaging\WinBlood-Recover-Explorer.cmd" -Destination $stage -Force
+    foreach($helper in 'worktree-lease.ps1','worktree-maintenance.ps1'){
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $helper) -Destination $stage -Force
+    }
     $apps='wb_setup','wb_bar','wb_disk','wb_files','zrq_find','zrq_find_svc','zrq_ui','zrq_gov','zrq_gov_tray'
     foreach($app in $apps){
         $file="$stage\$($app.Replace('_','-')).exe"
