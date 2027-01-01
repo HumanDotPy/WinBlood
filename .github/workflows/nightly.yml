@@ -89,6 +89,10 @@ jobs:
           if($LASTEXITCODE){throw 'Disk layout test build failed'}
           $diskTest=Start-Process ./.blood/test-disk-layout.exe -Wait -PassThru -WindowStyle Hidden
           if($diskTest.ExitCode){throw 'Disk layout tests failed'}
+          # A runner profile can expose an 8.3 TEMP path (RUNNER~1).
+          # Keep lease protection intact and create fixtures in the runner's long path.
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
           blood --frozen test
           if($LASTEXITCODE){throw 'Blood tests failed'}
           blood --frozen check
