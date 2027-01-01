@@ -2,8 +2,8 @@ Package {
     name: "wb_disk"
     version: "0.1.0"
     entry: "wb_disk.main"
-    caps: [.Clock, .Env, .Fs, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Stdio, .Process]
+    test_caps: [.Clock, .Env, .Fs, .Stdio, .Process]
     deps: [
         Dep {
             name: "wb_native"

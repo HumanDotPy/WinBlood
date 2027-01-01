@@ -1,0 +1,2206 @@
+/// WinBlood Space Management — Blood-Native Git Worktree Manager.
+///
+/// Core invariants:
+///   1. Discovers linked Git worktrees across drives via `zrq-find` live search/index,
+///      scoped directory walks, and `git worktree list --porcelain` expansion.
+///   2. Measures actual disk usage and allowlisted disposable caches without following reparse points.
+///   3. Classifies every worktree (`clean_merged`, `clean_integrated`, `unique_commits`,
+///      `detached_unreferenced`, `dirty`, `valuable_artifacts`, `locked`, `prunable`) and active agent leases.
+///   4. Unregistered worktrees are `review_only` until proven inactive and explicitly allowed by policy.
+///   5. Preserves branches, unique commits, staged/unstaged/untracked changes, valuable ignored files,
+///      release artifacts, and active or locked worktrees.
+///   6. Revalidates live Git/lease/filesystem state immediately before cleanup; uses non-forced
+///      `git worktree remove` (NEVER `--force`), dry-run by default, explicit owner-approved policy,
+///      and recoverable preservation (recovery ref + manifest + `worktree-restore`).
+namespace wb_disk
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeLease {
+    pub worktree_path: str = ""
+    pub agent_id: str = ""
+    pub owner: str = ""
+    pub purpose: str = ""
+    pub pid: u64 = 0
+    pub acquired_unix: u64 = 0
+    pub heartbeat_unix: u64 = 0
+    pub expires_unix: u64 = 0
+    pub released: bool = false
+    pub released_unix: u64 = 0
+    pub allow_cleanup_on_release: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeLeaseRegistry {
+    pub version: u64 = 1
+    pub leases: Vec<WorktreeLease> = []
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct WorktreeRetentionPolicy {
+    pub version: u64 = 1
+    pub owner_approved: bool = false
+    pub dry_run_default: bool = true
+    pub allow_merged_cleanup: bool = true
+    pub allow_integrated_cleanup: bool = false
+    pub allow_unregistered_inactive_cleanup: bool = false
+    pub inactive_threshold_hours: u64 = 168
+    pub allow_disposable_cache_cleanup: bool = true
+    pub preserve_branches: bool = true
+    pub preserve_valuable_ignored: bool = true
+    pub preserve_release_artifacts: bool = true
+    pub recovery_retention_days: u64 = 30
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DisposableCacheDir {
+    pub name: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0
+    pub file_count: u64 = 0
+    pub regen_cost: str = "low"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LeaseRequest {
+    pub worktree_path: str = ""
+    pub agent_id: str = ""
+    pub owner: str = ""
+    pub purpose: str = ""
+    pub ttl_sec: u64 = 14400
+    pub pid: u64 = 0
+    pub allow_cleanup_on_release: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupOptions {
+    pub dry_run: bool = true
+    pub owner_approved: bool = false
+    pub scope_fence: str = ""
+    pub lease_file: str = ""
+    pub recovery_dir: str = ""
+    pub include_caches: bool = false
+    pub allow_integrated_override: bool = false
+}
+
+priv struct WorktreeTarget {
+    pub path: str = ""
+    pub main_repo: str = ""
+    pub repo_name: str = ""
+    pub gitdir: str = ""
+    pub default_branch: str = "main"
+    pub discovery_source: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeRecord {
+    pub id: str = ""
+    pub path: str = ""
+    pub main_repo: str = ""
+    pub repo_name: str = ""
+    pub gitdir: str = ""
+    pub branch: str = ""
+    pub head_sha: str = ""
+    pub default_branch: str = ""
+    pub detached: bool = false
+    pub locked: bool = false
+    pub lock_reason: str = ""
+    pub prunable: bool = false
+    pub prunable_reason: str = ""
+    pub discovery_source: str = ""
+    pub size_bytes: u64 = 0
+    pub file_count: u64 = 0
+    pub cache_bytes: u64 = 0
+    pub reclaimable_bytes: u64 = 0
+    pub last_activity_unix: u64 = 0
+    pub inactive_hours: u64 = 0
+    pub git_state: str = "unknown"
+    pub merge_state: str = "unknown"
+    pub integrated_into: Vec<str> = []
+    pub unique_commit_count: u64 = 0
+    pub has_staged: bool = false
+    pub has_unstaged: bool = false
+    pub has_untracked: bool = false
+    pub has_valuable_ignored: bool = false
+    pub has_release_artifacts: bool = false
+    pub staged_count: u64 = 0
+    pub unstaged_count: u64 = 0
+    pub untracked_count: u64 = 0
+    pub valuable_ignored_samples: Vec<str> = []
+    pub lease_state: str = "unregistered"
+    pub lease_agent: str = ""
+    pub lease_purpose: str = ""
+    pub lease_expires_unix: u64 = 0
+    pub proven_inactive: bool = false
+    pub eligibility: str = "review_only_unregistered"
+    pub recommended_action: str = "review_only"
+    pub selected: bool = false
+    pub reason: str = ""
+    pub disposable_caches: Vec<DisposableCacheDir> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeAuditSummary {
+    pub total_worktrees: u64 = 0
+    pub total_bytes: u64 = 0
+    pub reclaimable_worktree_bytes: u64 = 0
+    pub reclaimable_cache_bytes: u64 = 0
+    pub clean_merged_count: u64 = 0
+    pub clean_integrated_count: u64 = 0
+    pub needs_review_count: u64 = 0
+    pub dirty_count: u64 = 0
+    pub unique_count: u64 = 0
+    pub detached_unreferenced_count: u64 = 0
+    pub valuable_artifacts_count: u64 = 0
+    pub active_lease_count: u64 = 0
+    pub locked_count: u64 = 0
+    pub unregistered_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeAuditReport {
+    pub audit_id: str = ""
+    pub created_unix: u64 = 0
+    pub discovery_mode: str = ""
+    pub drives_or_scope: str = ""
+    pub policy: WorktreeRetentionPolicy = WorktreeRetentionPolicy {}
+    pub summary: WorktreeAuditSummary = WorktreeAuditSummary {}
+    pub worktrees: Vec<WorktreeRecord> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeRecoveryRecord {
+    pub recovery_id: str = ""
+    pub tx_id: str = ""
+    pub removed_unix: u64 = 0
+    pub main_repo: str = ""
+    pub worktree_path: str = ""
+    pub branch: str = ""
+    pub head_sha: str = ""
+    pub detached: bool = false
+    pub recovery_ref: str = ""
+    pub git_state: str = ""
+    pub integrated_into: Vec<str> = []
+    pub reclaimed_bytes: u64 = 0
+    pub restore_command: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupEntry {
+    pub worktree_id: str = ""
+    pub worktree_path: str = ""
+    pub main_repo: str = ""
+    pub branch: str = ""
+    pub git_state: str = ""
+    pub lease_state: str = ""
+    pub action_taken: str = ""      // "dry_run" | "removed" | "caches_cleaned" | "skipped" | "refused" | "failed"
+    pub recovery_id: str = ""
+    pub recovery_path: str = ""
+    pub bytes: u64 = 0
+    pub revalidated: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeCleanupReport {
+    pub tx_id: str = ""
+    pub audit_id: str = ""
+    pub executed_unix: u64 = 0
+    pub dry_run: bool = true
+    pub policy_approved: bool = false
+    pub scope_fence: str = ""
+    pub recovery_dir: str = ""
+    pub succeeded: u64 = 0
+    pub skipped: u64 = 0
+    pub refused: u64 = 0
+    pub failed: u64 = 0
+    pub reclaimed_bytes: u64 = 0
+    pub entries: Vec<WorktreeCleanupEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeRestoreReport {
+    pub recovery_id: str = ""
+    pub dry_run: bool = true
+    pub main_repo: str = ""
+    pub worktree_path: str = ""
+    pub branch: str = ""
+    pub head_sha: str = ""
+    pub restored: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json)
+priv struct ZrqFindHit {
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub size: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ZrqFindResponse {
+    pub matched_total: u64 = 0
+    pub returned: u64 = 0
+    pub hits: Vec<ZrqFindHit> = []
+}
+
+priv struct PorcelainWorktree {
+    pub path: str = ""
+    pub head: str = ""
+    pub branch: str = ""
+    pub detached: bool = false
+    pub bare: bool = false
+    pub locked: bool = false
+    pub lock_reason: str = ""
+    pub prunable: bool = false
+    pub prunable_reason: str = ""
+}
+
+priv struct StatusSummary {
+    pub ok: bool = false
+    pub staged: u64 = 0
+    pub unstaged: u64 = 0
+    pub untracked: u64 = 0
+    pub has_valuable_ignored: bool = false
+    pub has_release_artifacts: bool = false
+    pub valuable_samples: Vec<str> = []
+}
+
+// ============================================================================
+// Path Safety, Normalization & Classification Helpers
+// ============================================================================
+
+priv fn wt_norm_path(p: str) -> str {
+    let s = norm_win_slash(p.trim())
+    if s.len() >= 2 && s.byte(1) == 58 {
+        let c = s.byte(0)
+        if c >= 97 && c <= 122 {
+            let b = std.bytes.Bytes.with_capacity(s.len())
+            b.push_byte(c - 32)
+            for i in 1..s.len() { b.push_byte(s.byte(i)) }
+            return b.to_str() ?? s
+        }
+    }
+    s
+}
+
+priv fn wt_path_key(p: str) -> str {
+    to_lower_ascii(wt_norm_path(p))
+}
+
+/// Fail-closed worktree path guard.
+/// Blocks drive roots, system directories, traversal/wildcards/ADS, and OneDrive,
+/// while permitting regular project drives and user-profile workspace/temp fixtures.
+pub fn is_worktree_protected_path(path: str) -> bool {
+    let lo = to_lower_ascii(path.trim().replace("/", "\\"))
+    if lo.len() <= 3 || lo.byte(0) < 97 || lo.byte(0) > 122 ||
+       lo.byte(1) != 58 || lo.byte(2) != 92 { return true }
+    for i in 3..lo.len() {
+        let b = lo.byte(i)
+        if b < 32 || b == 58 || b == 126 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124 {
+            return true
+        }
+    }
+    let parts = lo[3..lo.len()].clone().split("\\")
+    if parts.is_empty() { return true }
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") {
+            return true
+        }
+        if part == "windows" || part == "winsxs" ||
+           part == "program files" || part == "program files (x86)" ||
+           part == "programdata" || part == "system volume information" ||
+           part == "$$recycle.bin" ||
+           part.starts_with("onedrive") {
+            return true
+        }
+        // Protect C:\Users and C:\Users\<name> directly, while allowing subdirectories like Temp/src
+        if i == 0 && part == "users" && parts.len() <= 2 {
+            return true
+        }
+    }
+    false
+}
+
+/// Enforces that `candidate_path` lies strictly inside `scope_fence`.
+pub fn worktree_path_within_scope(candidate_path: str, scope_fence: str) -> bool {
+    if scope_fence.trim().is_empty() { return false }
+    if is_worktree_protected_path(candidate_path) { return false }
+    let fence_norm = wt_norm_path(scope_fence)
+    let fence_lo = to_lower_ascii(fence_norm)
+    if fence_lo.len() < 3 || fence_lo.byte(0) < 97 || fence_lo.byte(0) > 122 ||
+       fence_lo.byte(1) != 58 || fence_lo.byte(2) != 92 { return false }
+    // Never allow a drive root (`F:\`) as an automatic live cleanup fence!
+    if fence_lo.len() == 3 || is_worktree_protected_path(fence_norm) { return false }
+    let cand_lo = wt_path_key(candidate_path)
+    if cand_lo == fence_lo { return false }
+    if !cand_lo.starts_with(fence_lo) { return false }
+    if fence_lo.ends_with("\\") { true }
+    else { cand_lo.len() > fence_lo.len() && cand_lo.byte(fence_lo.len()) == 92 }
+}
+
+pub fn wt_make_id(path: str) -> str {
+    let h = wb_core.sha256_hex(std.bytes.of_str(wt_path_key(path)).view_of())
+    let short = if h.len() >= 10 { h[0..10].clone() } else { h }
+    "wt_$short"
+}
+
+priv fn wt_basename(path: str) -> str {
+    let n = wt_norm_path(path)
+    let parts = n.split("\\")
+    if parts.is_empty() { return n }
+    parts[parts.len() - 1].clone()
+}
+
+/// Strict allowlist of regenerable disposable cache directory names inside a worktree.
+pub fn is_disposable_cache_dir_name(name: str) -> bool {
+    let lo = to_lower_ascii(name.trim())
+    lo == ".blood" || lo == "target" || lo == "node_modules" ||
+    lo == "__pycache__" || lo == ".pytest_cache" || lo == ".mypy_cache" ||
+    lo == ".ruff_cache" || lo == ".turbo" || lo == ".next" || lo == ".nuxt" ||
+    lo == "obj" || lo == "cmake-build-debug" || lo == "cmake-build-release" ||
+    lo == ".venv" || lo == "venv" || lo.starts_with(".venv-") || lo == ".gradle"
+}
+
+priv fn cache_regen_cost(name: str) -> str {
+    let lo = to_lower_ascii(name.trim())
+    if lo == "__pycache__" || lo == ".pytest_cache" || lo == ".mypy_cache" || lo == ".ruff_cache" || lo == ".blood" { "low" }
+    else { "medium" }
+}
+
+/// Classifies an ignored relative path from `git status --porcelain=v1 --ignored=matching`.
+/// Returns `(is_disposable_cache, is_release_artifact, is_valuable_ignored)`.
+/// Fail-closed: any ignored path NOT explicitly in the disposable-cache allowlist is preserved!
+pub fn classify_ignored_entry(rel_path: str) -> (bool, bool, bool) {
+    let clean = rel_path.trim().replace("\\", "/")
+    let trimmed = if clean.ends_with("/") && clean.len() > 1 { clean[0..clean.len() - 1].clone() } else { clean }
+    let lo = to_lower_ascii(trimmed)
+    let segs = lo.split("/")
+    let first = if segs.is_empty() { "" } else { segs[0].clone() }
+    let leaf = if segs.is_empty() { "" } else { segs[segs.len() - 1].clone() }
+
+    // Allowlisted disposable cache anywhere in the path (e.g. `.blood/`, `wb_disk/.blood/`, `native/foo/target/`, `tests/__pycache__/`)
+    for seg in segs {
+        if is_disposable_cache_dir_name(seg) {
+            return (true, false, false)
+        }
+    }
+
+    // Release artifact directories or installer/archive outputs
+    if first == "artifacts" || first == "releases" || first == "release" ||
+       first == "dist" || first == ".wix" || first == "out" ||
+       leaf.ends_with(".msi") || leaf.ends_with(".msix") || leaf.ends_with(".exe") ||
+       leaf.ends_with(".zip") || leaf.ends_with(".7z") || leaf.ends_with(".tar") ||
+       leaf.ends_with(".tgz") || leaf.ends_with(".tar.gz") || leaf.ends_with(".whl") {
+        return (false, true, true)
+    }
+
+    // Secrets, databases, docs, QA notes, or any unrecognized ignored file/directory -> preserve!
+    (false, false, true)
+}
+
+/// Parses a linked worktree `.git` pointer file (`gitdir: <path>`) and returns `(main_repo, gitdir, repo_name)`.
+pub fn parse_worktree_git_pointer(worktree_path: str, git_file_text: str) -> Option<(str, str, str)> {
+    let trimmed = git_file_text.trim()
+    if !trimmed.starts_with("gitdir:") { return .None }
+    let raw_target = trimmed[7..trimmed.len()].trim()
+    if raw_target.is_empty() { return .None }
+    let norm_t = wt_norm_path(raw_target)
+    let lo_t = to_lower_ascii(norm_t)
+    if !lo_t.contains("\\.git\\worktrees\\") { return .None }
+
+    let segs = norm_t.split("\\")
+    let found_idx: Option<u64> = for i in 0..segs.len() {
+        if to_lower_ascii(segs[i]) == ".git" && i + 1 < segs.len() && to_lower_ascii(segs[i + 1]) == "worktrees" {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(git_idx) = found_idx else { return .None }
+    if git_idx == 0 { return .None }
+
+    let main_parts: Vec<str> = []
+    for i in 0..git_idx { main_parts.push(segs[i].clone()) }
+    let main_repo = wt_norm_path(std.text.join(main_parts, "\\"))
+    let repo_name = segs[git_idx - 1].clone()
+    let _ = worktree_path
+    .Some((main_repo, norm_t, repo_name))
+}
+
+// ============================================================================
+// Pure Retention Policy & Lease Evaluation
+// ============================================================================
+
+pub fn default_worktree_policy() -> WorktreeRetentionPolicy {
+    WorktreeRetentionPolicy {}
+}
+
+pub fn default_lease_registry_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = wb_core.winblood_data_dir()
+    if base.is_empty() { "worktree-leases.json" } else { "$base\\worktree-leases.json" }
+}
+
+pub fn default_policy_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = wb_core.winblood_data_dir()
+    if base.is_empty() { "worktree-policy.json" } else { "$base\\worktree-policy.json" }
+}
+
+pub fn default_recovery_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = wb_core.winblood_data_dir()
+    if base.is_empty() { "worktree-recovery" } else { "$base\\worktree-recovery" }
+}
+
+pub fn load_lease_registry(path: str) -> WorktreeLeaseRegistry needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return WorktreeLeaseRegistry {}
+        std.Malformed { .. } => return WorktreeLeaseRegistry {}
+    }
+    try { std.json.decode<WorktreeLeaseRegistry>(wb_core.strip_bom(raw))? } catch {
+        std.json.Bad { .. } => WorktreeLeaseRegistry {}
+    }
+}
+
+pub fn save_lease_registry(path: str, reg: WorktreeLeaseRegistry) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return false }
+    }
+    let txt = std.json.encode<WorktreeLeaseRegistry>(reg)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(txt))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn load_worktree_policy(path: str) -> WorktreeRetentionPolicy needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return default_worktree_policy()
+        std.Malformed { .. } => return default_worktree_policy()
+    }
+    try { std.json.decode<WorktreeRetentionPolicy>(wb_core.strip_bom(raw))? } catch {
+        std.json.Bad { .. } => default_worktree_policy()
+    }
+}
+
+pub fn save_worktree_policy(path: str, policy: WorktreeRetentionPolicy) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return false }
+    }
+    let txt = std.json.encode<WorktreeRetentionPolicy>(policy)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(txt))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return true }
+    try { std.sys.Process.kill(pid, 0)?; true } catch {
+        std.os.Errno { .. } => false
+    }
+}
+
+pub fn register_worktree_lease(
+    lease_file: str,
+    req: LeaseRequest,
+    now_unix: u64
+) -> Result<WorktreeLease, str> needs { std.sys.Fs } {
+    if req.worktree_path.trim().is_empty() || is_worktree_protected_path(req.worktree_path) {
+        return .Err("Invalid or protected worktree path")
+    }
+    if req.agent_id.trim().is_empty() {
+        return .Err("Agent ID is required to register a worktree lease")
+    }
+    let norm = wt_norm_path(req.worktree_path)
+    let key = wt_path_key(norm)
+    let eff_ttl = if req.ttl_sec == 0 { 14400 } else { req.ttl_sec }
+    let reg = load_lease_registry(lease_file)
+    let lease = WorktreeLease {
+        worktree_path: norm,
+        agent_id: req.agent_id.trim(),
+        owner: if req.owner.trim().is_empty() { req.agent_id.trim() } else { req.owner.trim() },
+        purpose: req.purpose.trim(),
+        pid: req.pid,
+        acquired_unix: now_unix,
+        heartbeat_unix: now_unix,
+        expires_unix: now_unix + eff_ttl,
+        released: false,
+        released_unix: 0,
+        allow_cleanup_on_release: req.allow_cleanup_on_release
+    }
+    let replaced = for i in 0..reg.leases.len() {
+        if wt_path_key(reg.leases[i].worktree_path) == key && reg.leases[i].agent_id == lease.agent_id {
+            reg.leases[i] = lease.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced { reg.leases.push(lease.clone()) }
+    if !save_lease_registry(lease_file, reg) {
+        return .Err("Failed to persist worktree lease registry")
+    }
+    .Ok(lease)
+}
+
+pub fn release_worktree_lease(
+    lease_file: str,
+    worktree_path: str,
+    agent_id: str,
+    now_unix: u64
+) -> Result<WorktreeLease, str> needs { std.sys.Fs } {
+    let key = wt_path_key(worktree_path)
+    let reg = load_lease_registry(lease_file)
+    for i in 0..reg.leases.len() {
+        let same_path = wt_path_key(reg.leases[i].worktree_path) == key
+        let same_agent = agent_id.trim().is_empty() || reg.leases[i].agent_id == agent_id.trim()
+        if same_path && same_agent && !reg.leases[i].released {
+            reg.leases[i].released = true
+            reg.leases[i].released_unix = now_unix
+            let out = reg.leases[i].clone()
+            if !save_lease_registry(lease_file, reg) {
+                return .Err("Failed to persist released lease")
+            }
+            return .Ok(out)
+        }
+    }
+    .Err("No active lease found for worktree '$worktree_path'")
+}
+
+/// Evaluates the effective lease state for a worktree path against `reg`.
+/// Returns `(lease_state, agent_id, purpose, expires_unix)`.
+pub fn evaluate_worktree_lease(
+    reg: WorktreeLeaseRegistry,
+    worktree_path: str,
+    now_unix: u64,
+    check_pid: bool
+) -> (str, str, str, u64) needs { std.sys.Process } {
+    let key = wt_path_key(worktree_path)
+    let has_released = false
+    let rel_agent = ""
+    let rel_purpose = ""
+    let has_expired = false
+    let exp_agent = ""
+    let exp_purpose = ""
+    let exp_ts: u64 = 0
+
+    for l in reg.leases {
+        if wt_path_key(l.worktree_path) != key { continue }
+        if !l.released {
+            let alive = if check_pid && l.pid > 0 { is_pid_alive(l.pid) } else { true }
+            if now_unix < l.expires_unix && alive {
+                return ("active", l.agent_id.clone(), l.purpose.clone(), l.expires_unix)
+            }
+            has_expired = true
+            exp_agent = l.agent_id.clone()
+            exp_purpose = l.purpose.clone()
+            exp_ts = l.expires_unix
+        } else {
+            has_released = true
+            rel_agent = l.agent_id.clone()
+            rel_purpose = l.purpose.clone()
+        }
+    }
+    if has_released { return ("released", rel_agent, rel_purpose, 0) }
+    if has_expired { return ("expired", exp_agent, exp_purpose, exp_ts) }
+    ("unregistered", "", "", 0)
+}
+
+/// Pure policy classifier: computes `proven_inactive`, `eligibility`, `recommended_action`,
+/// `reclaimable_bytes`, and human-readable `reason` from a populated `WorktreeRecord`.
+pub fn apply_worktree_policy(input: WorktreeRecord, policy: WorktreeRetentionPolicy) -> WorktreeRecord {
+    let rec = input.clone()
+    rec.proven_inactive = rec.inactive_hours >= policy.inactive_threshold_hours
+    rec.selected = false
+    rec.reclaimable_bytes = 0
+
+    if rec.prunable {
+        rec.eligibility = "prunable_metadata"
+        rec.recommended_action = "review_only"
+        rec.reason = "Worktree directory missing on disk (${rec.prunable_reason}); run 'git worktree prune' after review"
+        return rec
+    }
+    if rec.locked {
+        rec.eligibility = "protected_locked"
+        rec.recommended_action = "keep_protected"
+        rec.reason = if rec.lock_reason.is_empty() {
+            "Protected: git worktree is locked"
+        } else {
+            "Protected: git worktree is locked (${rec.lock_reason})"
+        }
+        return rec
+    }
+    if rec.lease_state == "active" {
+        rec.eligibility = "protected_active_lease"
+        rec.recommended_action = "keep_protected"
+        let why = if rec.lease_purpose.is_empty() { "" } else { " (${rec.lease_purpose})" }
+        rec.reason = "Protected: active agent lease held by '${rec.lease_agent}'$why"
+        return rec
+    }
+    if rec.has_staged || rec.has_unstaged || rec.has_untracked {
+        rec.eligibility = "protected_dirty"
+        rec.recommended_action = "keep_protected"
+        rec.reason = "Protected: dirty worktree (staged=${rec.staged_count}, unstaged=${rec.unstaged_count}, untracked=${rec.untracked_count})"
+        return rec
+    }
+    if rec.git_state == "detached_unreferenced" {
+        rec.eligibility = "protected_unique"
+        rec.recommended_action = "keep_protected"
+        rec.reason = "Protected: unreferenced detached HEAD (${rec.head_sha}) not reachable from any branch or tag"
+        return rec
+    }
+    if (policy.preserve_valuable_ignored && rec.has_valuable_ignored) ||
+       (policy.preserve_release_artifacts && rec.has_release_artifacts) {
+        rec.eligibility = "protected_valuable_artifacts"
+        rec.recommended_action = "review_only"
+        let sample = if rec.valuable_ignored_samples.is_empty() { "" } else { ": ${rec.valuable_ignored_samples[0]}" }
+        rec.reason = "Protected: contains ignored valuable files or release artifacts$sample"
+        if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
+            rec.reclaimable_bytes = rec.cache_bytes
+        }
+        return rec
+    }
+    if rec.git_state == "unique_commits" || rec.git_state == "unknown" {
+        rec.eligibility = "protected_unique"
+        rec.recommended_action = "keep_protected"
+        rec.reason = if rec.git_state == "unknown" {
+            "Protected: git integration state could not be verified (fail-closed)"
+        } else {
+            "Protected: branch '${rec.branch}' has ${rec.unique_commit_count} unique commit(s) not in ${rec.default_branch} or integration branches"
+        }
+        if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
+            rec.reclaimable_bytes = rec.cache_bytes
+        }
+        return rec
+    }
+
+    // Clean merged or clean integrated worktree!
+    let inactive_ok = rec.lease_state == "released" || rec.lease_state == "expired" ||
+        (rec.lease_state == "unregistered" && rec.proven_inactive && policy.allow_unregistered_inactive_cleanup)
+
+    if rec.git_state == "clean_merged" {
+        if !inactive_ok {
+            rec.eligibility = "review_only_unregistered"
+            rec.recommended_action = "review_only"
+            rec.reason = "Clean & merged into ${rec.default_branch}, but unregistered (inactive ${rec.inactive_hours}h < ${policy.inactive_threshold_hours}h or unregistered cleanup disabled) — review-only until proven inactive"
+            if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
+                rec.reclaimable_bytes = rec.cache_bytes
+            }
+            return rec
+        }
+        if policy.allow_merged_cleanup {
+            rec.eligibility = "reclaimable_merged"
+            rec.recommended_action = "git_worktree_remove"
+            rec.reclaimable_bytes = rec.size_bytes
+            rec.reason = "Clean & merged into ${rec.default_branch} (lease=${rec.lease_state}, inactive=${rec.inactive_hours}h); safe for Git-aware removal (branch preserved)"
+            return rec
+        }
+        rec.eligibility = "review_only_unregistered"
+        rec.recommended_action = "review_only"
+        rec.reason = "Clean & merged into ${rec.default_branch}; merged cleanup disabled by retention policy"
+        return rec
+    }
+
+    if rec.git_state == "clean_integrated" {
+        let targets = std.text.join(rec.integrated_into.clone(), ", ")
+        if !inactive_ok {
+            rec.eligibility = "review_only_unregistered"
+            rec.recommended_action = "review_only"
+            rec.reason = "Clean & incorporated into [$targets], but unregistered — review-only until proven inactive"
+            if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
+                rec.reclaimable_bytes = rec.cache_bytes
+            }
+            return rec
+        }
+        if policy.allow_integrated_cleanup {
+            rec.eligibility = "reclaimable_integrated"
+            rec.recommended_action = "git_worktree_remove"
+            rec.reclaimable_bytes = rec.size_bytes
+            rec.reason = "Clean & incorporated into [$targets] (lease=${rec.lease_state}); safe for Git-aware removal (branch preserved)"
+            return rec
+        }
+        rec.eligibility = "review_only_unregistered"
+        rec.recommended_action = "review_only"
+        rec.reason = "Clean & incorporated into [$targets]; enable integrated cleanup policy to reclaim (branch preserved)"
+        if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
+            rec.reclaimable_bytes = rec.cache_bytes
+        }
+        return rec
+    }
+
+    rec.eligibility = "review_only_unregistered"
+    rec.recommended_action = "review_only"
+    rec.reason = "Manual review required"
+    rec
+}
+
+// ============================================================================
+// Subprocess Helpers (zrq-find & git)
+// ============================================================================
+
+priv fn wt_exit_zero(st: std.sys.Exit) -> bool {
+    match st { .Code { code } => code == 0, _ => false }
+}
+
+priv fn resolve_git_exe() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\ucrt64\\bin\\git.exe",
+        "C:\\Program Files\\Git\\mingw64\\bin\\git.exe",
+        "git.exe"
+    ]
+    for c in candidates {
+        if c == "git.exe" { return c.clone() }
+        let ex = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ex { return c.clone() }
+    }
+    "git.exe"
+}
+
+priv fn resolve_zrq_find_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+        candidates.push("$la\\Programs\\ZeroRequiem\\bin\\zrq-find.exe")
+        candidates.push("$la\\Programs\\WinBlood\\zrq-find.exe")
+    }
+    candidates.push("zrq-find.exe")
+    for c in candidates {
+        if c == "zrq-find.exe" { return .Some(c.clone()) }
+        let ex = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ex { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn run_git(repo_dir: str, move args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Fs, std.sys.Process } {
+    let git_bin = resolve_git_exe()
+    let full_args: Vec<str> = []
+    if !repo_dir.is_empty() {
+        full_args.push("-C")
+        full_args.push(repo_dir.clone())
+    }
+    for a in args { full_args.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: git_bin,
+        args: move full_args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 20_000_000_000,
+    }
+    try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err("git failed: $e") }
+}
+
+// ============================================================================
+// Discovery: zrq-find Live Index + Scoped Dir Walk + git worktree list
+// ============================================================================
+
+@derive(std.Json)
+priv struct ZrqVolumeInfo {
+    pub drive: str = ""
+}
+
+@derive(std.Json)
+priv struct ZrqStatusResponse {
+    pub volumes: Vec<ZrqVolumeInfo> = []
+}
+
+priv fn query_indexed_drives() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let .Some(bin) = resolve_zrq_find_exe() else { return out }
+    let cmd = std.sys.Command {
+        program: bin,
+        args: ["status", "--json"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return out }
+    if !wt_exit_zero(res.status) || res.stdout.trim().is_empty() { return out }
+    let parsed = try { std.json.decode<ZrqStatusResponse>(wb_core.strip_bom(res.stdout))? } catch {
+        std.json.Bad { .. } => return out
+    }
+    for v in parsed.volumes {
+        if v.drive.len() >= 2 && v.drive.byte(1) == 58 {
+            out.push("${v.drive}\\")
+        }
+    }
+    out
+}
+
+/// Discovers linked worktree paths using `zrq-find` live search/index with pagination (`--offset`).
+priv fn discover_via_zrq_find(drive: str, scope: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let .Some(bin) = resolve_zrq_find_exe() else { return out }
+    let seen = Set.new<str>()
+    let offset: u64 = 0
+    let pages: u64 = 0
+    while pages < 20 {
+        pages += 1
+        let args: Vec<str> = ["q", ".git", "--files", "--offset", "$offset", "--limit", "128", "--json"]
+        if !drive.is_empty() {
+            let d = if drive.ends_with(":") { drive[0..drive.len() - 1].clone() } else { drive.clone() }
+            args.push("--drive")
+            args.push(d)
+        }
+        if !scope.is_empty() {
+            args.push("--scope")
+            args.push(scope.clone())
+        }
+        let cmd = std.sys.Command {
+            program: bin.clone(),
+            args: move args,
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 15_000_000_000,
+        }
+        let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => break }
+        if !wt_exit_zero(res.status) || res.stdout.trim().is_empty() { break }
+        let parsed = try { std.json.decode<ZrqFindResponse>(wb_core.strip_bom(res.stdout))? } catch {
+            std.json.Bad { .. } => break
+        }
+        if parsed.hits.is_empty() { break }
+        for h in parsed.hits {
+            if h.is_dir { continue }
+            let p = wt_norm_path(h.path)
+            let lo = to_lower_ascii(p)
+            if !lo.ends_with("\\.git") { continue }
+            if is_worktree_protected_path(p) { continue }
+            let wt_dir = p[0..p.len() - 5].clone()
+            if wt_dir.len() <= 3 || is_worktree_protected_path(wt_dir) { continue }
+            let k = wt_path_key(wt_dir)
+            if seen.contains(k) { continue }
+            let txt = try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            if parse_worktree_git_pointer(wt_dir, txt).is_some() {
+                let _ = seen.insert(k)
+                out.push(wt_dir)
+            }
+        }
+        let step = if parsed.returned > 0 { parsed.returned } else { parsed.hits.len() }
+        offset += step
+        if parsed.matched_total > 0 && offset >= parsed.matched_total { break }
+        if step < 128 { break }
+    }
+    out
+}
+
+/// Scoped pure-Blood directory walk fallback for fixtures, unindexed volumes, or `--scope` / `--no-index`.
+priv fn walk_for_worktrees(dir: str, depth: u64, max_depth: u64, mut seen: Set<str>, mut out: Vec<str>, mut main_repos: Vec<str>) needs { WbDiskWin, std.sys.Fs } {
+    if depth > max_depth || out.len() >= 1024 { return }
+    let norm = wt_norm_path(dir)
+    if WbDiskWin.is_reparse(norm) != 0 { return }
+
+    // Check if this directory itself has a `.git` file (linked worktree) or `.git` dir (main repo)
+    let dotgit = "$norm\\.git"
+    if (try std.sys.Fs.lstat(dotgit)) is .Ok(st) {
+        if st.kind == std.sys.FileKind.File {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(dotgit)
+            if txt_opt is .Some(txt) {
+                if parse_worktree_git_pointer(norm, txt).is_some() {
+                    let k = wt_path_key(norm)
+                    if !seen.contains(k) {
+                        let _ = seen.insert(k)
+                        out.push(norm)
+                    }
+                    return
+                }
+            }
+        } else if st.kind == std.sys.FileKind.Dir {
+            main_repos.push(norm.clone())
+        }
+    }
+
+    if depth == max_depth { return }
+    let entries = try { std.sys.Fs.list(norm)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir { continue }
+        let lo = to_lower_ascii(e.name)
+        if lo == ".git" || is_disposable_cache_dir_name(lo) || lo == "windows" ||
+           lo == "program files" || lo == "program files (x86)" || lo == "programdata" ||
+           lo == "$$recycle.bin" || lo == "system volume information" || lo.starts_with("onedrive") {
+            continue
+        }
+        let child = if norm.ends_with("\\") { "$norm${e.name}" } else { "$norm\\${e.name}" }
+        walk_for_worktrees(child, depth + 1, max_depth, mut seen, mut out, mut main_repos)
+    }
+}
+
+/// Parses `git worktree list --porcelain` output into structured entries.
+pub fn parse_git_worktree_porcelain(text: str) -> Vec<PorcelainWorktree> {
+    let out: Vec<PorcelainWorktree> = []
+    let cur = PorcelainWorktree {}
+    let has_cur = false
+    for raw_ln in text.lines() {
+        let ln = raw_ln.trim()
+        if ln.is_empty() {
+            if has_cur && !cur.path.is_empty() {
+                out.push(cur.clone())
+                cur = PorcelainWorktree {}
+                has_cur = false
+            }
+            continue
+        }
+        if ln.starts_with("worktree ") {
+            if has_cur && !cur.path.is_empty() { out.push(cur.clone()) }
+            cur = PorcelainWorktree { path: wt_norm_path(ln[9..ln.len()].trim()) }
+            has_cur = true
+        } else if ln.starts_with("HEAD ") {
+            cur.head = ln[5..ln.len()].trim()
+        } else if ln.starts_with("branch ") {
+            let b = ln[7..ln.len()].trim()
+            cur.branch = if b.starts_with("refs/heads/") { b[11..b.len()].clone() } else { b }
+        } else if ln == "detached" {
+            cur.detached = true
+        } else if ln == "bare" {
+            cur.bare = true
+        } else if ln == "locked" {
+            cur.locked = true
+        } else if ln.starts_with("locked ") {
+            cur.locked = true
+            cur.lock_reason = ln[7..ln.len()].trim()
+        } else if ln == "prunable" {
+            cur.prunable = true
+        } else if ln.starts_with("prunable ") {
+            cur.prunable = true
+            cur.prunable_reason = ln[9..ln.len()].trim()
+        }
+    }
+    if has_cur && !cur.path.is_empty() { out.push(cur) }
+    out
+}
+
+/// Parses `git status --porcelain=v1 --ignored=matching` output.
+pub fn parse_git_status_porcelain(text: str) -> StatusSummary {
+    let s = StatusSummary { ok: true }
+    for raw in text.lines() {
+        if raw.len() < 3 { continue }
+        let x = raw.byte(0)
+        let y = raw.byte(1)
+        let rel = if raw.len() > 3 { raw[3..raw.len()].trim() } else { "" }
+        if x == 63 && y == 63 {
+            // `??` untracked
+            s.untracked += 1
+        } else if x == 33 && y == 33 {
+            // `!!` ignored
+            let (is_cache, is_rel, is_val) = classify_ignored_entry(rel)
+            if !is_cache {
+                if is_rel { s.has_release_artifacts = true }
+                if is_val {
+                    s.has_valuable_ignored = true
+                    if s.valuable_samples.len() < 5 { s.valuable_samples.push(rel) }
+                }
+            }
+        } else {
+            if x != 32 { s.staged += 1 }
+            if y != 32 { s.unstaged += 1 }
+        }
+    }
+    s
+}
+
+/// Determines the repo's default integration branch name from `for-each-ref` lines.
+priv fn detect_default_branch(main_repo: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let sym = run_git(main_repo, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+    if sym is .Ok(o) && wt_exit_zero(o.status) {
+        let t = o.stdout.trim()
+        if t.starts_with("refs/remotes/origin/") {
+            let short = t[20..t.len()].clone()
+            let chk = run_git(main_repo, ["show-ref", "--verify", "--quiet", "refs/heads/$short"])
+            if chk is .Ok(co) && wt_exit_zero(co.status) { return short }
+            return "origin/$short"
+        }
+    }
+    let prefs: Vec<str> = ["main", "master", "origin/main", "origin/master"]
+    for p in prefs {
+        let full = if p.starts_with("origin/") { "refs/remotes/$p" } else { "refs/heads/$p" }
+        let chk = run_git(main_repo, ["show-ref", "--verify", "--quiet", full])
+        if chk is .Ok(o) && wt_exit_zero(o.status) { return p.clone() }
+    }
+    "main"
+}
+
+/// Classifies `head_sha` reachability using a single `git for-each-ref --contains <head_sha>` call.
+/// Returns `(git_state, integrated_into, unique_commit_count)`.
+pub fn classify_head_reachability(
+    head_sha: str,
+    own_branch: str,
+    detached: bool,
+    default_branch: str,
+    contains_lines: str
+) -> (str, Vec<str>, u64) {
+    if head_sha.is_empty() { return ("unknown", [], 0) }
+    let def_local = if default_branch.starts_with("origin/") {
+        "refs/heads/${default_branch[7..default_branch.len()].clone()}"
+    } else {
+        "refs/heads/$default_branch"
+    }
+    let def_remote = if default_branch.starts_with("origin/") {
+        "refs/remotes/$default_branch"
+    } else {
+        "refs/remotes/origin/$default_branch"
+    }
+    let own_local = if own_branch.is_empty() { "" } else { "refs/heads/$own_branch" }
+    let own_remote = if own_branch.is_empty() { "" } else { "refs/remotes/origin/$own_branch" }
+
+    let in_default = false
+    let other_refs: Vec<str> = []
+    let any_ref = false
+
+    for ln in contains_lines.lines() {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        let cols = t.split("\t")
+        if cols.is_empty() { continue }
+        let refname = cols[0].clone()
+        let refsha = if cols.len() >= 2 { cols[1].clone() } else { "" }
+        if refname.starts_with("refs/winblood-recovery/") { continue }
+        if refname == "refs/remotes/origin/HEAD" { continue }
+        any_ref = true
+
+        if refname == def_local || refname == def_remote {
+            in_default = true
+            continue
+        }
+        if !own_local.is_empty() && (refname == own_local || refname == own_remote) {
+            continue
+        }
+        // Only treat another branch as incorporating this worktree if:
+        //   - it is a branch/remote ref (not just an arbitrary tag), AND
+        //   - either this worktree is detached, OR the other branch is strictly ahead (`refsha != head_sha`),
+        //     OR the other branch looks like an integration/release branch.
+        let is_branch_ref = refname.starts_with("refs/heads/") || refname.starts_with("refs/remotes/origin/")
+        if is_branch_ref {
+            let short = if refname.starts_with("refs/heads/") {
+                refname[11..refname.len()].clone()
+            } else {
+                refname[13..refname.len()].clone()
+            }
+            let lo_s = to_lower_ascii(short)
+            let is_integ_name = lo_s.contains("integ") || lo_s.contains("release") || lo_s == "main" || lo_s == "master"
+            if detached || refsha != head_sha || is_integ_name {
+                if !other_refs.contains(short) { other_refs.push(short) }
+            }
+        }
+    }
+
+    if in_default {
+        return ("clean_merged", [default_branch.clone()], 0)
+    }
+    if !other_refs.is_empty() {
+        return ("clean_integrated", other_refs, 0)
+    }
+    if detached && !any_ref {
+        return ("detached_unreferenced", [], 1)
+    }
+    ("unique_commits", [], 1)
+}
+
+priv fn measure_dir_with_mtime(path: str) -> (u64, u64, u64) needs { WbDiskWin } {
+    let b: Vec<u64> = [0]
+    let f: Vec<u64> = [0]
+    let m: Vec<u64> = [0]
+    let rc = WbDiskWin.dir_stats_mtime(
+        path,
+        mut b.items.slice_mut(0, 1),
+        mut f.items.slice_mut(0, 1),
+        mut m.items.slice_mut(0, 1)
+    )
+    if rc > 0 { (b[0], f[0], m[0]) } else { (0, 0, 0) }
+}
+
+priv fn scan_disposable_caches_in_worktree(wt_path: str) -> (u64, Vec<DisposableCacheDir>) needs { WbDiskWin, std.sys.Fs } {
+    let out: Vec<DisposableCacheDir> = []
+    let total: u64 = 0
+    let entries = try { std.sys.Fs.list(wt_path)? } catch { std.sys.IoError { .. } => return (0, out) }
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir { continue }
+        if !is_disposable_cache_dir_name(e.name) { continue }
+        let full = "$wt_path\\${e.name}"
+        if WbDiskWin.is_reparse(full) != 0 { continue }
+        let (bytes, files, _) = measure_dir_with_mtime(full)
+        if bytes == 0 && files == 0 { continue }
+        total += bytes
+        out.push(DisposableCacheDir {
+            name: e.name.clone(),
+            path: full,
+            size_bytes: bytes,
+            file_count: files,
+            regen_cost: cache_regen_cost(e.name)
+        })
+    }
+    (total, out)
+}
+
+/// Inspects a single linked worktree live via Git + Win32 disk measurement + lease + policy.
+priv fn inspect_worktree_live(
+    target: WorktreeTarget,
+    porc: Option<PorcelainWorktree>,
+    leases: WorktreeLeaseRegistry,
+    policy: WorktreeRetentionPolicy,
+    now_unix: u64
+) -> WorktreeRecord needs { WbDiskWin, std.sys.Fs, std.sys.Process } {
+    let norm_wt = wt_norm_path(target.path)
+    let norm_main = wt_norm_path(target.main_repo)
+    let rec = WorktreeRecord {
+        id: wt_make_id(norm_wt),
+        path: norm_wt.clone(),
+        main_repo: norm_main.clone(),
+        repo_name: if target.repo_name.is_empty() { wt_basename(norm_main) } else { target.repo_name.clone() },
+        gitdir: wt_norm_path(target.gitdir),
+        default_branch: target.default_branch.clone(),
+        discovery_source: target.discovery_source.clone()
+    }
+
+    if porc is .Some(pw) {
+        rec.head_sha = pw.head.clone()
+        rec.branch = pw.branch.clone()
+        rec.detached = pw.detached
+        rec.locked = pw.locked
+        rec.lock_reason = pw.lock_reason.clone()
+        rec.prunable = pw.prunable
+        rec.prunable_reason = pw.prunable_reason.clone()
+    }
+
+    // Check lease state first (always evaluated!)
+    let (lstate, lagent, lpurp, lexp) = evaluate_worktree_lease(leases, norm_wt, now_unix, true)
+    rec.lease_state = lstate
+    rec.lease_agent = lagent
+    rec.lease_purpose = lpurp
+    rec.lease_expires_unix = lexp
+
+    // Check directory existence on disk
+    let exists = try { std.sys.Fs.exists(norm_wt)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        rec.prunable = true
+        if rec.prunable_reason.is_empty() { rec.prunable_reason = "directory missing" }
+        rec.git_state = "prunable"
+        return apply_worktree_policy(rec, policy)
+    }
+
+    // Measure actual disk usage, latest mtime, and allowlisted disposable caches
+    let (sz, fc, mtime) = measure_dir_with_mtime(norm_wt)
+    rec.size_bytes = sz
+    rec.file_count = fc
+    let latest_mtime = mtime
+    if !rec.gitdir.is_empty() {
+        if (try std.sys.Fs.lstat(rec.gitdir)) is .Ok(gst) {
+            let gm: u64 = if gst.modified.ns > 0 { (gst.modified.ns / 1000000000).to_u64() } else { 0 }
+            if gm > latest_mtime { latest_mtime = gm }
+        }
+    }
+    rec.last_activity_unix = latest_mtime
+    rec.inactive_hours = if now_unix > latest_mtime && latest_mtime > 0 { (now_unix - latest_mtime) / 3600 } else { 0 }
+
+    let (cbytes, caches) = scan_disposable_caches_in_worktree(norm_wt)
+    rec.cache_bytes = cbytes
+    rec.disposable_caches = caches
+
+    // Ensure HEAD/branch are populated even if porcelain wasn't available
+    if rec.head_sha.is_empty() {
+        let hr = run_git(norm_wt, ["rev-parse", "HEAD"])
+        if hr is .Ok(ho) && wt_exit_zero(ho.status) { rec.head_sha = ho.stdout.trim() }
+    }
+    if rec.branch.is_empty() && !rec.detached {
+        let br = run_git(norm_wt, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        if br is .Ok(bo) && wt_exit_zero(bo.status) { rec.branch = bo.stdout.trim() }
+        else { rec.detached = true }
+    }
+
+    // Check live working tree dirty & ignored status
+    let st_res = run_git(norm_wt, ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"])
+    if st_res is .Ok(so) && wt_exit_zero(so.status) {
+        let ss = parse_git_status_porcelain(so.stdout)
+        rec.staged_count = ss.staged
+        rec.unstaged_count = ss.unstaged
+        rec.untracked_count = ss.untracked
+        rec.has_staged = ss.staged > 0
+        rec.has_unstaged = ss.unstaged > 0
+        rec.has_untracked = ss.untracked > 0
+        rec.has_valuable_ignored = ss.has_valuable_ignored
+        rec.has_release_artifacts = ss.has_release_artifacts
+        rec.valuable_ignored_samples = ss.valuable_samples
+    } else {
+        rec.git_state = "unknown"
+        return apply_worktree_policy(rec, policy)
+    }
+
+    // Determine merge / integration / unique commit state
+    let crefs = run_git(norm_main, [
+        "for-each-ref", "--contains", rec.head_sha.clone(),
+        "--format=%(refname)\t%(objectname)",
+        "refs/heads", "refs/remotes/origin", "refs/tags"
+    ])
+    let reach_state = "unknown"
+    if crefs is .Ok(ro) && wt_exit_zero(ro.status) {
+        let (gs, integ, ucnt) = classify_head_reachability(
+            rec.head_sha, rec.branch, rec.detached, target.default_branch, ro.stdout
+        )
+        reach_state = gs
+        rec.merge_state = reach_state.clone()
+        rec.integrated_into = integ
+        rec.unique_commit_count = ucnt
+        if reach_state == "unique_commits" && !target.default_branch.is_empty() {
+            let cnt_r = run_git(norm_main, ["rev-list", "--count", "${target.default_branch}..${rec.head_sha}"])
+            if cnt_r is .Ok(co) && wt_exit_zero(co.status) {
+                rec.unique_commit_count = std.num.parse_u64(co.stdout.trim()) ?? 1
+            }
+        }
+    }
+
+    // Final git_state precedence
+    if rec.locked {
+        rec.git_state = "locked"
+    } else if rec.has_staged || rec.has_unstaged || rec.has_untracked {
+        rec.git_state = "dirty"
+    } else if reach_state == "detached_unreferenced" {
+        rec.git_state = "detached_unreferenced"
+    } else if rec.has_valuable_ignored || rec.has_release_artifacts {
+        rec.git_state = "valuable_artifacts"
+    } else {
+        rec.git_state = reach_state
+    }
+
+    apply_worktree_policy(rec, policy)
+}
+
+/// Runs a complete read-only Worktree Manager audit across drives or a specific scope.
+pub fn run_worktree_audit(
+    drive_filter: str,
+    scope_filter: str,
+    use_index: bool,
+    lease_file: str,
+    policy_file: str
+) -> WorktreeAuditReport needs { WbDiskWin, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let now = now_sec()
+    let lpath = if lease_file.is_empty() { default_lease_registry_path() } else { lease_file.clone() }
+    let ppath = if policy_file.is_empty() { default_policy_path() } else { policy_file.clone() }
+    let leases = load_lease_registry(lpath)
+    let policy = load_worktree_policy(ppath)
+
+    let discovered: Vec<str> = []
+    let seen_wt = Set.new<str>()
+    let seed_main_repos: Vec<str> = []
+    let source_by_wt = Map.new<str, str>()
+    let disc_mode = "dir_walk"
+
+    if use_index {
+        let hits = discover_via_zrq_find(drive_filter, scope_filter)
+        if !hits.is_empty() {
+            disc_mode = if scope_filter.is_empty() { "zrq_find+git" } else { "zrq_find+scope+git" }
+            for h in hits {
+                let k = wt_path_key(h)
+                if !seen_wt.contains(k) {
+                    let _ = seen_wt.insert(k.clone())
+                    discovered.push(h.clone())
+                    source_by_wt.insert(k, "zrq_find")
+                }
+            }
+        }
+    }
+
+    // Scoped directory walk (for --scope, fixtures) OR fast shallow drive-root pass
+    // so recently created top-level worktrees not yet flushed into the live index are never missed!
+    if !scope_filter.is_empty() {
+        walk_for_worktrees(scope_filter, 0, 4, mut seen_wt, mut discovered, mut seed_main_repos)
+    } else if !drive_filter.is_empty() {
+        let d = if drive_filter.ends_with("\\") { drive_filter.clone() }
+            else if drive_filter.ends_with(":") { "${drive_filter}\\" }
+            else { "${drive_filter}:\\" }
+        walk_for_worktrees(d, 0, 1, mut seen_wt, mut discovered, mut seed_main_repos)
+    } else {
+        let drives = query_indexed_drives()
+        for drv in drives {
+            walk_for_worktrees(drv, 0, 1, mut seen_wt, mut discovered, mut seed_main_repos)
+        }
+    }
+
+    // Collect every unique main repo from discovered `.git` pointer files
+    let repo_set = Set.new<str>()
+    let repos: Vec<str> = []
+    for mr in seed_main_repos {
+        let k = wt_path_key(mr)
+        if !repo_set.contains(k) {
+            let _ = repo_set.insert(k)
+            repos.push(wt_norm_path(mr))
+        }
+    }
+    let ptr_map = Map.new<str, (str, str, str)>()
+    for wt in discovered {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text("$wt\\.git")
+        if txt_opt is .Some(txt) {
+            if parse_worktree_git_pointer(wt, txt) is .Some(info) {
+                let (mr, gd, rn) = info
+                ptr_map.insert(wt_path_key(wt), (mr.clone(), gd.clone(), rn.clone()))
+                let mk = wt_path_key(mr)
+                if !repo_set.contains(mk) {
+                    let _ = repo_set.insert(mk)
+                    repos.push(mr)
+                }
+            }
+        }
+    }
+
+    // Expand via `git worktree list --porcelain` per unique main repo!
+    let default_branch_by_repo = Map.new<str, str>()
+    let porc_by_wt = Map.new<str, PorcelainWorktree>()
+    let main_by_wt = Map.new<str, str>()
+
+    let scope_lo = if scope_filter.is_empty() { "" } else { wt_path_key(scope_filter) }
+    let drive_prefix = if drive_filter.is_empty() { "" } else {
+        let df = to_lower_ascii(drive_filter.trim())
+        if df.len() >= 1 { "${df[0..1].clone()}:\\" } else { "" }
+    }
+
+    for mr in repos {
+        let mk = wt_path_key(mr)
+        let db = detect_default_branch(mr)
+        default_branch_by_repo.insert(mk.clone(), db)
+
+        let wl = run_git(mr, ["worktree", "list", "--porcelain"])
+        if wl is .Ok(wo) && wt_exit_zero(wo.status) {
+            let plist = parse_git_worktree_porcelain(wo.stdout)
+            for idx in 0..plist.len() {
+                let pw = plist[idx].clone()
+                // Skip the main repository checkout itself (index 0 or path == main_repo)
+                if idx == 0 || wt_path_key(pw.path) == mk || pw.bare { continue }
+                let pk = wt_path_key(pw.path)
+                if !drive_prefix.is_empty() && !pk.starts_with(drive_prefix) { continue }
+                if !scope_lo.is_empty() && !pk.starts_with(scope_lo) { continue }
+                if is_worktree_protected_path(pw.path) { continue }
+                porc_by_wt.insert(pk.clone(), pw.clone())
+                main_by_wt.insert(pk.clone(), mr.clone())
+                if !seen_wt.contains(pk) {
+                    let _ = seen_wt.insert(pk.clone())
+                    discovered.push(pw.path.clone())
+                    source_by_wt.insert(pk, "git_worktree_list")
+                } else {
+                    source_by_wt.insert(pk, "zrq_find+git")
+                }
+            }
+        }
+    }
+
+    // Inspect each discovered linked worktree
+    let records: Vec<WorktreeRecord> = []
+    for wt in discovered {
+        let k = wt_path_key(wt)
+        let main_r = ""
+        let gd = ""
+        let rname = ""
+        if ptr_map.lookup(k) is .Some(info) {
+            let (m0, g0, r0) = info
+            main_r = m0; gd = g0; rname = r0
+        } else if main_by_wt.lookup(k) is .Some(m1) {
+            main_r = m1
+            rname = wt_basename(main_r)
+        }
+        if main_r.is_empty() { continue }
+        let db = default_branch_by_repo.lookup(wt_path_key(main_r)) ?? "main"
+        let pw = porc_by_wt.lookup(k)
+        let src = source_by_wt.lookup(k) ?? "dir_walk"
+        let target = WorktreeTarget {
+            path: wt.clone(),
+            main_repo: main_r,
+            repo_name: rname,
+            gitdir: gd,
+            default_branch: db,
+            discovery_source: src
+        }
+        let rec = inspect_worktree_live(target, pw, leases, policy, now)
+        records.push(rec)
+    }
+
+    // Deterministic sort: largest disk usage first, then path
+    records.sort_by { a, b =>
+        if a.size_bytes > b.size_bytes { Ordering.Less }
+        else if a.size_bytes < b.size_bytes { Ordering.Greater }
+        else if a.path < b.path { Ordering.Less }
+        else if a.path > b.path { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    // Aggregate summary
+    let sum = WorktreeAuditSummary {}
+    for r in records {
+        sum.total_worktrees += 1
+        sum.total_bytes += r.size_bytes
+        if r.git_state == "clean_merged" { sum.clean_merged_count += 1 }
+        else if r.git_state == "clean_integrated" { sum.clean_integrated_count += 1 }
+        else if r.git_state == "dirty" { sum.dirty_count += 1 }
+        else if r.git_state == "unique_commits" { sum.unique_count += 1 }
+        else if r.git_state == "detached_unreferenced" { sum.detached_unreferenced_count += 1 }
+        else if r.git_state == "valuable_artifacts" { sum.valuable_artifacts_count += 1 }
+
+        if r.lease_state == "active" { sum.active_lease_count += 1 }
+        if r.lease_state == "unregistered" { sum.unregistered_count += 1 }
+        if r.locked { sum.locked_count += 1 }
+
+        if r.recommended_action == "git_worktree_remove" {
+            sum.reclaimable_worktree_bytes += r.size_bytes
+        } else {
+            sum.needs_review_count += 1
+            if r.cache_bytes > 0 && r.lease_state != "active" && !r.locked {
+                sum.reclaimable_cache_bytes += r.cache_bytes
+            }
+        }
+    }
+
+    let warnings: Vec<str> = []
+    warnings.push("Read-only worktree audit: no worktrees, branches, caches, or files were modified.")
+    if !policy.owner_approved {
+        warnings.push("Retention policy is not yet owner-approved; live cleanup requires explicit --apply --approve-policy --scope <DIR>.")
+    }
+    if sum.unregistered_count > 0 {
+        warnings.push("${sum.unregistered_count} worktree(s) have no agent lease and stay review-only until proven inactive.")
+    }
+    if sum.dirty_count > 0 || sum.detached_unreferenced_count > 0 || sum.valuable_artifacts_count > 0 {
+        warnings.push("Dirty checkouts, unreferenced detached HEADs, and valuable ignored/release artifacts are strictly protected.")
+    }
+
+    let label = if !scope_filter.is_empty() { scope_filter.clone() }
+        else if !drive_filter.is_empty() { drive_filter.clone() }
+        else { "all-indexed-drives" }
+
+    WorktreeAuditReport {
+        audit_id: "wtaudit_$now",
+        created_unix: now,
+        discovery_mode: disc_mode,
+        drives_or_scope: label,
+        policy: policy,
+        summary: sum,
+        worktrees: records,
+        warnings: warnings
+    }
+}
+
+// ============================================================================
+// Safe Revalidated Cleanup (Dry-Run Default, Non-Forced Git Remove, Recovery)
+// ============================================================================
+
+/// Executes cleanup on an audit report with immediate live revalidation before every removal.
+/// Guarantees:
+///   - Dry-run by default (`dry_run = true`).
+///   - Live apply requires `owner_approved_flag == true`, `policy.owner_approved == true`, and valid `scope_fence`.
+///   - Re-reads leases and re-runs live Git status/reachability/lock checks right before touching each worktree.
+///   - Anchors HEAD in `refs/winblood-recovery/<tx>/<id>` and writes recovery manifest JSON BEFORE removal.
+///   - Calls `git -C <main_repo> worktree remove <path>` WITHOUT `--force` (never forced deletion!).
+///   - Preserves branches, unique commits, dirty work, valuable ignored files, release artifacts, and active/locked worktrees.
+pub fn execute_worktree_cleanup(
+    audit: WorktreeAuditReport,
+    opts: WorktreeCleanupOptions,
+    now_unix: u64
+) -> WorktreeCleanupReport needs { WbDiskWin, std.sys.Fs, std.sys.Process } {
+    let tx_id = "wttx_$now_unix"
+    let dry_run = opts.dry_run
+    let owner_approved_flag = opts.owner_approved
+    let scope_fence = opts.scope_fence.clone()
+    let lease_file = opts.lease_file.clone()
+    let recovery_dir = opts.recovery_dir.clone()
+    let include_caches = opts.include_caches
+    let allow_integrated_override = opts.allow_integrated_override
+    let policy = audit.policy
+    if allow_integrated_override { policy.allow_integrated_cleanup = true }
+
+    let entries: Vec<WorktreeCleanupEntry> = []
+    let succeeded: u64 = 0
+    let skipped: u64 = 0
+    let refused: u64 = 0
+    let failed: u64 = 0
+    let reclaimed: u64 = 0
+
+    let approved = policy.owner_approved && owner_approved_flag
+    if !dry_run && !approved {
+        return WorktreeCleanupReport {
+            tx_id: tx_id,
+            audit_id: audit.audit_id.clone(),
+            executed_unix: now_unix,
+            dry_run: false,
+            policy_approved: false,
+            scope_fence: scope_fence.clone(),
+            recovery_dir: recovery_dir.clone(),
+            refused: 1,
+            entries: [WorktreeCleanupEntry {
+                action_taken: "refused",
+                note: "Refused live cleanup: retention policy is not owner-approved (set owner_approved=true and pass --approve-policy)"
+            }]
+        }
+    }
+
+    // Re-read lease registry fresh right before cleanup
+    let fresh_leases = load_lease_registry(lease_file)
+
+    for planned in audit.worktrees {
+        let want_wt = planned.recommended_action == "git_worktree_remove" ||
+            (allow_integrated_override && planned.git_state == "clean_integrated" &&
+             (planned.lease_state == "released" || planned.lease_state == "expired" ||
+              (planned.lease_state == "unregistered" && planned.proven_inactive && policy.allow_unregistered_inactive_cleanup)))
+        let want_caches = !want_wt && include_caches && policy.allow_disposable_cache_cleanup && planned.cache_bytes > 0
+
+        if !want_wt && !want_caches {
+            skipped += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: planned.id.clone(),
+                worktree_path: planned.path.clone(),
+                main_repo: planned.main_repo.clone(),
+                branch: planned.branch.clone(),
+                git_state: planned.git_state.clone(),
+                lease_state: planned.lease_state.clone(),
+                action_taken: "skipped",
+                note: planned.reason.clone()
+            })
+            continue
+        }
+
+        // Scope fence & reparse safety check
+        if !scope_fence.is_empty() && !worktree_path_within_scope(planned.path, scope_fence) {
+            refused += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: planned.id.clone(),
+                worktree_path: planned.path.clone(),
+                main_repo: planned.main_repo.clone(),
+                branch: planned.branch.clone(),
+                git_state: planned.git_state.clone(),
+                lease_state: planned.lease_state.clone(),
+                action_taken: "refused",
+                note: "Refused: worktree path is outside scope fence '$scope_fence'"
+            })
+            continue
+        }
+        if !dry_run && scope_fence.is_empty() {
+            refused += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: planned.id.clone(),
+                worktree_path: planned.path.clone(),
+                main_repo: planned.main_repo.clone(),
+                branch: planned.branch.clone(),
+                git_state: planned.git_state.clone(),
+                lease_state: planned.lease_state.clone(),
+                action_taken: "refused",
+                note: "Refused: live cleanup requires an explicit --scope <DIR> fence"
+            })
+            continue
+        }
+        if is_worktree_protected_path(planned.path) || wt_path_key(planned.path) == wt_path_key(planned.main_repo) {
+            refused += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: planned.id.clone(),
+                worktree_path: planned.path.clone(),
+                main_repo: planned.main_repo.clone(),
+                branch: planned.branch.clone(),
+                git_state: planned.git_state.clone(),
+                lease_state: planned.lease_state.clone(),
+                action_taken: "refused",
+                note: "Refused: protected path or main repository checkout"
+            })
+            continue
+        }
+        if WbDiskWin.is_reparse(planned.path) != 0 {
+            refused += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: planned.id.clone(),
+                worktree_path: planned.path.clone(),
+                main_repo: planned.main_repo.clone(),
+                branch: planned.branch.clone(),
+                git_state: planned.git_state.clone(),
+                lease_state: planned.lease_state.clone(),
+                action_taken: "refused",
+                note: "Refused: worktree path or ancestor is a reparse point / junction"
+            })
+            continue
+        }
+
+        // IMMEDIATE LIVE REVALIDATION before touching anything!
+        let live_porc: Option<PorcelainWorktree> = .None
+        let wl = run_git(planned.main_repo, ["worktree", "list", "--porcelain"])
+        if wl is .Ok(wo) && wt_exit_zero(wo.status) {
+            for pw in parse_git_worktree_porcelain(wo.stdout) {
+                if wt_path_key(pw.path) == wt_path_key(planned.path) {
+                    live_porc = .Some(pw.clone())
+                    break
+                }
+            }
+        }
+        let live_target = WorktreeTarget {
+            path: planned.path.clone(),
+            main_repo: planned.main_repo.clone(),
+            repo_name: planned.repo_name.clone(),
+            gitdir: planned.gitdir.clone(),
+            default_branch: planned.default_branch.clone(),
+            discovery_source: "revalidated"
+        }
+        let live = inspect_worktree_live(live_target, live_porc, fresh_leases, policy, now_unix)
+
+        // Abort if active lease, lock, dirty state, valuable files, or HEAD drift appeared!
+        if live.lease_state == "active" || live.locked {
+            refused += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: live.id,
+                worktree_path: live.path,
+                main_repo: live.main_repo,
+                branch: live.branch,
+                git_state: live.git_state,
+                lease_state: live.lease_state,
+                action_taken: "refused",
+                revalidated: true,
+                note: "Revalidation aborted cleanup: ${live.reason}"
+            })
+            continue
+        }
+
+        if want_wt {
+            if !planned.head_sha.is_empty() && live.head_sha != planned.head_sha {
+                refused += 1
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "refused",
+                    revalidated: true,
+                    note: "Revalidation aborted cleanup: HEAD changed since audit (${planned.head_sha} -> ${live.head_sha})"
+                })
+                continue
+            }
+            if live.recommended_action != "git_worktree_remove" {
+                refused += 1
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "refused",
+                    revalidated: true,
+                    note: "Revalidation aborted cleanup: ${live.reason}"
+                })
+                continue
+            }
+
+            if dry_run {
+                succeeded += 1
+                reclaimed += live.size_bytes
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "dry_run",
+                    bytes: live.size_bytes,
+                    revalidated: true,
+                    note: "Dry-run revalidated: would anchor recovery ref & run non-forced 'git worktree remove' (branch preserved)"
+                })
+                continue
+            }
+
+            // Recoverable preservation BEFORE removal: pin HEAD ref + write recovery manifest
+            let rec_id = "rec_${now_unix}_${live.id}"
+            let rec_ref = "refs/winblood-recovery/$tx_id/${live.id}"
+            let pin = run_git(live.main_repo, ["update-ref", rec_ref.clone(), live.head_sha.clone()])
+            if !(pin is .Ok(po) && wt_exit_zero(po.status)) {
+                failed += 1
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "failed",
+                    revalidated: true,
+                    note: "Aborted removal: failed to pin recovery ref $rec_ref"
+                })
+                continue
+            }
+
+            let restore_cmd = if live.detached || live.branch.is_empty() {
+                "git -C \"${live.main_repo}\" worktree add --detach \"${live.path}\" ${live.head_sha}"
+            } else {
+                "git -C \"${live.main_repo}\" worktree add \"${live.path}\" \"${live.branch}\""
+            }
+            let rrec = WorktreeRecoveryRecord {
+                recovery_id: rec_id.clone(),
+                tx_id: tx_id.clone(),
+                removed_unix: now_unix,
+                main_repo: live.main_repo.clone(),
+                worktree_path: live.path.clone(),
+                branch: live.branch.clone(),
+                head_sha: live.head_sha.clone(),
+                detached: live.detached,
+                recovery_ref: rec_ref,
+                git_state: live.git_state.clone(),
+                integrated_into: live.integrated_into.clone(),
+                reclaimed_bytes: live.size_bytes,
+                restore_command: restore_cmd
+            }
+            let rtx_dir = "$recovery_dir\\$tx_id"
+            let rfile = "$rtx_dir\\${live.id}.json"
+            let rjson = std.json.encode<WorktreeRecoveryRecord>(rrec)
+            let wrote = try {
+                std.sys.Fs.make_dir_all(rtx_dir)?
+                std.sys.Fs.write_atomic(rfile, std.bytes.of_str(rjson))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !wrote {
+                failed += 1
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "failed",
+                    revalidated: true,
+                    note: "Aborted removal: could not persist recovery manifest at $rfile"
+                })
+                continue
+            }
+
+            // Git-aware NON-FORCED removal (NEVER `--force` or `-f`!)
+            let rm = run_git(live.main_repo, ["worktree", "remove", live.path.clone()])
+            if rm is .Ok(ro) && wt_exit_zero(ro.status) {
+                succeeded += 1
+                reclaimed += live.size_bytes
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "removed",
+                    recovery_id: rec_id,
+                    recovery_path: rfile,
+                    bytes: live.size_bytes,
+                    revalidated: true,
+                    note: "Removed via non-forced 'git worktree remove'; branch & recovery ref preserved"
+                })
+            } else {
+                let err_msg = match rm {
+                    .Ok(ro) => ro.stderr.trim()
+                    .Err(e) => e
+                }
+                failed += 1
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "failed",
+                    recovery_id: rec_id,
+                    recovery_path: rfile,
+                    revalidated: true,
+                    note: "Non-forced 'git worktree remove' declined/failed (worktree kept): $err_msg"
+                })
+            }
+            continue
+        }
+
+        // Disposable caches cleanup only (worktree itself stays intact!)
+        if want_caches {
+            if live.disposable_caches.is_empty() {
+                skipped += 1
+                continue
+            }
+            let cbytes: u64 = 0
+            let ok_all = true
+            for c in live.disposable_caches {
+                if !is_disposable_cache_dir_name(c.name) { continue }
+                if !worktree_path_within_scope(c.path, live.path) { ok_all = false; continue }
+                if WbDiskWin.is_reparse(c.path) != 0 { ok_all = false; continue }
+                if dry_run {
+                    cbytes += c.size_bytes
+                } else {
+                    if WbDiskWin.remove_cache_dir(c.path) == 1 { cbytes += c.size_bytes }
+                    else { ok_all = false }
+                }
+            }
+            if dry_run {
+                succeeded += 1
+                reclaimed += cbytes
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "dry_run",
+                    bytes: cbytes,
+                    revalidated: true,
+                    note: "Dry-run: would reclaim allowlisted disposable caches only (worktree kept)"
+                })
+            } else if ok_all && cbytes > 0 {
+                succeeded += 1
+                reclaimed += cbytes
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "caches_cleaned",
+                    bytes: cbytes,
+                    revalidated: true,
+                    note: "Reclaimed allowlisted disposable caches (worktree & git state preserved)"
+                })
+            } else {
+                failed += 1
+                entries.push(WorktreeCleanupEntry {
+                    worktree_id: live.id,
+                    worktree_path: live.path,
+                    main_repo: live.main_repo,
+                    branch: live.branch,
+                    git_state: live.git_state,
+                    lease_state: live.lease_state,
+                    action_taken: "failed",
+                    bytes: cbytes,
+                    revalidated: true,
+                    note: "Partial or failed disposable cache cleanup"
+                })
+            }
+        }
+    }
+
+    WorktreeCleanupReport {
+        tx_id: tx_id,
+        audit_id: audit.audit_id.clone(),
+        executed_unix: now_unix,
+        dry_run: dry_run,
+        policy_approved: approved,
+        scope_fence: scope_fence.clone(),
+        recovery_dir: recovery_dir.clone(),
+        succeeded: succeeded,
+        skipped: skipped,
+        refused: refused,
+        failed: failed,
+        reclaimed_bytes: reclaimed,
+        entries: entries
+    }
+}
+
+/// Restores a previously removed worktree from its `WorktreeRecoveryRecord` JSON using `git worktree add`.
+pub fn restore_worktree_from_recovery(recovery_file: str, dry_run: bool) -> WorktreeRestoreReport needs { std.sys.Fs, std.sys.Process } {
+    let raw = try { std.sys.Fs.read_text(recovery_file)? } catch {
+        std.sys.IoError { .. } => return WorktreeRestoreReport { dry_run: dry_run, note: "Cannot read recovery manifest: $recovery_file" }
+        std.Malformed { .. } => return WorktreeRestoreReport { dry_run: dry_run, note: "Malformed recovery manifest" }
+    }
+    let rec = try { std.json.decode<WorktreeRecoveryRecord>(wb_core.strip_bom(raw))? } catch {
+        std.json.Bad { .. } => return WorktreeRestoreReport { dry_run: dry_run, note: "Invalid recovery manifest JSON" }
+    }
+    let exists = try { std.sys.Fs.exists(rec.worktree_path)? } catch { std.sys.IoError { .. } => true }
+    if exists {
+        return WorktreeRestoreReport {
+            recovery_id: rec.recovery_id,
+            dry_run: dry_run,
+            main_repo: rec.main_repo,
+            worktree_path: rec.worktree_path,
+            branch: rec.branch,
+            head_sha: rec.head_sha,
+            restored: false,
+            note: "Refused restore: target path already exists"
+        }
+    }
+    if dry_run {
+        return WorktreeRestoreReport {
+            recovery_id: rec.recovery_id,
+            dry_run: true,
+            main_repo: rec.main_repo,
+            worktree_path: rec.worktree_path,
+            branch: rec.branch,
+            head_sha: rec.head_sha,
+            restored: false,
+            note: "Dry-run restore ready: ${rec.restore_command}"
+        }
+    }
+
+    let args: Vec<str> = if rec.detached || rec.branch.is_empty() {
+        ["worktree", "add", "--detach", rec.worktree_path.clone(), rec.head_sha.clone()]
+    } else {
+        ["worktree", "add", rec.worktree_path.clone(), rec.branch.clone()]
+    }
+    let res = run_git(rec.main_repo, move args)
+    if res is .Ok(o) && wt_exit_zero(o.status) {
+        WorktreeRestoreReport {
+            recovery_id: rec.recovery_id,
+            dry_run: false,
+            main_repo: rec.main_repo,
+            worktree_path: rec.worktree_path,
+            branch: rec.branch,
+            head_sha: rec.head_sha,
+            restored: true,
+            note: "Worktree restored via git worktree add"
+        }
+    } else {
+        let err = match res { .Ok(o) => o.stderr.trim(), .Err(e) => e }
+        WorktreeRestoreReport {
+            recovery_id: rec.recovery_id,
+            dry_run: false,
+            main_repo: rec.main_repo,
+            worktree_path: rec.worktree_path,
+            branch: rec.branch,
+            head_sha: rec.head_sha,
+            restored: false,
+            note: "git worktree add failed: $err"
+        }
+    }
+}
+
+/// Encodes a `WorktreeAuditReport` into TSV rows for the WinBlood Disk native Worktrees UI tab.
+pub fn encode_worktrees_tsv(rep: WorktreeAuditReport) -> str {
+    let b = std.bytes.Bytes.new()
+    for w in rep.worktrees {
+        let br = if w.detached { "(detached)" } else if w.branch.is_empty() { "-" } else { w.branch.clone() }
+        let line = "${sanitize_tsv_cell(w.id)}\t${sanitize_tsv_cell(w.path)}\t${sanitize_tsv_cell(w.repo_name)}\t${sanitize_tsv_cell(br)}\t${sanitize_tsv_cell(w.git_state)}\t${sanitize_tsv_cell(w.lease_state)}\t${sanitize_tsv_cell(w.lease_agent)}\t${sanitize_tsv_cell(w.eligibility)}\t${sanitize_tsv_cell(w.recommended_action)}\t${w.size_bytes}\t${w.cache_bytes}\t${w.inactive_hours}\t${sanitize_tsv_cell(w.reason)}\n"
+        b.push_str(line)
+    }
+    b.to_str() ?? ""
+}
+
+// ============================================================================
+// Focused Pure Unit & Disposable Git Fixture Tests
+// ============================================================================
+
+test "worktree classification preserves dirty, unique, detached, valuable ignored, leases, and unregistered worktrees" {
+    assert is_worktree_protected_path("C:\\")
+    assert is_worktree_protected_path("F:\\")
+    assert is_worktree_protected_path("C:\\Windows\\System32")
+    assert is_worktree_protected_path("C:\\Users\\WillR\\OneDrive\\repo")
+    assert !is_worktree_protected_path("F:\\WinBlood-space-management")
+    assert !is_worktree_protected_path("C:\\Users\\WillR\\AppData\\Local\\Temp\\wt_fix")
+    assert !worktree_path_within_scope("F:\\wt1", "F:\\")
+    assert worktree_path_within_scope("F:\\fixtures\\wt1", "F:\\fixtures")
+    assert !worktree_path_within_scope("F:\\fixtures2\\wt1", "F:\\fixtures")
+
+    let ptr = parse_worktree_git_pointer("F:\\astra-repeat5", "gitdir: F:/HaemoRemote/.git/worktrees/astra-repeat5\n")
+    let .Some(info) = ptr else { assert false; return }
+    let (mr, _, rn) = info
+    assert mr == "F:\\HaemoRemote" && rn == "HaemoRemote"
+
+    // Ignored classification: .blood/ & nested target/__pycache__ are disposable; artifacts/ & .env are preserved!
+    let (c1, r1, v1) = classify_ignored_entry(".blood/")
+    assert c1 && !r1 && !v1
+    let (c1b, r1b, v1b) = classify_ignored_entry("native/thoth_rune/target/")
+    assert c1b && !r1b && !v1b
+    let (c1c, r1c, v1c) = classify_ignored_entry("wb_disk/.blood/")
+    assert c1c && !r1c && !v1c
+    let (c2, r2, v2) = classify_ignored_entry("artifacts/")
+    assert !c2 && r2 && v2
+    let (c3, r3, v3) = classify_ignored_entry(".env.local")
+    assert !c3 && !r3 && v3
+
+    // Porcelain parsing: staged edits + release artifacts
+    let st = parse_git_status_porcelain("M  README.md\nA  scripts/new.ps1\n!! .blood/\n!! artifacts/\n")
+    assert st.staged == 2 && st.unstaged == 0 && st.untracked == 0 && st.has_release_artifacts && st.has_valuable_ignored
+
+    // Reachability classification: merged vs integrated vs unreferenced detached vs unique
+    let (g1, _, _) = classify_head_reachability("aaa", "feat/a", false, "main", "refs/heads/main\tbbb\nrefs/heads/feat/a\taaa\n")
+    assert g1 == "clean_merged"
+    let (g2, ints, _) = classify_head_reachability("aaa", "feat/b", false, "main", "refs/heads/neon/integ\tccc\nrefs/heads/feat/b\taaa\n")
+    assert g2 == "clean_integrated" && ints.len() == 1 && ints[0] == "neon/integ"
+    let (g3, _, _) = classify_head_reachability("ddd", "", true, "main", "")
+    assert g3 == "detached_unreferenced"
+    let (g4, _, _) = classify_head_reachability("eee", "wip/solo", false, "main", "refs/heads/wip/solo\teee\n")
+    assert g4 == "unique_commits"
+
+    // Policy: unregistered clean merged worktree stays review-only until proven inactive & policy allows
+    let pol = default_worktree_policy()
+    let rec_unreg = apply_worktree_policy(WorktreeRecord {
+        path: "F:\\fixtures\\wt_merged",
+        default_branch: "main",
+        git_state: "clean_merged",
+        lease_state: "unregistered",
+        inactive_hours: 12,
+        size_bytes: 50000
+    }, pol)
+    assert rec_unreg.recommended_action == "review_only" && rec_unreg.eligibility == "review_only_unregistered"
+
+    // Active lease always protects even clean merged worktrees
+    let rec_leased = apply_worktree_policy(WorktreeRecord {
+        path: "F:\\fixtures\\wt_leased",
+        default_branch: "main",
+        git_state: "clean_merged",
+        lease_state: "active",
+        lease_agent: "dot",
+        size_bytes: 50000
+    }, pol)
+    assert rec_leased.recommended_action == "keep_protected" && rec_leased.eligibility == "protected_active_lease"
+
+    // Released lease + clean merged => reclaimable
+    let rec_rel = apply_worktree_policy(WorktreeRecord {
+        path: "F:\\fixtures\\wt_rel",
+        default_branch: "main",
+        git_state: "clean_merged",
+        lease_state: "released",
+        size_bytes: 50000
+    }, pol)
+    assert rec_rel.recommended_action == "git_worktree_remove" && rec_rel.reclaimable_bytes == 50000
+}
+
+test "worktree lease registry registers, protects active leases, and releases cleanly" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let lf = "/wt_test/leases.json"
+        let r1 = register_worktree_lease(lf, LeaseRequest {
+            worktree_path: "F:\\sandbox\\wt_a",
+            agent_id: "agent-1",
+            owner: "Will",
+            purpose: "build fix",
+            ttl_sec: 3600
+        }, 1000)
+        assert r1 is .Ok(_)
+        let reg1 = load_lease_registry(lf)
+        let (st1, ag1, _, _) = evaluate_worktree_lease(reg1, "F:\\sandbox\\wt_a", 1500, false)
+        assert st1 == "active" && ag1 == "agent-1"
+
+        // Expired after TTL
+        let (st_exp, _, _, _) = evaluate_worktree_lease(reg1, "F:\\sandbox\\wt_a", 5000, false)
+        assert st_exp == "expired"
+
+        // Explicit release
+        let rel = release_worktree_lease(lf, "F:\\sandbox\\wt_a", "agent-1", 1600)
+        assert rel is .Ok(l) && l.released
+        let reg2 = load_lease_registry(lf)
+        let (st2, _, _, _) = evaluate_worktree_lease(reg2, "F:\\sandbox\\wt_a", 1700, false)
+        assert st2 == "released"
+    }
+}
+
+test "disposable git fixture validates discovery, revalidation, non-forced removal, branch preservation, and restore" {
+    provide { WbDiskWin, std.sys.Host } {
+        let td = try { std.r#test.TempDir.with_prefix("wb_wt_fix_")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = wt_norm_path(td.path())
+        let main_repo = "$root\\repo"
+        let wt_merged = "$root\\wt_merged"
+        let wt_integ = "$root\\wt_integ"
+        let wt_dirty = "$root\\wt_dirty"
+        let wt_detach = "$root\\wt_detach"
+        let wt_leased = "$root\\wt_leased"
+        let lease_file = "$root\\leases.json"
+        let policy_file = "$root\\policy.json"
+        let recovery_dir = "$root\\recovery"
+
+        let _ = try std.sys.Fs.make_dir_all(main_repo)
+        assert run_git(main_repo, ["init", "-b", "main"]) is .Ok(o) && wt_exit_zero(o.status)
+        let _ = run_git(main_repo, ["config", "user.email", "test@winblood.local"])
+        let _ = run_git(main_repo, ["config", "user.name", "WinBlood Test"])
+        let _ = try std.sys.write_text("$main_repo\\README.md", "base\n")
+        let _ = try std.sys.write_text("$main_repo\\.gitignore", ".blood/\nartifacts/\n")
+        assert run_git(main_repo, ["add", "."]) is .Ok(o) && wt_exit_zero(o.status)
+        assert run_git(main_repo, ["commit", "-m", "init"]) is .Ok(o) && wt_exit_zero(o.status)
+
+        // 1. Clean merged branch + worktree (released lease -> reclaimable)
+        assert run_git(main_repo, ["branch", "feat/merged"]) is .Ok(o) && wt_exit_zero(o.status)
+        assert run_git(main_repo, ["worktree", "add", wt_merged.clone(), "feat/merged"]) is .Ok(o) && wt_exit_zero(o.status)
+        let _ = try std.sys.Fs.make_dir_all("$wt_merged\\.blood")
+        let _ = try std.sys.write_text("$wt_merged\\.blood\\cache.tmp", "CACHE_BYTES")
+
+        // 2. Clean branch incorporated into later integration branch
+        assert run_git(main_repo, ["checkout", "-b", "feat/sub"]) is .Ok(o) && wt_exit_zero(o.status)
+        let _ = try std.sys.write_text("$main_repo\\sub.txt", "sub\n")
+        let _ = run_git(main_repo, ["add", "sub.txt"])
+        let _ = run_git(main_repo, ["commit", "-m", "sub commit"])
+        assert run_git(main_repo, ["checkout", "-b", "neon/integ"]) is .Ok(o) && wt_exit_zero(o.status)
+        let _ = try std.sys.write_text("$main_repo\\integ.txt", "integ\n")
+        let _ = run_git(main_repo, ["add", "integ.txt"])
+        let _ = run_git(main_repo, ["commit", "-m", "integ commit"])
+        assert run_git(main_repo, ["checkout", "main"]) is .Ok(o) && wt_exit_zero(o.status)
+        assert run_git(main_repo, ["worktree", "add", wt_integ.clone(), "feat/sub"]) is .Ok(o) && wt_exit_zero(o.status)
+
+        // 3. Dirty staged worktree + release artifact
+        assert run_git(main_repo, ["worktree", "add", "-b", "feat/dirty", wt_dirty.clone(), "main"]) is .Ok(o) && wt_exit_zero(o.status)
+        let _ = try std.sys.write_text("$wt_dirty\\README.md", "staged edit\n")
+        let _ = run_git(wt_dirty, ["add", "README.md"])
+        let _ = try std.sys.Fs.make_dir_all("$wt_dirty\\artifacts")
+        let _ = try std.sys.write_text("$wt_dirty\\artifacts\\WinBlood.msi", "RELEASE_BINARY")
+
+        // 4. Unreferenced detached HEAD worktree (like astra-repeat5)
+        assert run_git(main_repo, ["worktree", "add", "--detach", wt_detach.clone(), "main"]) is .Ok(o) && wt_exit_zero(o.status)
+        let _ = try std.sys.write_text("$wt_detach\\orphan.txt", "orphan commit\n")
+        let _ = run_git(wt_detach, ["add", "orphan.txt"])
+        let _ = run_git(wt_detach, ["commit", "-m", "unreferenced detached commit"])
+
+        // 5. Active leased clean merged worktree (must stay protected!)
+        assert run_git(main_repo, ["worktree", "add", "-b", "feat/leased", wt_leased.clone(), "main"]) is .Ok(o) && wt_exit_zero(o.status)
+
+        let now = now_sec()
+        assert register_worktree_lease(lease_file, LeaseRequest { worktree_path: wt_merged.clone(), agent_id: "agent-1", owner: "test", purpose: "done", ttl_sec: 3600 }, now).is_ok()
+        assert release_worktree_lease(lease_file, wt_merged, "agent-1", now + 1).is_ok()
+        assert register_worktree_lease(lease_file, LeaseRequest { worktree_path: wt_leased.clone(), agent_id: "agent-2", owner: "test", purpose: "active work", ttl_sec: 3600 }, now).is_ok()
+
+        let pol = default_worktree_policy()
+        pol.owner_approved = true
+        assert save_worktree_policy(policy_file, pol)
+
+        // Audit (scoped, no index needed for temp fixture)
+        let audit = run_worktree_audit("", root, false, lease_file, policy_file)
+        assert audit.summary.total_worktrees == 5
+        assert audit.summary.clean_merged_count == 2
+        assert audit.summary.clean_integrated_count == 1
+        assert audit.summary.dirty_count == 1
+        assert audit.summary.detached_unreferenced_count == 1
+        assert audit.summary.active_lease_count == 1
+        assert audit.summary.reclaimable_worktree_bytes > 0
+
+        // Dry-run touches nothing
+        let dry = execute_worktree_cleanup(audit, WorktreeCleanupOptions {
+            dry_run: true, owner_approved: true, scope_fence: root.clone(),
+            lease_file: lease_file.clone(), recovery_dir: recovery_dir.clone()
+        }, now + 2)
+        assert dry.dry_run && dry.succeeded == 1 && dry.failed == 0
+        assert try { std.sys.Fs.exists(wt_merged)? } catch { std.sys.IoError { .. } => false }
+
+        // Revalidation safety test: acquire active lease AFTER audit, verify live cleanup refuses!
+        assert register_worktree_lease(lease_file, LeaseRequest { worktree_path: wt_merged.clone(), agent_id: "agent-late", owner: "test", purpose: "grabbed it", ttl_sec: 3600 }, now + 3).is_ok()
+        let blocked = execute_worktree_cleanup(audit, WorktreeCleanupOptions {
+            dry_run: false, owner_approved: true, scope_fence: root.clone(),
+            lease_file: lease_file.clone(), recovery_dir: recovery_dir.clone()
+        }, now + 4)
+        assert blocked.succeeded == 0 && blocked.refused == 1
+        assert try { std.sys.Fs.exists(wt_merged)? } catch { std.sys.IoError { .. } => false }
+
+        // Release the late lease, then apply non-forced Git-aware removal!
+        assert release_worktree_lease(lease_file, wt_merged, "agent-late", now + 5).is_ok()
+        let live = execute_worktree_cleanup(audit, WorktreeCleanupOptions {
+            dry_run: false, owner_approved: true, scope_fence: root.clone(),
+            lease_file: lease_file.clone(), recovery_dir: recovery_dir.clone()
+        }, now + 6)
+        assert !live.dry_run && live.succeeded == 1 && live.failed == 0 && live.refused == 0
+        assert !(try { std.sys.Fs.exists(wt_merged)? } catch { std.sys.IoError { .. } => true })
+        // Dirty, detached, integrated (not opted-in), and leased worktrees MUST still exist!
+        assert try { std.sys.Fs.exists(wt_dirty)? } catch { std.sys.IoError { .. } => false }
+        assert try { std.sys.Fs.exists(wt_detach)? } catch { std.sys.IoError { .. } => false }
+        assert try { std.sys.Fs.exists(wt_leased)? } catch { std.sys.IoError { .. } => false }
+        assert try { std.sys.Fs.exists(wt_integ)? } catch { std.sys.IoError { .. } => false }
+        // Branch `feat/merged` MUST be preserved!
+        assert run_git(main_repo, ["show-ref", "--verify", "--quiet", "refs/heads/feat/merged"]) is .Ok(o) && wt_exit_zero(o.status)
+
+        // Recoverable restore from manifest!
+        let rec_path = ""
+        for e in live.entries {
+            if e.action_taken == "removed" { rec_path = e.recovery_path.clone() }
+        }
+        assert !rec_path.is_empty()
+        let rest_dry = restore_worktree_from_recovery(rec_path, true)
+        assert rest_dry.dry_run && !rest_dry.restored
+        let rest_live = restore_worktree_from_recovery(rec_path, false)
+        assert rest_live.restored
+        assert try { std.sys.Fs.exists(wt_merged)? } catch { std.sys.IoError { .. } => false }
+    }
+}

@@ -47,7 +47,7 @@ static int is_system_skip_dir(const WCHAR* name) {
            is_onedrive_wide(name);
 }
 
-static void sum_subtree(const WCHAR* dir, uint64_t* out_bytes, uint64_t* out_files, int depth) {
+static void sum_subtree_mtime(const WCHAR* dir, uint64_t* out_bytes, uint64_t* out_files, uint64_t* out_mtime, int depth) {
     if (depth > 16) return;
     WCHAR pat[1080];
     size_t L = wcslen(dir);
@@ -61,19 +61,27 @@ static void sum_subtree(const WCHAR* dir, uint64_t* out_bytes, uint64_t* out_fil
         if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
             continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; // never loop junctions!
+        if (out_mtime) {
+            uint64_t mt = filetime_to_unix(&fd.ftLastWriteTime);
+            if (mt > *out_mtime) *out_mtime = mt;
+        }
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             WCHAR sub[1080];
             if(L+wcslen(fd.cFileName)+2>=1079) continue;
             if (L > 0 && dir[L - 1] == L'\\') _snwprintf(sub, 1079, L"%ls%ls", dir, fd.cFileName);
             else _snwprintf(sub, 1079, L"%ls\\%ls", dir, fd.cFileName);
             sub[1079] = L'\0';
-            if(wb_extend(sub,1080)) sum_subtree(sub, out_bytes, out_files, depth + 1);
+            if(wb_extend(sub,1080)) sum_subtree_mtime(sub, out_bytes, out_files, out_mtime, depth + 1);
         } else {
             *out_bytes += ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             *out_files += 1;
         }
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
+}
+
+static void sum_subtree(const WCHAR* dir, uint64_t* out_bytes, uint64_t* out_files, int depth) {
+    sum_subtree_mtime(dir, out_bytes, out_files, NULL, depth);
 }
 
 static void record_child(const char *name,const char *path,uint64_t bytes,uint64_t files,int is_dir);
@@ -190,6 +198,105 @@ int32_t wb_disk_dir_stats(const uint8_t* path_u8, size_t plen, uint64_t* out_byt
     out_bytes[0] = b;
     out_files[0] = f;
     return 1;
+}
+
+int32_t wb_disk_dir_stats_mtime(
+    const uint8_t* path_u8, size_t plen,
+    uint64_t* out_bytes, size_t blen,
+    uint64_t* out_files, size_t flen,
+    uint64_t* out_mtime, size_t mlen
+) {
+    if (!path_u8 || plen == 0 || !out_bytes || blen < 1 || !out_files || flen < 1 || !out_mtime || mlen < 1) return 0;
+    char p[4096];
+    if (plen >= sizeof(p)) return 0;
+    memcpy(p, path_u8, plen); p[plen] = '\0';
+    WCHAR wp[1024];
+    if (utf8_to_wide_ext(p, wp, 1024) <= 0) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad)) return 0;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return 0;
+    uint64_t b = 0, f = 0, mt = filetime_to_unix(&fad.ftLastWriteTime);
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        sum_subtree_mtime(wp, &b, &f, &mt, 0);
+    } else {
+        b = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        f = 1;
+    }
+    out_bytes[0] = b;
+    out_files[0] = f;
+    out_mtime[0] = mt;
+    return 1;
+}
+
+int32_t wb_disk_is_reparse(const uint8_t* path_u8, size_t plen) {
+    if (!path_u8 || plen < 3 || plen >= 4 * MAX_PATH || memchr(path_u8, 0, plen)) return -1;
+    WCHAR path[MAX_PATH];
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)path_u8, (int)plen, path, MAX_PATH - 2);
+    if (n < 3 || path[1] != L':') return -1;
+    for (int i = 0; i < n; ++i) if (path[i] == L'/') path[i] = L'\\';
+    path[n] = 0;
+    if (n == 3 && path[2] == L'\\') {
+        DWORD attr = GetFileAttributesW(path);
+        if (attr == INVALID_FILE_ATTRIBUTES) return -1;
+        return (attr & FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : 0;
+    }
+    WCHAR* part = path + 3;
+    for (WCHAR* end = part; ; ++end) {
+        if (*end && *end != L'\\') continue;
+        WCHAR saved = *end;
+        *end = 0;
+        DWORD attr = GetFileAttributesW(path);
+        if (attr == INVALID_FILE_ATTRIBUTES) { *end = saved; return -1; }
+        if (attr & FILE_ATTRIBUTE_REPARSE_POINT) { *end = saved; return 1; }
+        *end = saved;
+        if (!saved) break;
+        part = end + 1;
+    }
+    return 0;
+}
+
+static int remove_dir_no_reparse_rec(const WCHAR* dir, int depth) {
+    if (depth > 24) return 0;
+    DWORD attr = GetFileAttributesW(dir);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    WCHAR pat[1080];
+    size_t L = wcslen(dir);
+    if (L + 4 >= 1079) return 0;
+    _snwprintf(pat, 1079, (L > 0 && dir[L - 1] == L'\\') ? L"%ls*" : L"%ls\\*", dir);
+    pat[1079] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    int ok = 1;
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+            WCHAR sub[1080];
+            if (L + wcslen(fd.cFileName) + 2 >= 1079) { ok = 0; continue; }
+            _snwprintf(sub, 1079, (L > 0 && dir[L - 1] == L'\\') ? L"%ls%ls" : L"%ls\\%ls", dir, fd.cFileName);
+            sub[1079] = 0;
+            if (!wb_extend(sub, 1080)) { ok = 0; continue; }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { ok = 0; continue; }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!remove_dir_no_reparse_rec(sub, depth + 1)) ok = 0;
+            } else {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(sub, fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+                if (!DeleteFileW(sub)) ok = 0;
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(dir, attr & ~FILE_ATTRIBUTE_READONLY);
+    return ok && RemoveDirectoryW(dir);
+}
+
+int32_t wb_disk_remove_cache_dir(const uint8_t* path_u8, size_t plen) {
+    if (wb_disk_is_reparse(path_u8, plen) != 0) return 0;
+    char p[4096];
+    if (!path_u8 || plen < 4 || plen >= sizeof(p)) return 0;
+    memcpy(p, path_u8, plen); p[plen] = '\0';
+    WCHAR wp[1024];
+    if (utf8_to_wide_ext(p, wp, 1024) <= 0) return 0;
+    return remove_dir_no_reparse_rec(wp, 0) ? 1 : 0;
 }
 
 static int is_artifact_dir_w(const WCHAR* name) {
@@ -524,11 +631,20 @@ typedef struct {
     int undo, selected;
 } CleanRow;
 
+typedef struct {
+    char id[64], path[1024], repo[128], branch[160];
+    char git_state[32], lease_state[24], lease_agent[64];
+    char eligibility[40], action[32], reason[320];
+    uint64_t size_bytes, cache_bytes, inactive_hours;
+} WorktreeRow;
+
 static RECT cleaner, parent_button, ranking[10];
-static RECT tab_treemap_rc, tab_cleanup_rc, tab_app_rc, apps_btn_rc;
+static RECT tab_treemap_rc, tab_cleanup_rc, tab_wt_rc, tab_app_rc, apps_btn_rc;
 static RECT clean_scan_rc, clean_games_rc, clean_review_rc;
 static RECT clean_filter_rc[6];
-static int g_active_tab = 0; // 0=Treemap, 1=Disk Cleanup, 2=App Storage
+static RECT wt_scan_rc, wt_review_rc;
+static RECT wt_filter_rc[6];
+static int g_active_tab = 0; // 0=Treemap, 1=Disk Cleanup, 2=App Storage, 3=Worktrees
 static int g_clean_filter = 0; // 0=All, 1=Regenerable, 2=Unique/Dups, 3=Build/Caches, 4=Worktrees, 5=Games
 static int g_clean_scroll = 0, g_clean_sel = 0, g_include_games = 0;
 static CleanRow g_clean_rows[512];
@@ -536,6 +652,8 @@ static int g_clean_cnt = 0;
 static CleanRow g_app_rows[64];
 static int g_app_cnt = 0;
 static char g_app_title[160] = "";
+static WorktreeRow g_wt_rows[512];
+static int g_wt_cnt = 0, g_wt_filter = 0, g_wt_scroll = 0, g_wt_sel = 0;
 
 static int ranking_start;
 static HWND disk_window;
@@ -831,6 +949,59 @@ int32_t wb_disk_set_app_storage_tsv(const uint8_t* app_u8, size_t alen, const ui
     return g_app_cnt;
 }
 
+int32_t wb_disk_set_worktrees_tsv(const uint8_t* tsv_u8, size_t tlen) {
+    g_wt_cnt = 0;
+    if (tsv_u8 && tlen > 0) {
+        char* copy = (char*)malloc(tlen + 1);
+        if (copy) {
+            memcpy(copy, tsv_u8, tlen);
+            copy[tlen] = '\0';
+            char* p = copy;
+            while (*p && g_wt_cnt < 512) {
+                char* nl = strchr(p, '\n');
+                if (nl) *nl = '\0';
+                if (*p) {
+                    char* cols[13] = {0};
+                    int ci = 0;
+                    char* c = p;
+                    while (ci < 13) {
+                        cols[ci++] = c;
+                        char* tab = strchr(c, '\t');
+                        if (!tab) break;
+                        *tab = '\0';
+                        c = tab + 1;
+                    }
+                    if (ci >= 12) {
+                        WorktreeRow* r = &g_wt_rows[g_wt_cnt++];
+                        memset(r, 0, sizeof(*r));
+                        snprintf(r->id, sizeof(r->id), "%s", cols[0]);
+                        snprintf(r->path, sizeof(r->path), "%s", cols[1]);
+                        snprintf(r->repo, sizeof(r->repo), "%s", cols[2]);
+                        snprintf(r->branch, sizeof(r->branch), "%s", cols[3]);
+                        snprintf(r->git_state, sizeof(r->git_state), "%s", cols[4]);
+                        snprintf(r->lease_state, sizeof(r->lease_state), "%s", cols[5]);
+                        snprintf(r->lease_agent, sizeof(r->lease_agent), "%s", cols[6]);
+                        snprintf(r->eligibility, sizeof(r->eligibility), "%s", cols[7]);
+                        snprintf(r->action, sizeof(r->action), "%s", cols[8]);
+                        r->size_bytes = _strtoui64(cols[9], NULL, 10);
+                        r->cache_bytes = _strtoui64(cols[10], NULL, 10);
+                        r->inactive_hours = _strtoui64(cols[11], NULL, 10);
+                        if (ci >= 13) snprintf(r->reason, sizeof(r->reason), "%s", cols[12]);
+                    }
+                }
+                if (!nl) break;
+                p = nl + 1;
+            }
+            free(copy);
+        }
+    }
+    g_wt_scroll = 0;
+    g_wt_sel = 0;
+    g_active_tab = 3;
+    if (disk_window) InvalidateRect(disk_window, NULL, FALSE);
+    return g_wt_cnt;
+}
+
 int32_t wb_disk_current_root(uint8_t* out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 4) return 0;
     size_t n = strlen(g_cur_root);
@@ -1053,6 +1224,185 @@ static void paint_cleanup_view(HDC mem, int W, int H, CleanRow* rows, int count,
         DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
+static int wt_row_matches_filter(const WorktreeRow* r, int filter) {
+    if (filter == 0) return 1;
+    if (filter == 1) return strcmp(r->action, "git_worktree_remove") == 0;
+    if (filter == 2) return strcmp(r->action, "review_only") == 0 || strcmp(r->action, "keep_protected") == 0;
+    if (filter == 3) return strcmp(r->lease_state, "active") == 0;
+    if (filter == 4) return strcmp(r->git_state, "dirty") == 0 || strcmp(r->git_state, "unique_commits") == 0 ||
+                            strcmp(r->git_state, "detached_unreferenced") == 0 || strcmp(r->git_state, "valuable_artifacts") == 0;
+    if (filter == 5) return r->cache_bytes > 0;
+    return 1;
+}
+
+static void show_worktree_policy_dialog(HWND hwnd) {
+    uint64_t tot_b = 0, rec_b = 0, cache_b = 0;
+    int rec_cnt = 0, lease_cnt = 0, dirty_cnt = 0, unreg_cnt = 0;
+    for (int i = 0; i < g_wt_cnt; ++i) {
+        tot_b += g_wt_rows[i].size_bytes;
+        if (strcmp(g_wt_rows[i].action, "git_worktree_remove") == 0) {
+            rec_cnt++;
+            rec_b += g_wt_rows[i].size_bytes;
+        } else if (g_wt_rows[i].cache_bytes > 0 && strcmp(g_wt_rows[i].lease_state, "active") != 0) {
+            cache_b += g_wt_rows[i].cache_bytes;
+        }
+        if (strcmp(g_wt_rows[i].lease_state, "active") == 0) lease_cnt++;
+        if (strcmp(g_wt_rows[i].lease_state, "unregistered") == 0) unreg_cnt++;
+        if (strcmp(g_wt_rows[i].git_state, "dirty") == 0 || strcmp(g_wt_rows[i].git_state, "unique_commits") == 0 ||
+            strcmp(g_wt_rows[i].git_state, "detached_unreferenced") == 0 || strcmp(g_wt_rows[i].git_state, "valuable_artifacts") == 0) {
+            dirty_cnt++;
+        }
+    }
+    char st[32], sr[32], sc[32];
+    fmt_gb(tot_b, st, sizeof(st));
+    fmt_gb(rec_b, sr, sizeof(sr));
+    fmt_gb(cache_b, sc, sizeof(sc));
+    WCHAR msg[840];
+    swprintf(msg, 840,
+        L"Worktree Manager — Retention Policy & Dry-Run Review\n\n"
+        L"Discovered linked worktrees: %d (%hs total)\n"
+        L"  • Reclaimable by policy: %d (%hs)\n"
+        L"  • Active agent leases (protected): %d\n"
+        L"  • Dirty / Unique / Detached / Artifacts (protected): %d\n"
+        L"  • Unregistered (review-only until proven inactive): %d\n"
+        L"  • Reclaimable disposable caches in kept worktrees: %hs\n\n"
+        L"Safety Guarantees:\n"
+        L"  • Dry-run by default; UI never deletes worktrees.\n"
+        L"  • Revalidates live Git status, leases, and locks immediately before cleanup.\n"
+        L"  • Non-forced 'git worktree remove' only; preserves branches & writes recovery manifests.\n\n"
+        L"CLI: wb-disk worktree-scan  |  wb-disk worktree-policy show  |  wb-disk worktree-clean <audit.json> --dry-run",
+        g_wt_cnt, st, rec_cnt, sr, lease_cnt, dirty_cnt, unreg_cnt, sc);
+    MessageBoxW(hwnd, msg, L"Worktree Manager — Policy & Dry-Run Summary", MB_OK | MB_ICONINFORMATION);
+}
+
+static void paint_worktrees_view(HDC mem, int W, int H) {
+    uint64_t tot_b = 0, rec_b = 0, rev_b = 0, cache_b = 0;
+    int rec_c = 0, rev_c = 0;
+    for (int i = 0; i < g_wt_cnt; ++i) {
+        tot_b += g_wt_rows[i].size_bytes;
+        if (strcmp(g_wt_rows[i].action, "git_worktree_remove") == 0) {
+            rec_b += g_wt_rows[i].size_bytes; rec_c++;
+        } else {
+            rev_b += g_wt_rows[i].size_bytes; rev_c++;
+            if (strcmp(g_wt_rows[i].lease_state, "active") != 0) cache_b += g_wt_rows[i].cache_bytes;
+        }
+    }
+
+    int sy = 76;
+    int cw = (W - 36 - 24) / 4;
+    if (cw < 120) cw = 120;
+    char s1[32], s2[32], s3[32], s4[32];
+    fmt_gb(tot_b, s1, sizeof(s1));
+    fmt_gb(rec_b, s2, sizeof(s2));
+    fmt_gb(rev_b, s3, sizeof(s3));
+    fmt_gb(cache_b, s4, sizeof(s4));
+    const char* titles[4] = {
+        "Linked Worktrees",
+        "Policy-Reclaimable",
+        "Protected / Review-Only",
+        "Disposable Caches"
+    };
+    char vals[4][48];
+    snprintf(vals[0], 48, "%d (%s)", g_wt_cnt, s1);
+    snprintf(vals[1], 48, "%d (%s)", rec_c, s2);
+    snprintf(vals[2], 48, "%d (%s)", rev_c, s3);
+    snprintf(vals[3], 48, "%s", s4);
+    COLORREF accents[4] = { wb.text, wb.ok, wb.warn, wb.accent_text };
+
+    for (int i = 0; i < 4; ++i) {
+        RECT card = { 18 + i * (cw + 8), sy, 18 + i * (cw + 8) + cw, sy + 56 };
+        SetDCBrushColor(mem, wb.surface); FillRect(mem, &card, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(mem, wb.border); FrameRect(mem, &card, GetStockObject(DC_BRUSH));
+        draw_u8(mem, g_df_s, wb.muted, (RECT){ card.left + 10, card.top + 6, card.right - 8, card.top + 24 }, titles[i], DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_u8(mem, g_df_b, accents[i], (RECT){ card.left + 10, card.top + 26, card.right - 8, card.bottom - 4 }, vals[i], DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    int ly = sy + 66;
+    const WCHAR* flbl[6] = { L"All", L"Reclaimable", L"Needs Review", L"Leased", L"Dirty/Unique", L"Caches" };
+    int fx = 18;
+    for (int i = 0; i < 6; ++i) {
+        int fw = (i == 0) ? 48 : (i == 2 || i == 4 ? 104 : 92);
+        wt_filter_rc[i] = (RECT){ fx, ly, fx + fw, ly + 28 };
+        draw_pill(mem, wt_filter_rc[i], flbl[i], g_wt_filter == i, wb.text);
+        fx += fw + 6;
+    }
+    wt_review_rc = (RECT){ W - 184, ly, W - 18, ly + 28 };
+    wt_scan_rc   = (RECT){ W - 294, ly, W - 192, ly + 28 };
+    draw_pill(mem, wt_scan_rc, L"Rescan", 0, wb.accent_text);
+    draw_pill(mem, wt_review_rc, L"Policy & Dry-Run", 1, wb.accent_text);
+    ly += 38;
+
+    RECT th = { 18, ly, W - 18, ly + 24 };
+    SetDCBrushColor(mem, wb.panel); FillRect(mem, &th, GetStockObject(DC_BRUSH));
+    draw_u8(mem, g_df_s, wb.muted, (RECT){ 26, ly, W - 470, ly + 24 }, "Worktree Path / Classification Reason", DT_SINGLELINE | DT_VCENTER);
+    draw_u8(mem, g_df_s, wb.muted, (RECT){ W - 462, ly, W - 322, ly + 24 }, "Repo / Branch", DT_SINGLELINE | DT_VCENTER);
+    draw_u8(mem, g_df_s, wb.muted, (RECT){ W - 316, ly, W - 208, ly + 24 }, "Git State", DT_SINGLELINE | DT_VCENTER);
+    draw_u8(mem, g_df_s, wb.muted, (RECT){ W - 202, ly, W - 114, ly + 24 }, "Lease", DT_SINGLELINE | DT_VCENTER);
+    draw_u8(mem, g_df_s, wb.muted, (RECT){ W - 110, ly, W - 26, ly + 24 }, "Size", DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    ly += 26;
+
+    int vis_idx[512]; int vis_cnt = 0;
+    for (int i = 0; i < g_wt_cnt && vis_cnt < 512; ++i) {
+        if (wt_row_matches_filter(&g_wt_rows[i], g_wt_filter)) vis_idx[vis_cnt++] = i;
+    }
+    int row_h = 44;
+    int max_rows = (H - ly - 40) / row_h;
+    if (max_rows < 1) max_rows = 1;
+    if (g_wt_scroll > vis_cnt - max_rows) g_wt_scroll = vis_cnt - max_rows;
+    if (g_wt_scroll < 0) g_wt_scroll = 0;
+
+    if (vis_cnt == 0) {
+        draw_u8(mem, g_df_s, wb.muted, (RECT){ 18, ly + 24, W - 18, ly + 60 },
+            "No linked Git worktrees match this filter. Click 'Rescan' to discover across indexed drives (read-only).",
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+
+    for (int r = 0; r < max_rows && r + g_wt_scroll < vis_cnt; ++r) {
+        int idx = vis_idx[r + g_wt_scroll];
+        WorktreeRow* item = &g_wt_rows[idx];
+        int y = ly + r * row_h;
+        RECT rr = { 18, y, W - 18, y + row_h - 2 };
+        SetDCBrushColor(mem, (r + g_wt_scroll == g_wt_sel) ? wb.selection : ((r & 1) ? wb.surface : wb.bg));
+        FillRect(mem, &rr, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(mem, wb.border);
+        FrameRect(mem, &rr, GetStockObject(DC_BRUSH));
+
+        int is_recl = (strcmp(item->action, "git_worktree_remove") == 0);
+        char rb[300];
+        snprintf(rb, sizeof(rb), "%s · %s", item->repo, item->branch);
+        char ls[96];
+        if (strcmp(item->lease_state, "active") == 0 && item->lease_agent[0]) snprintf(ls, sizeof(ls), "active:%s", item->lease_agent);
+        else snprintf(ls, sizeof(ls), "%s", item->lease_state);
+        char sb[40]; fmt_gb(item->size_bytes, sb, sizeof(sb));
+
+        draw_u8(mem, g_df_s, wb.text, (RECT){ 26, y + 3, W - 470, y + 22 }, item->path, DT_SINGLELINE | DT_PATH_ELLIPSIS);
+        draw_u8(mem, g_df_s, wb.muted, (RECT){ 26, y + 22, W - 470, y + 40 }, item->reason, DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_u8(mem, g_df_s, wb.text, (RECT){ W - 462, y + 10, W - 322, y + 34 }, rb, DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_u8(mem, g_df_s, is_recl ? wb.ok : wb.warn, (RECT){ W - 316, y + 10, W - 208, y + 34 }, item->git_state, DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_u8(mem, g_df_s, strcmp(item->lease_state, "active") == 0 ? wb.accent_text : wb.muted, (RECT){ W - 202, y + 10, W - 114, y + 34 }, ls, DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_u8(mem, g_df_s, wb.text, (RECT){ W - 110, y + 10, W - 26, y + 34 }, sb, DT_SINGLELINE | DT_RIGHT);
+    }
+
+    RECT help = { 18, H - 34, W - 18, H - 6 };
+    draw_u8(mem, g_df_s, wb.muted, help,
+        "Read-only Worktree Manager (branches & dirty/unique checkouts always preserved)  ·  Double-click to inspect in Treemap  ·  W to refresh",
+        DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+static int find_wt_row_at(POINT pt, int* out_vis_pos) {
+    int ly = 76 + 66 + 38 + 26;
+    if (pt.y < ly) return -1;
+    int r = (pt.y - ly) / 44;
+    int vis_idx[512]; int vis_cnt = 0;
+    for (int i = 0; i < g_wt_cnt && vis_cnt < 512; ++i) {
+        if (wt_row_matches_filter(&g_wt_rows[i], g_wt_filter)) vis_idx[vis_cnt++] = i;
+    }
+    int pos = g_wt_scroll + r;
+    if (pos < 0 || pos >= vis_cnt) return -1;
+    if (out_vis_pos) *out_vis_pos = pos;
+    return vis_idx[pos];
+}
+
 static void paint_disk(HWND hwnd) {
     PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
     RECT rc; GetClientRect(hwnd, &rc);
@@ -1071,9 +1421,10 @@ static void paint_disk(HWND hwnd) {
     // Header navigation pills on the right
     apps_btn_rc    = (RECT){ W - 134, 18, W - 18,  52 };
     cleaner        = (RECT){ W - 262, 18, W - 142, 52 };
-    tab_cleanup_rc = (RECT){ W - 374, 18, W - 270, 52 };
-    tab_treemap_rc = (RECT){ W - 466, 18, W - 382, 52 };
-    tab_app_rc     = (RECT){ W - 568, 18, W - 474, 52 };
+    tab_wt_rc      = (RECT){ W - 362, 18, W - 270, 52 };
+    tab_cleanup_rc = (RECT){ W - 474, 18, W - 370, 52 };
+    tab_treemap_rc = (RECT){ W - 566, 18, W - 482, 52 };
+    tab_app_rc     = (RECT){ W - 668, 18, W - 574, 52 };
 
     int title_right = (g_app_cnt > 0 ? tab_app_rc.left : tab_treemap_rc.left) - 12;
     if (title_right < 140) title_right = 140;
@@ -1096,6 +1447,7 @@ static void paint_disk(HWND hwnd) {
     } else if(g_scan_note[0] && g_active_tab == 0) wcscpy(status,g_scan_note);
     else if (g_active_tab == 1) swprintf(status, 220, L"Disk Cleanup (Dry-Run)   ·   %d candidates", g_clean_cnt);
     else if (g_active_tab == 2) swprintf(status, 220, L"App Storage   ·   %d associated locations", g_app_cnt);
+    else if (g_active_tab == 3) swprintf(status, 220, L"Worktree Manager (Read-Only)   ·   %d linked worktrees", g_wt_cnt);
     else swprintf(status,160,L"%hs   ·   %d items   ·   Scanned in %llu ms",size,child_count,g_scan_ms);
     RECT sub={64,39,title_right,62};
     SelectObject(mem,g_df_s); SetTextColor(mem,(g_scanning && g_active_tab == 0)?wb.accent_text:wb.muted);
@@ -1104,6 +1456,7 @@ static void paint_disk(HWND hwnd) {
     if (g_app_cnt > 0) draw_pill(mem, tab_app_rc, L"App Storage", g_active_tab == 2, wb.text);
     draw_pill(mem, tab_treemap_rc, L"Treemap", g_active_tab == 0, wb.text);
     draw_pill(mem, tab_cleanup_rc, L"Disk Cleanup", g_active_tab == 1, wb.text);
+    draw_pill(mem, tab_wt_rc, L"Worktrees", g_active_tab == 3, wb.text);
     draw_pill(mem, cleaner, (g_scanning && g_active_tab == 0) ? (g_cancel_requested ? L"Cancelling…" : L"Cancel scan") : L"Scan Cleanup", (g_scanning && g_active_tab == 0), wb.accent_text);
     draw_pill(mem, apps_btn_rc, L"Installed Apps", 0, wb.text);
 
@@ -1117,6 +1470,13 @@ static void paint_disk(HWND hwnd) {
     if (g_active_tab == 2) {
         DeleteObject(icons);
         paint_cleanup_view(mem, W, H, g_app_rows, g_app_cnt, 1);
+        wb_finish_frame(hwnd, hdc, mem, W, H);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    if (g_active_tab == 3) {
+        DeleteObject(icons);
+        paint_worktrees_view(mem, W, H);
         wb_finish_frame(hwnd, hdc, mem, W, H);
         EndPaint(hwnd, &ps);
         return;
@@ -1274,17 +1634,26 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int steps=wb_wheel_steps(&carry,wp);
             if(!steps) return 0;
             if (g_active_tab == 0) ranking_start-=steps;
+            else if (g_active_tab == 3) g_wt_scroll -= steps;
             else g_clean_scroll -= steps;
             InvalidateRect(hwnd,NULL,FALSE); return 0;
         }
         case WM_KEYDOWN:
             if(wp==VK_F5) {
                 if (g_active_tab == 1) request_clean = 2;
+                else if (g_active_tab == 3) request_clean = 4;
                 else disk_begin_scan(hwnd,g_cur_root);
                 return 0;
             }
             if(wp==VK_BACK) return SendMessageW(hwnd,WM_RBUTTONDOWN,0,0);
             if(wp=='C') { if(g_scanning && g_active_tab == 0) disk_cancel_scan(hwnd); else { g_active_tab = 1; request_clean=2; } return 0; }
+            if(wp=='W') { g_active_tab = 3; request_clean = 4; return 0; }
+            if (g_active_tab == 3) {
+                if (wp == VK_UP && g_wt_sel > 0) g_wt_sel--;
+                if (wp == VK_DOWN) g_wt_sel++;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if (g_active_tab != 0) {
                 if (wp == VK_UP && g_clean_sel > 0) g_clean_sel--;
                 if (wp == VK_DOWN) g_clean_sel++;
@@ -1312,6 +1681,15 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         disk_begin_scan(hwnd, rows[idx].path);
                     }
                 }
+            } else if (g_active_tab == 3) {
+                int idx = find_wt_row_at(pt, NULL);
+                if (idx >= 0) {
+                    DWORD a = GetFileAttributesA(g_wt_rows[idx].path);
+                    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+                        g_active_tab = 0;
+                        disk_begin_scan(hwnd, g_wt_rows[idx].path);
+                    }
+                }
             }
             return 0;
         }
@@ -1326,12 +1704,30 @@ static LRESULT CALLBACK disk_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
+            if (PtInRect(&tab_wt_rc, pt)) {
+                g_active_tab = 3;
+                if (g_wt_cnt == 0) request_clean = 4;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             if(PtInRect(&cleaner,pt)) {
                 if(g_scanning && g_active_tab == 0) disk_cancel_scan(hwnd);
                 else { g_active_tab = 1; request_clean = 2; }
                 return 0;
             }
             if(PtInRect(&parent_button,pt)) return SendMessageW(hwnd,WM_RBUTTONDOWN,0,0);
+
+            if (g_active_tab == 3) {
+                for (int i = 0; i < 6; ++i) {
+                    if (PtInRect(&wt_filter_rc[i], pt)) { g_wt_filter = i; g_wt_scroll = 0; g_wt_sel = 0; InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                }
+                if (PtInRect(&wt_scan_rc, pt)) { request_clean = 4; return 0; }
+                if (PtInRect(&wt_review_rc, pt)) { show_worktree_policy_dialog(hwnd); return 0; }
+                int vp = 0;
+                int idx = find_wt_row_at(pt, &vp);
+                if (idx >= 0) { g_wt_sel = vp; InvalidateRect(hwnd, NULL, FALSE); }
+                return 0;
+            }
 
             if (g_active_tab == 1) {
                 for (int i = 0; i < 6; ++i) {
@@ -1415,7 +1811,7 @@ int32_t wb_disk_ui_run_mode(const uint8_t* init_u8, size_t ilen, uint8_t initial
     char init_d[4096] = "C:\\";
     if (init_u8 && ilen > 0) { if(ilen>=sizeof(init_d)) return -1; size_t n=ilen; memcpy(init_d, init_u8, n); init_d[n] = '\0'; }
     snprintf(g_cur_root,sizeof(g_cur_root),"%s",init_d);
-    g_active_tab = (initial_tab <= 2) ? (int)initial_tab : 0;
+    g_active_tab = (initial_tab <= 3) ? (int)initial_tab : 0;
     g_scanning = (g_active_tab == 0) ? 1 : 0;
 
     HINSTANCE hi = GetModuleHandleW(NULL);
@@ -1435,6 +1831,7 @@ int32_t wb_disk_ui_run_mode(const uint8_t* init_u8, size_t ilen, uint8_t initial
     disk_window = hw;
     if (g_active_tab == 0) disk_begin_scan(hw, init_d);
     else if (g_active_tab == 1 && g_clean_cnt == 0) return 2;
+    else if (g_active_tab == 3 && g_wt_cnt == 0) return 4;
     return disk_messages();
 }
 
