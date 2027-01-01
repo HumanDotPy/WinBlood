@@ -1,4 +1,5 @@
 #pragma once
+static const WCHAR stop_name[]=L"Local\\WinBloodDesktopReturn";
 #define WB_SWITCHER 7
 #define WB_KEYS (WM_APP+92)
 #define WB_MODS (MOD_CONTROL|MOD_ALT|MOD_NOREPEAT)

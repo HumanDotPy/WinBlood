@@ -24,6 +24,18 @@ int wmain(int argc,WCHAR **argv) {
         RegCloseKey(key);
         return 5;
     }
+    // A guardian that was once responsive must also time out if its pulses stop.
+    WCHAR channel[80],bar[1024];
+    wcscpy(bar,argv[2]);
+    wcscpy(wcsrchr(bar,L'\\'),L"\\wb-bar.exe");
+    if(!launch(bar,L" --shell",CREATE_SUSPENDED,&pi)) return 9;
+    swprintf(channel,ARRAYSIZE(channel),L"Local\\WinBloodPulse_%lu",pi.dwProcessId);
+    HANDLE pulse=CreateEventW(NULL,FALSE,TRUE,channel);
+    int runtime=monitor_bar_process(pi.hProcess,pi.dwProcessId,1200,300);
+    int killed=GetExitCodeProcess(pi.hProcess,&exit_code)&&exit_code==0xDEAD0002u;
+    CloseHandle(pi.hProcess);
+    if(pulse) CloseHandle(pulse);
+    if(runtime!=2||!killed) return 10;
     // 3. Verify release_any_winblood_login clears valid WinBlood entries and refuses foreign/injected ones.
     const WCHAR *good_bar=L"\"C:\\Trial\\wb-bar.exe\" --sign-in-once";
     const WCHAR *bad_foreign=L"\"C:\\Other\\shell.exe\" --sign-in-once";

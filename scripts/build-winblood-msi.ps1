@@ -39,6 +39,19 @@ try {
     $out="$root\artifacts\WinBlood-$Version-$Channel-$kind"
     $stage="$out\payload"
     New-Item -ItemType Directory -Force $stage | Out-Null
+    # Ship the licensed x64 app-local runtime from the VS redistributable tree.
+    # Never harvest the host's System32 copy.
+    $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $crt=& $vswhere -products '*' -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' |
+        Sort-Object { [version]([Diagnostics.FileVersionInfo]::GetVersionInfo($_).FileVersion -split ' ')[0] } -Descending |
+        Select-Object -First 1
+    if(!$crt){throw 'Install the Visual Studio x64 C++ redistributable build files'}
+    $sig=Get-AuthenticodeSignature -LiteralPath $crt
+    if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch ', O=Microsoft Corporation,'){
+        throw "Untrusted runtime $crt"
+    }
+    Copy-Item -LiteralPath $crt -Destination "$stage\vcruntime140.dll" -Force
+    Copy-Item -LiteralPath "$root\packaging\WinBlood-Recover-Explorer.cmd" -Destination $stage -Force
     $apps='wb_setup','wb_bar','wb_disk','wb_files','zrq_find','zrq_find_svc','zrq_ui','zrq_gov','zrq_gov_tray'
     foreach($app in $apps){
         $file="$stage\$($app.Replace('_','-')).exe"

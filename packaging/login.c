@@ -26,50 +26,30 @@ static int start_trial(HKEY key,const WCHAR *self,DWORD flags,PROCESS_INFORMATIO
     return launch(bar,L" --shell",flags,pi);
 }
 
-static int bar_window_responsive(DWORD bar_pid,DWORD probe_ms) {
-    HWND ctrl=FindWindowW(L"WinBloodControl",NULL);
-    if(!ctrl) return 0;
-    DWORD pid=0;
-    GetWindowThreadProcessId(ctrl,&pid);
-    // Allow either the direct bar child or its spawned shell host.
-    (void)bar_pid;
-    return pid&&SendMessageTimeoutW(ctrl,WM_NULL,0,0,SMTO_ABORTIFHUNG,probe_ms,NULL)!=0;
-}
-
-// Monitor wb-bar --shell for startup timeout or permanent hang.
-// Returns 0 if the bar exited cleanly, 1 if terminated due to startup timeout,
-// 2 if terminated due to runtime hang.
+// The guardian signals only after its own host answers a bounded UI probe.
+// A responsive unrelated window must never keep a frozen guardian alive.
 static int monitor_bar_process(HANDLE proc,DWORD bar_pid,DWORD startup_ms,DWORD hang_ms) {
-    ULONGLONG start=GetTickCount64();
-    int ready=0;
-    while(!ready) {
-        DWORD w=WaitForSingleObject(proc,200);
-        if(w==WAIT_OBJECT_0) return 0;
-        if(GetSystemMetrics(SM_SHUTTINGDOWN)) return 0;
-        if(bar_window_responsive(bar_pid,500)) { ready=1; break; }
-        if(GetTickCount64()-start>=startup_ms) {
-            TerminateProcess(proc,0xDEAD0001u);
-            WaitForSingleObject(proc,3000);
-            return 1;
-        }
-    }
-    ULONGLONG hung_since=0;
+    WCHAR channel[80];
+    swprintf(channel,ARRAYSIZE(channel),L"Local\\WinBloodPulse_%lu",bar_pid);
+    HANDLE waits[]={proc,NULL};
+    ULONGLONG deadline=GetTickCount64()+startup_ms;
+    int ready=0,result=0;
     for(;;) {
-        DWORD w=WaitForSingleObject(proc,2000);
-        if(w==WAIT_OBJECT_0) return 0;
-        if(GetSystemMetrics(SM_SHUTTINGDOWN)) return 0;
-        if(bar_window_responsive(bar_pid,1500)) {
-            hung_since=0;
-        } else {
-            ULONGLONG now=GetTickCount64();
-            if(!hung_since) hung_since=now;
-            else if(now-hung_since>=hang_ms) {
-                TerminateProcess(proc,0xDEAD0002u);
-                WaitForSingleObject(proc,3000);
-                return 2;
-            }
+        if(!waits[1]) waits[1]=OpenEventW(SYNCHRONIZE,FALSE,channel);
+        DWORD w=WaitForMultipleObjects(waits[1]?2:1,waits,FALSE,waits[1]?500:100);
+        if(w==WAIT_OBJECT_0||GetSystemMetrics(SM_SHUTTINGDOWN)) break;
+        if(w==WAIT_OBJECT_0+1) {
+            ready=1;
+            deadline=GetTickCount64()+hang_ms;
+        } else if(w==WAIT_FAILED||GetTickCount64()>=deadline) {
+            result=ready?2:1;
+            TerminateProcess(proc,0xDEAD0000u+result);
+            WaitForSingleObject(proc,3000);
+            break;
         }
     }
+    if(waits[1]) CloseHandle(waits[1]);
+    return result;
 }
 
 #ifndef LOGIN_TEST
@@ -147,14 +127,14 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE prev,PWSTR args,int show) {
         int started=start_trial(key,self,0,&pi);
         RegCloseKey(key);
         if(started) {
-            int outcome=monitor_bar_process(pi.hProcess,pi.dwProcessId,25000,12000);
+            monitor_bar_process(pi.hProcess,pi.dwProcessId,25000,12000);
             CloseHandle(pi.hProcess);
-            // Allow an orderly guardian/host handoff to finish first when bar exited cleanly.
-            if(outcome==0) {
-                for(int i=0;i<50&&!GetSystemMetrics(SM_SHUTTINGDOWN);i++) {
-                    if(explorer_ready()) return 0;
-                    Sleep(100);
-                }
+            // Even on timeout the surviving host observes guardian loss and
+            // starts Explorer. Give that handoff the same grace period to avoid
+            // opening a second Explorer window on top of the recovered desktop.
+            for(int i=0;i<50&&!GetSystemMetrics(SM_SHUTTINGDOWN);i++) {
+                if(explorer_ready()) return 0;
+                Sleep(100);
             }
         }
     }

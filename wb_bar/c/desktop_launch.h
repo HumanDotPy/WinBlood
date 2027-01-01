@@ -47,17 +47,22 @@ static int package_link(const WCHAR *target,const WCHAR *label,WCHAR *id,size_t 
     }
     return *id!=0;
 }
-static HRESULT activate_package(const WCHAR *id) {
+static HRESULT activate_with_pid(const WCHAR *id,DWORD *pid) {
     IApplicationActivationManager *manager=NULL;
     HRESULT hr=CoCreateInstance(&CLSID_ApplicationActivationManager,NULL,CLSCTX_LOCAL_SERVER,
         &IID_IApplicationActivationManager,(void**)&manager);
     if(FAILED(hr)) return hr;
-    DWORD pid=0;
+    *pid=0;
     CoAllowSetForegroundWindow((IUnknown*)manager,NULL);
-    hr=IApplicationActivationManager_ActivateApplication(manager,id,NULL,AO_NONE,&pid);
+    hr=IApplicationActivationManager_ActivateApplication(manager,id,NULL,AO_NONE,pid);
     IApplicationActivationManager_Release(manager);
     return hr;
 }
+static HRESULT activate_package(const WCHAR *id) {
+    DWORD pid;
+    return activate_with_pid(id,&pid);
+}
+static HRESULT (*open_package)(const WCHAR *)=activate_package;
 static HRESULT shell_open(const WCHAR *path) {
     SHELLEXECUTEINFOW op={.cbSize=sizeof(op),.fMask=SEE_MASK_FLAG_NO_UI|SEE_MASK_NOASYNC,
         .lpVerb=L"open",.lpFile=path,.nShow=SW_SHOWNORMAL};
@@ -138,7 +143,7 @@ static HRESULT open_shortcut(const WCHAR *path,const WCHAR *label) {
     int show=SW_SHOWNORMAL;
     int plan=resolve_shortcut_plan(path,label,target,ARRAYSIZE(target),args,ARRAYSIZE(args),
         dir,ARRAYSIZE(dir),&show,app,ARRAYSIZE(app));
-    if(plan==2) return activate_package(app);
+    if(plan==2) return open_package(app);
     if(plan!=1) return shell_open(path);
     WCHAR cmd[10300],desktop[80];
     DWORD size;

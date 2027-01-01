@@ -70,7 +70,7 @@ static uint32_t command;
 static int filtered[MAX_ENTRIES],matches,selected,first,rows;
 static WNDPROC old_edit;
 static HIMAGELIST images;
-static HANDLE directory_watch[2];
+static HANDLE directory_watch[4];
 static WCHAR folders[2][MAX_PATH];
 static Task minimized[MAX_TASKS];
 static int minimized_count,group_pending;
@@ -187,6 +187,7 @@ static int spawn(const WCHAR *exe,const WCHAR *args) {
 }
 #include "desktop_start.h"
 #include "desktop_launch.h"
+#include "desktop_package.h"
 static HRESULT launch_error;
 static int launch(Entry *e) {
     launch_error=S_OK;
@@ -1200,6 +1201,7 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_CLIPBOARDUPDATE: clip_pending=listening; return 0;
     case WM_TIMECHANGE: redraw(); return 0;
     case WM_TIMER:
+        if(w==5) { KillTimer(h,5); catalog(); filter_start(); redraw(); }
         if(w==1) redraw();
         if(w==4) { KillTimer(h,4); fit_apps(GetForegroundWindow()); }
         if(w==2) { KillTimer(h,2); refresh_pending=0; refresh(); }
@@ -1425,8 +1427,15 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
         directory_watch[i]=FindFirstChangeNotificationW(folders[i],FALSE,FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME);
         if(directory_watch[i]==INVALID_HANDLE_VALUE) directory_watch[i]=NULL;
     }
+    for(int i=0;i<2;i++) {
+        WCHAR dir[MAX_PATH];
+        if(FAILED(SHGetFolderPathW(NULL,i?CSIDL_COMMON_PROGRAMS:CSIDL_PROGRAMS,NULL,0,dir))) continue;
+        HANDLE watch=FindFirstChangeNotificationW(dir,TRUE,FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME);
+        if(watch!=INVALID_HANDLE_VALUE) directory_watch[2+i]=watch;
+    }
     refresh_desktop();
     if(!rebuild()) return -1;
+    if(mode==4) open_package=request_package;
     switchable=mode==WB_SWITCHER;
     if(testing) {
         int failure=smoke();
@@ -1444,18 +1453,20 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
 
 uint32_t wb_bar_host_next(void) {
     while(!stopping&&!command&&!group_pending&&!clip_pending) {
-        HANDLE handles[3]={wb_guard_handle()};
+        HANDLE handles[1+ARRAYSIZE(directory_watch)]={wb_guard_handle()};
         int count=1;
-        for(int i=0;i<2;i++) if(directory_watch[i]) handles[count++]=directory_watch[i];
+        for(int i=0;i<ARRAYSIZE(directory_watch);i++) if(directory_watch[i]) handles[count++]=directory_watch[i];
         DWORD rc=MsgWaitForMultipleObjectsEx(count,handles,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if(rc==WAIT_OBJECT_0||rc==WAIT_FAILED) break;
         if(rc<WAIT_OBJECT_0+count) {
             HANDLE change=handles[rc-WAIT_OBJECT_0];
+            int programs=change==directory_watch[2]||change==directory_watch[3];
             if(!FindNextChangeNotification(change)) {
                 FindCloseChangeNotification(change);
-                for(int i=0;i<2;i++) if(directory_watch[i]==change) directory_watch[i]=NULL;
+                for(int i=0;i<ARRAYSIZE(directory_watch);i++) if(directory_watch[i]==change) directory_watch[i]=NULL;
             }
-            refresh_desktop();
+            if(programs) SetTimer(control,5,250,NULL);
+            else refresh_desktop();
         }
         MSG msg;
         while(!command&&!stopping&&PeekMessageW(&msg,NULL,0,0,PM_REMOVE)) {
@@ -1498,7 +1509,7 @@ int32_t wb_bar_host_close(void) {
     stop_clips();
     bind_keys(0);
     DeregisterShellHookWindow(control);
-    for(int i=0;i<2;i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
+    for(int i=0;i<ARRAYSIZE(directory_watch);i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
     release_displays();
     DestroyWindow(banner); DestroyWindow(calendar); DestroyWindow(start); DestroyWindow(control);
     while(nicons) remove_icon(nicons-1);

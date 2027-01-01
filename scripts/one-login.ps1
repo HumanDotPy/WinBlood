@@ -116,6 +116,10 @@ if($exe -notmatch '^[a-zA-Z]:\\' -or $command.Length -ge 260 -or $exe.Contains('
 foreach($name in 'wb-login','wb-bar','wb-setup','wb-files','wb-disk','zrq-ui','zrq-gov-tray'){
     if(!(Test-Path -LiteralPath "$bin\$name.exe" -PathType Leaf)){throw "Missing $name.exe"}
 }
+if(!(Test-Path -LiteralPath "$bin\vcruntime140.dll" -PathType Leaf) -and
+   !(Test-Path -LiteralPath "$env:WINDIR\System32\vcruntime140.dll" -PathType Leaf)){
+    throw 'Missing Visual C++ runtime. Use the complete WinBlood MSI payload.'
+}
 if(!(Test-Path "$env:WINDIR\explorer.exe") -or (Get-ItemProperty "HKLM:\$path").Shell -ne 'explorer.exe'){throw 'Expected Explorer as the machine fallback'}
 foreach($location in "HKCU:\$path",'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System','HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System'){
     if((Test-Path $location) -and ((Get-Item $location).GetValueNames() -contains 'Shell')){throw "Existing override at $location"}
@@ -128,9 +132,13 @@ foreach($hive in 'HKCU:','HKLM:'){
 Write-Host "Explorer fallback and Windows Task Manager present. Candidate $command"
 if($Action -eq 'Stage'){
     & "$PSScriptRoot/test-desktop.ps1" -Payload $bin
-    if(Test-Path -LiteralPath $recoverTemplate){
-        Copy-Item -LiteralPath $recoverTemplate -Destination (Join-Path $bin 'WinBlood-Recover-Explorer.cmd') -Force
-        Copy-Item -LiteralPath $recoverTemplate -Destination $profileRecover -Force
+    # The payload can be read-only (e.g. Program Files). Keep rescue independent.
+    $digest=(Get-FileHash -LiteralPath $recoverTemplate -ErrorAction Stop).Hash
+    if(!(Test-Path -LiteralPath $profileRecover)){
+        [IO.File]::Copy($recoverTemplate,$profileRecover,$false)
+    }
+    if((Get-FileHash -LiteralPath $profileRecover -ErrorAction Stop).Hash -ne $digest){
+        throw "Existing recovery file differs. Preserve it before staging: $profileRecover"
     }
     $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($path)
     try { Set-OneLogin $key } finally { $key.Dispose() }

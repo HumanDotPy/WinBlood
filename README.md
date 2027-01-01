@@ -55,14 +55,18 @@ Shortcuts other than Return are best effort. The gear includes native audio cont
 **Experimental one-login test for a disposable profile only.** Save work and take a VM snapshot first. Use a stable local installation path. Do not update, move or remove the payload during the test. Run these commands in PowerShell 7 from the checkout. Substitute the installed folder.
 
 ```powershell
-$bin = "$env:LOCALAPPDATA\Programs\ZeroRequiem\bin"
+$bin = "$env:ProgramFiles\WinBlood"
 ./scripts/one-login.ps1 -Payload $bin -Action Check
 ./scripts/one-login.ps1 -Payload $bin -Action Stage
 ```
 
-Stage runs the isolated suites and writes a per-user Winlogon Shell value only if absent and Explorer is the machine default. It does not sign anyone out. Windows must honor the per-user value and start the binary for automatic removal to run. The independent native bootstrap wb-login.exe removes, flushes and verifies its exact entry before it creates wb-bar.exe --shell. If the guardian exits without restoring Explorer, the bootstrap checks for a responsive desktop and starts the Windows copy of explorer.exe if needed. Failure to start the bootstrap itself still requires manual Undo. This is experimental on Windows Home. It does not implement Microsoft Shell Launcher, startup app processing or a permanent sign-in switch.
+Stage runs the isolated tests and verifies the rescue script in your profile before setting the per-user Shell value. It refuses existing overrides. Sign out yourself, then sign in once. To cancel before signing out, use `./scripts/one-login.ps1 -Action Undo`.
 
-To cancel before signing out or recover if Windows ignored the setting, use `./scripts/one-login.ps1 -Payload $bin -Action Undo`. Windows Task Manager is also available as a distinct Start entry. If the executable cannot start at login, use Ctrl+Shift+Esc or Ctrl+Alt+Delete to open Task Manager, run `explorer.exe` from the Windows folder and run Undo from the checkout. Confirm that the per-user Shell override is absent before signing out. If Task Manager is unavailable, restore the VM snapshot. Undo refuses to remove a different shell.
+**Recovery from a blank desktop**. Press Ctrl+Shift+Esc, choose Run new task and enter `%USERPROFILE%\WinBlood-Recover-Explorer.cmd` as the same user without elevation. The script can clear a pending WinBlood registration and start Explorer without WinBlood or PowerShell. If the script is missing, run `explorer.exe` and use Undo from the checkout. Check that the per-user Shell value is absent before another sign-out. If Task Manager is unavailable, restore the lab snapshot.
+
+The native bootstrap deletes and flushes its exact registration before it launches the guardian. The guardian signals readiness only after its own desktop host responds. A missing first signal (25 seconds) or stalled heartbeat (12 seconds) triggers Explorer recovery. If Windows never starts the bootstrap, use the manual recovery route above.
+
+Packaged applications that need Windows shell services can fail on Windows Home. On failure WinBlood offers to return to Explorer and retry. Declining leaves the trial running. This experimental flow does not configure permanent Shell Launcher or process all Windows startup apps.
 
 ## Everyday controls
 

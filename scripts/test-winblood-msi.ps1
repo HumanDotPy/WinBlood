@@ -12,7 +12,7 @@ if($LASTEXITCODE){throw 'Could not extract MSI'}
 [xml]$xml=Get-Content "$dir.wxs" -Raw
 $package=$xml.Wix.Package
 if($package.Version -ne $Version -or $package.UpgradeCode -ne '{FCED17E9-B1F0-4446-A032-E2D83F19DB6A}'){throw 'Unexpected package identity'}
-$expected=@('wb-login.exe','wb-bar.exe','wb-disk.exe','wb-files.exe','wb-setup.exe','zrq-find.exe','zrq-find-svc.exe','zrq-gov.exe','zrq-gov-tray.exe','zrq-ui.exe','updates.ini','automatic.ini')
+$expected=@('vcruntime140.dll','WinBlood-Recover-Explorer.cmd','wb-login.exe','wb-bar.exe','wb-disk.exe','wb-files.exe','wb-setup.exe','zrq-find.exe','zrq-find-svc.exe','zrq-gov.exe','zrq-gov-tray.exe','zrq-ui.exe','updates.ini','automatic.ini')
 $files=$xml.GetElementsByTagName('File')
 if($files.Count -ne $expected.Count -or (Compare-Object $expected @($files | ForEach-Object {$_.Name}))){throw 'Unexpected MSI payload'}
 if(!($package.Property | Where-Object {$_.Id -eq 'ARPPRODUCTICON' -and $_.Value -eq 'WinBlood.exe'}) -or
