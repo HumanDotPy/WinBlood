@@ -35,16 +35,20 @@ pub struct WorktreeLeaseRegistry {
     pub leases: Vec<WorktreeLease> = []
 }
 
-@derive(std.Json, Eq, Show, Copy)
+@derive(std.Json, Eq, Show)
 pub struct WorktreeRetentionPolicy {
     pub version: u64 = 1
     pub owner_approved: bool = false
+    pub auto_apply_approved: bool = false
     pub dry_run_default: bool = true
+    pub allowed_scopes: Vec<str> = []
     pub allow_merged_cleanup: bool = true
     pub allow_integrated_cleanup: bool = false
     pub allow_unregistered_inactive_cleanup: bool = false
     pub inactive_threshold_hours: u64 = 168
     pub allow_disposable_cache_cleanup: bool = true
+    pub cache_inactive_threshold_hours: u64 = 24
+    pub max_removals_per_run: u64 = 10
     pub preserve_branches: bool = true
     pub preserve_valuable_ignored: bool = true
     pub preserve_release_artifacts: bool = true
@@ -108,6 +112,11 @@ pub struct WorktreeRecord {
     pub prunable_reason: str = ""
     pub discovery_source: str = ""
     pub size_bytes: u64 = 0
+    pub logical_bytes: u64 = 0
+    pub physical_bytes: u64 = 0
+    pub unique_physical_bytes: u64 = 0
+    pub shared_hardlink_bytes: u64 = 0
+    pub sparse_or_compressed_files: u64 = 0
     pub file_count: u64 = 0
     pub cache_bytes: u64 = 0
     pub reclaimable_bytes: u64 = 0
@@ -142,6 +151,10 @@ pub struct WorktreeRecord {
 pub struct WorktreeAuditSummary {
     pub total_worktrees: u64 = 0
     pub total_bytes: u64 = 0
+    pub total_logical_bytes: u64 = 0
+    pub total_physical_bytes: u64 = 0
+    pub total_unique_physical_bytes: u64 = 0
+    pub shared_hardlink_bytes: u64 = 0
     pub reclaimable_worktree_bytes: u64 = 0
     pub reclaimable_cache_bytes: u64 = 0
     pub clean_merged_count: u64 = 0
@@ -154,6 +167,39 @@ pub struct WorktreeAuditSummary {
     pub active_lease_count: u64 = 0
     pub locked_count: u64 = 0
     pub unregistered_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AmbiguousWorktreeCase {
+    pub path: str = ""
+    pub repo_name: str = ""
+    pub branch: str = ""
+    pub git_state: str = ""
+    pub merge_state: str = ""
+    pub lease_state: str = ""
+    pub physical_bytes: u64 = 0
+    pub unique_physical_bytes: u64 = 0
+    pub cache_bytes: u64 = 0
+    pub inactive_hours: u64 = 0
+    pub staged_count: u64 = 0
+    pub unstaged_count: u64 = 0
+    pub untracked_count: u64 = 0
+    pub valuable_ignored_samples: Vec<str> = []
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeMaintenanceReport {
+    pub run_id: str = ""
+    pub executed_unix: u64 = 0
+    pub dry_run: bool = true
+    pub policy_approved: bool = false
+    pub auto_apply_approved: bool = false
+    pub drives_or_scope: str = ""
+    pub audit_summary: WorktreeAuditSummary = WorktreeAuditSummary {}
+    pub cleanup_report: WorktreeCleanupReport = WorktreeCleanupReport {}
+    pub ambiguous_triage: Vec<AmbiguousWorktreeCase> = []
+    pub next_steps: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -324,6 +370,8 @@ pub fn is_worktree_protected_path(path: str) -> bool {
 }
 
 /// Enforces that `candidate_path` lies strictly inside `scope_fence`.
+/// Always blocks the system drive root (`C:\`) and protected system/OneDrive paths;
+/// allows an explicit non-system data drive root (e.g. `F:\`) only for verified child paths.
 pub fn worktree_path_within_scope(candidate_path: str, scope_fence: str) -> bool {
     if scope_fence.trim().is_empty() { return false }
     if is_worktree_protected_path(candidate_path) { return false }
@@ -331,13 +379,27 @@ pub fn worktree_path_within_scope(candidate_path: str, scope_fence: str) -> bool
     let fence_lo = to_lower_ascii(fence_norm)
     if fence_lo.len() < 3 || fence_lo.byte(0) < 97 || fence_lo.byte(0) > 122 ||
        fence_lo.byte(1) != 58 || fence_lo.byte(2) != 92 { return false }
-    // Never allow a drive root (`F:\`) as an automatic live cleanup fence!
-    if fence_lo.len() == 3 || is_worktree_protected_path(fence_norm) { return false }
+    // Never allow the OS system drive root `C:\` as a blanket cleanup fence!
+    if fence_lo.len() == 3 {
+        if fence_lo.byte(0) == 99 { return false }
+    } else if is_worktree_protected_path(fence_norm) {
+        return false
+    }
     let cand_lo = wt_path_key(candidate_path)
     if cand_lo == fence_lo { return false }
     if !cand_lo.starts_with(fence_lo) { return false }
     if fence_lo.ends_with("\\") { true }
     else { cand_lo.len() > fence_lo.len() && cand_lo.byte(fence_lo.len()) == 92 }
+}
+
+pub fn worktree_path_in_allowed_scopes(candidate_path: str, scopes: [str], explicit_scope: str) -> bool {
+    if !explicit_scope.trim().is_empty() {
+        return worktree_path_within_scope(candidate_path, explicit_scope)
+    }
+    for sc in scopes {
+        if worktree_path_within_scope(candidate_path, sc) { return true }
+    }
+    false
 }
 
 pub fn wt_make_id(path: str) -> str {
@@ -568,6 +630,54 @@ pub fn release_worktree_lease(
     .Err("No active lease found for worktree '$worktree_path'")
 }
 
+pub fn heartbeat_worktree_lease(
+    lease_file: str,
+    worktree_path: str,
+    agent_id: str,
+    ttl_sec: u64,
+    now_unix: u64
+) -> Result<WorktreeLease, str> needs { std.sys.Fs } {
+    let key = wt_path_key(worktree_path)
+    let reg = load_lease_registry(lease_file)
+    let eff_ttl = if ttl_sec == 0 { 14400 } else { ttl_sec }
+    for i in 0..reg.leases.len() {
+        let same_path = wt_path_key(reg.leases[i].worktree_path) == key
+        let same_agent = agent_id.trim().is_empty() || reg.leases[i].agent_id == agent_id.trim()
+        if same_path && same_agent && !reg.leases[i].released {
+            reg.leases[i].heartbeat_unix = now_unix
+            reg.leases[i].expires_unix = now_unix + eff_ttl
+            let out = reg.leases[i].clone()
+            if !save_lease_registry(lease_file, reg) {
+                return .Err("Failed to persist heartbeat lease")
+            }
+            return .Ok(out)
+        }
+    }
+    .Err("No active lease found to renew for '$worktree_path'")
+}
+
+/// Marks expired or dead-PID leases as released cleanly (never deletes worktrees).
+pub fn prune_stale_worktree_leases(
+    lease_file: str,
+    now_unix: u64,
+    check_pid: bool
+) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let reg = load_lease_registry(lease_file)
+    let pruned: u64 = 0
+    for i in 0..reg.leases.len() {
+        if reg.leases[i].released { continue }
+        let expired = now_unix >= reg.leases[i].expires_unix
+        let dead = check_pid && reg.leases[i].pid > 0 && !is_pid_alive(reg.leases[i].pid)
+        if expired || dead {
+            reg.leases[i].released = true
+            reg.leases[i].released_unix = now_unix
+            pruned += 1
+        }
+    }
+    if pruned > 0 { let _ = save_lease_registry(lease_file, reg) }
+    pruned
+}
+
 /// Evaluates the effective lease state for a worktree path against `reg`.
 /// Returns `(lease_state, agent_id, purpose, expires_unix)`.
 pub fn evaluate_worktree_lease(
@@ -679,20 +789,22 @@ pub fn apply_worktree_policy(input: WorktreeRecord, policy: WorktreeRetentionPol
     let inactive_ok = rec.lease_state == "released" || rec.lease_state == "expired" ||
         (rec.lease_state == "unregistered" && rec.proven_inactive && policy.allow_unregistered_inactive_cleanup)
 
+    let proven_reclaim = if rec.unique_physical_bytes > 0 { rec.unique_physical_bytes } else { rec.size_bytes }
+    let cache_ok = policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 &&
+        rec.inactive_hours >= policy.cache_inactive_threshold_hours
+
     if rec.git_state == "clean_merged" {
         if !inactive_ok {
             rec.eligibility = "review_only_unregistered"
             rec.recommended_action = "review_only"
             rec.reason = "Clean & merged into ${rec.default_branch}, but unregistered (inactive ${rec.inactive_hours}h < ${policy.inactive_threshold_hours}h or unregistered cleanup disabled) — review-only until proven inactive"
-            if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
-                rec.reclaimable_bytes = rec.cache_bytes
-            }
+            if cache_ok { rec.reclaimable_bytes = rec.cache_bytes }
             return rec
         }
         if policy.allow_merged_cleanup {
             rec.eligibility = "reclaimable_merged"
             rec.recommended_action = "git_worktree_remove"
-            rec.reclaimable_bytes = rec.size_bytes
+            rec.reclaimable_bytes = proven_reclaim
             rec.reason = "Clean & merged into ${rec.default_branch} (lease=${rec.lease_state}, inactive=${rec.inactive_hours}h); safe for Git-aware removal (branch preserved)"
             return rec
         }
@@ -708,24 +820,20 @@ pub fn apply_worktree_policy(input: WorktreeRecord, policy: WorktreeRetentionPol
             rec.eligibility = "review_only_unregistered"
             rec.recommended_action = "review_only"
             rec.reason = "Clean & incorporated into [$targets], but unregistered — review-only until proven inactive"
-            if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
-                rec.reclaimable_bytes = rec.cache_bytes
-            }
+            if cache_ok { rec.reclaimable_bytes = rec.cache_bytes }
             return rec
         }
         if policy.allow_integrated_cleanup {
             rec.eligibility = "reclaimable_integrated"
             rec.recommended_action = "git_worktree_remove"
-            rec.reclaimable_bytes = rec.size_bytes
+            rec.reclaimable_bytes = proven_reclaim
             rec.reason = "Clean & incorporated into [$targets] (lease=${rec.lease_state}); safe for Git-aware removal (branch preserved)"
             return rec
         }
         rec.eligibility = "review_only_unregistered"
         rec.recommended_action = "review_only"
         rec.reason = "Clean & incorporated into [$targets]; enable integrated cleanup policy to reclaim (branch preserved)"
-        if policy.allow_disposable_cache_cleanup && rec.cache_bytes > 0 {
-            rec.reclaimable_bytes = rec.cache_bytes
-        }
+        if cache_ok { rec.reclaimable_bytes = rec.cache_bytes }
         return rec
     }
 
@@ -771,6 +879,25 @@ priv fn resolve_zrq_find_exe() -> Option<str> needs { std.sys.Env, std.sys.Fs } 
         if ex { return .Some(c.clone()) }
     }
     .None
+}
+
+priv fn run_git_ro(repo_dir: str, move args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Fs, std.sys.Process } {
+    let git_bin = resolve_git_exe()
+    let full_args: Vec<str> = ["--no-optional-locks"]
+    if !repo_dir.is_empty() {
+        full_args.push("-C")
+        full_args.push(repo_dir.clone())
+    }
+    for a in args { full_args.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: git_bin,
+        args: move full_args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 20_000_000_000,
+    }
+    try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err("git failed: $e") }
 }
 
 priv fn run_git(repo_dir: str, move args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Fs, std.sys.Process } {
@@ -1101,17 +1228,10 @@ pub fn classify_head_reachability(
     ("unique_commits", [], 1)
 }
 
-priv fn measure_dir_with_mtime(path: str) -> (u64, u64, u64) needs { WbDiskWin } {
-    let b: Vec<u64> = [0]
-    let f: Vec<u64> = [0]
-    let m: Vec<u64> = [0]
-    let rc = WbDiskWin.dir_stats_mtime(
-        path,
-        mut b.items.slice_mut(0, 1),
-        mut f.items.slice_mut(0, 1),
-        mut m.items.slice_mut(0, 1)
-    )
-    if rc > 0 { (b[0], f[0], m[0]) } else { (0, 0, 0) }
+priv fn measure_dir_physical(path: str) -> (u64, u64, u64, u64, u64, u64, u64) needs { WbDiskWin } {
+    let s: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    let rc = WbDiskWin.dir_usage_physical(path, mut s.items.slice_mut(0, 7))
+    if rc > 0 { (s[0], s[1], s[2], s[3], s[4], s[5], s[6]) } else { (0, 0, 0, 0, 0, 0, 0) }
 }
 
 priv fn scan_disposable_caches_in_worktree(wt_path: str) -> (u64, Vec<DisposableCacheDir>) needs { WbDiskWin, std.sys.Fs } {
@@ -1123,13 +1243,13 @@ priv fn scan_disposable_caches_in_worktree(wt_path: str) -> (u64, Vec<Disposable
         if !is_disposable_cache_dir_name(e.name) { continue }
         let full = "$wt_path\\${e.name}"
         if WbDiskWin.is_reparse(full) != 0 { continue }
-        let (bytes, files, _) = measure_dir_with_mtime(full)
-        if bytes == 0 && files == 0 { continue }
-        total += bytes
+        let (_, _, uniq_phys, _, files, _, _) = measure_dir_physical(full)
+        if uniq_phys == 0 && files == 0 { continue }
+        total += uniq_phys
         out.push(DisposableCacheDir {
             name: e.name.clone(),
             path: full,
-            size_bytes: bytes,
+            size_bytes: uniq_phys,
             file_count: files,
             regen_cost: cache_regen_cost(e.name)
         })
@@ -1183,13 +1303,21 @@ priv fn inspect_worktree_live(
         return apply_worktree_policy(rec, policy)
     }
 
-    // Measure actual disk usage, latest mtime, and allowlisted disposable caches
-    let (sz, fc, mtime) = measure_dir_with_mtime(norm_wt)
-    rec.size_bytes = sz
+    // Measure proven physical on-disk usage (skipping reparse points & nested worktrees,
+    // handling sparse/compressed files via GetCompressedFileSizeW, and separating shared hardlinks!)
+    let (logical, phys, uniq_phys, hlink, fc, sparse_f, mtime) = measure_dir_physical(norm_wt)
+    rec.logical_bytes = logical
+    rec.physical_bytes = phys
+    rec.unique_physical_bytes = uniq_phys
+    rec.shared_hardlink_bytes = hlink
+    rec.sparse_or_compressed_files = sparse_f
+    rec.size_bytes = phys
     rec.file_count = fc
     let latest_mtime = mtime
     if !rec.gitdir.is_empty() {
-        if (try std.sys.Fs.lstat(rec.gitdir)) is .Ok(gst) {
+        // Check `HEAD` mtime (only changes on commit/checkout/switch), NOT the gitdir folder
+        // itself whose mtime can be bumped by read-only `git status` index refreshes.
+        if (try std.sys.Fs.lstat("${rec.gitdir}\\HEAD")) is .Ok(gst) {
             let gm: u64 = if gst.modified.ns > 0 { (gst.modified.ns / 1000000000).to_u64() } else { 0 }
             if gm > latest_mtime { latest_mtime = gm }
         }
@@ -1203,17 +1331,17 @@ priv fn inspect_worktree_live(
 
     // Ensure HEAD/branch are populated even if porcelain wasn't available
     if rec.head_sha.is_empty() {
-        let hr = run_git(norm_wt, ["rev-parse", "HEAD"])
+        let hr = run_git_ro(norm_wt, ["rev-parse", "HEAD"])
         if hr is .Ok(ho) && wt_exit_zero(ho.status) { rec.head_sha = ho.stdout.trim() }
     }
     if rec.branch.is_empty() && !rec.detached {
-        let br = run_git(norm_wt, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        let br = run_git_ro(norm_wt, ["symbolic-ref", "--quiet", "--short", "HEAD"])
         if br is .Ok(bo) && wt_exit_zero(bo.status) { rec.branch = bo.stdout.trim() }
         else { rec.detached = true }
     }
 
-    // Check live working tree dirty & ignored status
-    let st_res = run_git(norm_wt, ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"])
+    // Check live working tree dirty & ignored status without taking optional index locks
+    let st_res = run_git_ro(norm_wt, ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"])
     if st_res is .Ok(so) && wt_exit_zero(so.status) {
         let ss = parse_git_status_porcelain(so.stdout)
         rec.staged_count = ss.staged
@@ -1231,7 +1359,7 @@ priv fn inspect_worktree_live(
     }
 
     // Determine merge / integration / unique commit state
-    let crefs = run_git(norm_main, [
+    let crefs = run_git_ro(norm_main, [
         "for-each-ref", "--contains", rec.head_sha.clone(),
         "--format=%(refname)\t%(objectname)",
         "refs/heads", "refs/remotes/origin", "refs/tags"
@@ -1246,7 +1374,7 @@ priv fn inspect_worktree_live(
         rec.integrated_into = integ
         rec.unique_commit_count = ucnt
         if reach_state == "unique_commits" && !target.default_branch.is_empty() {
-            let cnt_r = run_git(norm_main, ["rev-list", "--count", "${target.default_branch}..${rec.head_sha}"])
+            let cnt_r = run_git_ro(norm_main, ["rev-list", "--count", "${target.default_branch}..${rec.head_sha}"])
             if cnt_r is .Ok(co) && wt_exit_zero(co.status) {
                 rec.unique_commit_count = std.num.parse_u64(co.stdout.trim()) ?? 1
             }
@@ -1362,7 +1490,7 @@ pub fn run_worktree_audit(
         let db = detect_default_branch(mr)
         default_branch_by_repo.insert(mk.clone(), db)
 
-        let wl = run_git(mr, ["worktree", "list", "--porcelain"])
+        let wl = run_git_ro(mr, ["worktree", "list", "--porcelain"])
         if wl is .Ok(wo) && wt_exit_zero(wo.status) {
             let plist = parse_git_worktree_porcelain(wo.stdout)
             for idx in 0..plist.len() {
@@ -1425,11 +1553,15 @@ pub fn run_worktree_audit(
         else { Ordering.Equal }
     }
 
-    // Aggregate summary
+    // Aggregate summary (zero double-counting; physical + unique-reclaimable bytes separated)
     let sum = WorktreeAuditSummary {}
     for r in records {
         sum.total_worktrees += 1
-        sum.total_bytes += r.size_bytes
+        sum.total_bytes += r.physical_bytes
+        sum.total_logical_bytes += r.logical_bytes
+        sum.total_physical_bytes += r.physical_bytes
+        sum.total_unique_physical_bytes += r.unique_physical_bytes
+        sum.shared_hardlink_bytes += r.shared_hardlink_bytes
         if r.git_state == "clean_merged" { sum.clean_merged_count += 1 }
         else if r.git_state == "clean_integrated" { sum.clean_integrated_count += 1 }
         else if r.git_state == "dirty" { sum.dirty_count += 1 }
@@ -1442,10 +1574,11 @@ pub fn run_worktree_audit(
         if r.locked { sum.locked_count += 1 }
 
         if r.recommended_action == "git_worktree_remove" {
-            sum.reclaimable_worktree_bytes += r.size_bytes
+            sum.reclaimable_worktree_bytes += r.unique_physical_bytes
         } else {
             sum.needs_review_count += 1
-            if r.cache_bytes > 0 && r.lease_state != "active" && !r.locked {
+            if r.cache_bytes > 0 && r.lease_state != "active" && !r.locked &&
+               r.inactive_hours >= policy.cache_inactive_threshold_hours {
                 sum.reclaimable_cache_bytes += r.cache_bytes
             }
         }
@@ -1504,7 +1637,7 @@ pub fn execute_worktree_cleanup(
     let recovery_dir = opts.recovery_dir.clone()
     let include_caches = opts.include_caches
     let allow_integrated_override = opts.allow_integrated_override
-    let policy = audit.policy
+    let policy = audit.policy.clone()
     if allow_integrated_override { policy.allow_integrated_cleanup = true }
 
     let entries: Vec<WorktreeCleanupEntry> = []
@@ -1513,8 +1646,10 @@ pub fn execute_worktree_cleanup(
     let refused: u64 = 0
     let failed: u64 = 0
     let reclaimed: u64 = 0
+    let removals_this_run: u64 = 0
+    let max_rem = if policy.max_removals_per_run == 0 { 10 } else { policy.max_removals_per_run }
 
-    let approved = policy.owner_approved && owner_approved_flag
+    let approved = policy.owner_approved && (owner_approved_flag || policy.auto_apply_approved)
     if !dry_run && !approved {
         return WorktreeCleanupReport {
             tx_id: tx_id,
@@ -1527,7 +1662,7 @@ pub fn execute_worktree_cleanup(
             refused: 1,
             entries: [WorktreeCleanupEntry {
                 action_taken: "refused",
-                note: "Refused live cleanup: retention policy is not owner-approved (set owner_approved=true and pass --approve-policy)"
+                note: "Refused live cleanup: retention policy is not owner-approved (set owner_approved=true and pass --approve-policy or enable auto_apply_approved)"
             }]
         }
     }
@@ -1540,7 +1675,8 @@ pub fn execute_worktree_cleanup(
             (allow_integrated_override && planned.git_state == "clean_integrated" &&
              (planned.lease_state == "released" || planned.lease_state == "expired" ||
               (planned.lease_state == "unregistered" && planned.proven_inactive && policy.allow_unregistered_inactive_cleanup)))
-        let want_caches = !want_wt && include_caches && policy.allow_disposable_cache_cleanup && planned.cache_bytes > 0
+        let want_caches = !want_wt && include_caches && policy.allow_disposable_cache_cleanup &&
+            planned.cache_bytes > 0 && planned.inactive_hours >= policy.cache_inactive_threshold_hours
 
         if !want_wt && !want_caches {
             skipped += 1
@@ -1557,9 +1693,8 @@ pub fn execute_worktree_cleanup(
             continue
         }
 
-        // Scope fence & reparse safety check
-        if !scope_fence.is_empty() && !worktree_path_within_scope(planned.path, scope_fence) {
-            refused += 1
+        if want_wt && !dry_run && removals_this_run >= max_rem {
+            skipped += 1
             entries.push(WorktreeCleanupEntry {
                 worktree_id: planned.id.clone(),
                 worktree_path: planned.path.clone(),
@@ -1567,12 +1702,15 @@ pub fn execute_worktree_cleanup(
                 branch: planned.branch.clone(),
                 git_state: planned.git_state.clone(),
                 lease_state: planned.lease_state.clone(),
-                action_taken: "refused",
-                note: "Refused: worktree path is outside scope fence '$scope_fence'"
+                action_taken: "skipped",
+                note: "Deferred: reached per-run removal cap (max_removals_per_run=$max_rem)"
             })
             continue
         }
-        if !dry_run && scope_fence.is_empty() {
+
+        // Scope fence & reparse safety check (supports explicit `--scope` or policy `allowed_scopes`)
+        let has_any_scope = !scope_fence.trim().is_empty() || !policy.allowed_scopes.is_empty()
+        if has_any_scope && !worktree_path_in_allowed_scopes(planned.path, policy.allowed_scopes.view_of(), scope_fence) {
             refused += 1
             entries.push(WorktreeCleanupEntry {
                 worktree_id: planned.id.clone(),
@@ -1582,7 +1720,21 @@ pub fn execute_worktree_cleanup(
                 git_state: planned.git_state.clone(),
                 lease_state: planned.lease_state.clone(),
                 action_taken: "refused",
-                note: "Refused: live cleanup requires an explicit --scope <DIR> fence"
+                note: "Refused: worktree path is outside approved scope fence"
+            })
+            continue
+        }
+        if !dry_run && !has_any_scope {
+            refused += 1
+            entries.push(WorktreeCleanupEntry {
+                worktree_id: planned.id.clone(),
+                worktree_path: planned.path.clone(),
+                main_repo: planned.main_repo.clone(),
+                branch: planned.branch.clone(),
+                git_state: planned.git_state.clone(),
+                lease_state: planned.lease_state.clone(),
+                action_taken: "refused",
+                note: "Refused: live cleanup requires an explicit --scope <DIR> or policy allowed_scopes"
             })
             continue
         }
@@ -1617,7 +1769,7 @@ pub fn execute_worktree_cleanup(
 
         // IMMEDIATE LIVE REVALIDATION before touching anything!
         let live_porc: Option<PorcelainWorktree> = .None
-        let wl = run_git(planned.main_repo, ["worktree", "list", "--porcelain"])
+        let wl = run_git_ro(planned.main_repo, ["worktree", "list", "--porcelain"])
         if wl is .Ok(wo) && wt_exit_zero(wo.status) {
             for pw in parse_git_worktree_porcelain(wo.stdout) {
                 if wt_path_key(pw.path) == wt_path_key(planned.path) {
@@ -1687,7 +1839,7 @@ pub fn execute_worktree_cleanup(
 
             if dry_run {
                 succeeded += 1
-                reclaimed += live.size_bytes
+                reclaimed += live.unique_physical_bytes
                 entries.push(WorktreeCleanupEntry {
                     worktree_id: live.id,
                     worktree_path: live.path,
@@ -1696,9 +1848,9 @@ pub fn execute_worktree_cleanup(
                     git_state: live.git_state,
                     lease_state: live.lease_state,
                     action_taken: "dry_run",
-                    bytes: live.size_bytes,
+                    bytes: live.unique_physical_bytes,
                     revalidated: true,
-                    note: "Dry-run revalidated: would anchor recovery ref & run non-forced 'git worktree remove' (branch preserved)"
+                    note: "Dry-run revalidated: would anchor recovery ref & run non-forced 'git worktree remove' (branch preserved; proven unique physical bytes=${live.unique_physical_bytes})"
                 })
                 continue
             }
@@ -1773,7 +1925,8 @@ pub fn execute_worktree_cleanup(
             let rm = run_git(live.main_repo, ["worktree", "remove", live.path.clone()])
             if rm is .Ok(ro) && wt_exit_zero(ro.status) {
                 succeeded += 1
-                reclaimed += live.size_bytes
+                removals_this_run += 1
+                reclaimed += live.unique_physical_bytes
                 entries.push(WorktreeCleanupEntry {
                     worktree_id: live.id,
                     worktree_path: live.path,
@@ -1784,7 +1937,7 @@ pub fn execute_worktree_cleanup(
                     action_taken: "removed",
                     recovery_id: rec_id,
                     recovery_path: rfile,
-                    bytes: live.size_bytes,
+                    bytes: live.unique_physical_bytes,
                     revalidated: true,
                     note: "Removed via non-forced 'git worktree remove'; branch & recovery ref preserved"
                 })
@@ -1962,6 +2115,88 @@ pub fn restore_worktree_from_recovery(recovery_file: str, dry_run: bool) -> Work
     }
 }
 
+/// Deterministic Blood-native recurring maintenance pass:
+///   1. Prunes expired / dead-PID leases (never deletes worktrees).
+///   2. Audits all worktrees with proven physical disk usage (no sparse/hardlink/nested double-counting).
+///   3. Evaluates policy and runs dry-run (default) or revalidated non-forced cleanup if owner-approved.
+///   4. Emits a compact `ambiguous_triage` list for optional periodic DeepSeek review.
+pub fn run_worktree_maintain(
+    drive_filter: str,
+    scope_filter: str,
+    policy_file: str,
+    opts: WorktreeCleanupOptions
+) -> WorktreeMaintenanceReport needs { WbDiskWin, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let now = now_sec()
+    let lpath = if opts.lease_file.is_empty() { default_lease_registry_path() } else { opts.lease_file.clone() }
+    let ppath = if policy_file.is_empty() { default_policy_path() } else { policy_file.clone() }
+    let rdir = if opts.recovery_dir.is_empty() { default_recovery_dir() } else { opts.recovery_dir.clone() }
+
+    // Prune stale dead-PID / expired leases only when applying (dry-run stays write-free!)
+    if !opts.dry_run {
+        let _ = prune_stale_worktree_leases(lpath, now, true)
+    }
+
+    let audit = run_worktree_audit(drive_filter, scope_filter, true, lpath, ppath)
+    let eff_opts = WorktreeCleanupOptions {
+        dry_run: opts.dry_run,
+        owner_approved: opts.owner_approved,
+        scope_fence: opts.scope_fence.clone(),
+        lease_file: lpath,
+        recovery_dir: rdir,
+        include_caches: opts.include_caches,
+        allow_integrated_override: opts.allow_integrated_override
+    }
+    let cleanup = execute_worktree_cleanup(audit, eff_opts, now)
+
+    let triage: Vec<AmbiguousWorktreeCase> = []
+    for w in audit.worktrees {
+        if w.git_state == "dirty" || w.git_state == "unique_commits" ||
+           w.git_state == "detached_unreferenced" || w.git_state == "valuable_artifacts" {
+            triage.push(AmbiguousWorktreeCase {
+                path: w.path.clone(),
+                repo_name: w.repo_name.clone(),
+                branch: w.branch.clone(),
+                git_state: w.git_state.clone(),
+                merge_state: w.merge_state.clone(),
+                lease_state: w.lease_state.clone(),
+                physical_bytes: w.physical_bytes,
+                unique_physical_bytes: w.unique_physical_bytes,
+                cache_bytes: w.cache_bytes,
+                inactive_hours: w.inactive_hours,
+                staged_count: w.staged_count,
+                unstaged_count: w.unstaged_count,
+                untracked_count: w.untracked_count,
+                valuable_ignored_samples: w.valuable_ignored_samples.clone(),
+                reason: w.reason.clone()
+            })
+        }
+    }
+
+    let steps: Vec<str> = []
+    if opts.dry_run {
+        steps.push("Dry-run complete: zero worktrees, branches, or caches were modified.")
+        if !audit.policy.owner_approved || audit.policy.allowed_scopes.is_empty() {
+            steps.push("To authorize recurring cleanup once, configure allowed_scopes and owner_approved via 'wb-disk worktree-policy set'.")
+        }
+    }
+    if !triage.is_empty() {
+        steps.push("${triage.len()} ambiguous/protected worktree(s) remain for owner review (or optional periodic DeepSeek read-only triage).")
+    }
+
+    WorktreeMaintenanceReport {
+        run_id: "wtmaint_$now",
+        executed_unix: now,
+        dry_run: cleanup.dry_run,
+        policy_approved: audit.policy.owner_approved,
+        auto_apply_approved: audit.policy.auto_apply_approved,
+        drives_or_scope: audit.drives_or_scope,
+        audit_summary: audit.summary,
+        cleanup_report: cleanup,
+        ambiguous_triage: triage,
+        next_steps: steps
+    }
+}
+
 /// Encodes a `WorktreeAuditReport` into TSV rows for the WinBlood Disk native Worktrees UI tab.
 pub fn encode_worktrees_tsv(rep: WorktreeAuditReport) -> str {
     let b = std.bytes.Bytes.new()
@@ -1984,9 +2219,12 @@ test "worktree classification preserves dirty, unique, detached, valuable ignore
     assert is_worktree_protected_path("C:\\Users\\WillR\\OneDrive\\repo")
     assert !is_worktree_protected_path("F:\\WinBlood-space-management")
     assert !is_worktree_protected_path("C:\\Users\\WillR\\AppData\\Local\\Temp\\wt_fix")
-    assert !worktree_path_within_scope("F:\\wt1", "F:\\")
+    assert !worktree_path_within_scope("C:\\wt1", "C:\\")
+    assert worktree_path_within_scope("F:\\wt1", "F:\\")
     assert worktree_path_within_scope("F:\\fixtures\\wt1", "F:\\fixtures")
     assert !worktree_path_within_scope("F:\\fixtures2\\wt1", "F:\\fixtures")
+    assert worktree_path_in_allowed_scopes("F:\\wt1", ["F:\\"], "")
+    assert !worktree_path_in_allowed_scopes("C:\\wt1", ["C:\\"], "")
 
     let ptr = parse_worktree_git_pointer("F:\\astra-repeat5", "gitdir: F:/HaemoRemote/.git/worktrees/astra-repeat5\n")
     let .Some(info) = ptr else { assert false; return }
@@ -2053,7 +2291,7 @@ test "worktree classification preserves dirty, unique, detached, valuable ignore
     assert rec_rel.recommended_action == "git_worktree_remove" && rec_rel.reclaimable_bytes == 50000
 }
 
-test "worktree lease registry registers, protects active leases, and releases cleanly" {
+test "worktree lease registry registers, heartbeats, protects active leases, and releases cleanly" {
     provide { std.sys.MemFs, std.sys.SystemProcess } {
         let lf = "/wt_test/leases.json"
         let r1 = register_worktree_lease(lf, LeaseRequest {
@@ -2064,12 +2302,14 @@ test "worktree lease registry registers, protects active leases, and releases cl
             ttl_sec: 3600
         }, 1000)
         assert r1 is .Ok(_)
+        let hb = heartbeat_worktree_lease(lf, "F:\\sandbox\\wt_a", "agent-1", 7200, 1200)
+        assert hb is .Ok(hl) && hl.expires_unix == 8400
         let reg1 = load_lease_registry(lf)
-        let (st1, ag1, _, _) = evaluate_worktree_lease(reg1, "F:\\sandbox\\wt_a", 1500, false)
+        let (st1, ag1, _, _) = evaluate_worktree_lease(reg1, "F:\\sandbox\\wt_a", 5000, false)
         assert st1 == "active" && ag1 == "agent-1"
 
-        // Expired after TTL
-        let (st_exp, _, _, _) = evaluate_worktree_lease(reg1, "F:\\sandbox\\wt_a", 5000, false)
+        // Expired after renewed TTL
+        let (st_exp, _, _, _) = evaluate_worktree_lease(reg1, "F:\\sandbox\\wt_a", 9000, false)
         assert st_exp == "expired"
 
         // Explicit release

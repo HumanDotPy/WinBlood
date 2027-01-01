@@ -18,6 +18,7 @@ extern service WbDiskWin {
     fn move_close(token: u64) = "wb_disk_move_close"
     fn dir_stats(path: [u8], mut out_bytes: [u64], mut out_files: [u64]) -> i32 = "wb_disk_dir_stats"
     fn dir_stats_mtime(path: [u8], mut out_bytes: [u64], mut out_files: [u64], mut out_mtime: [u64]) -> i32 = "wb_disk_dir_stats_mtime"
+    fn dir_usage_physical(path: [u8], mut out_stats: [u64]) -> i32 = "wb_disk_dir_usage_physical"
     fn is_reparse(path: [u8]) -> i32 = "wb_disk_is_reparse"
     fn remove_cache_dir(path: [u8]) -> i32 = "wb_disk_remove_cache_dir"
     fn set_cleanup_tsv(tsv: [u8], include_games: u8) -> i32 = "wb_disk_set_cleanup_tsv"
@@ -587,41 +588,144 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let action = if args.len() > 1 && !args[1].starts_with("-") { args[1].clone() } else { "show" }
             let set_approved = false
             let approved_val = false
+            let set_auto = false
+            let auto_val = false
             let set_integ = false
             let integ_val = false
             let set_unreg = false
             let unreg_val = false
             let set_hours = false
             let hours_val: u64 = 168
+            let set_cache_hours = false
+            let cache_hours_val: u64 = 24
+            let set_max_rem = false
+            let max_rem_val: u64 = 10
+            let clear_scopes = false
+            let add_scopes: Vec<str> = []
             let i: u64 = 1
             while i < args.len() {
                 let a = args[i].clone()
                 if a == "--policy-file" && i + 1 < args.len() { i += 1; policy_file = args[i].clone() }
                 else if a == "--owner-approved" { set_approved = true; approved_val = true }
                 else if a == "--revoke-approval" { set_approved = true; approved_val = false }
+                else if a == "--auto-apply" { set_auto = true; auto_val = true }
+                else if a == "--deny-auto-apply" { set_auto = true; auto_val = false }
                 else if a == "--allow-integrated" { set_integ = true; integ_val = true }
                 else if a == "--deny-integrated" { set_integ = true; integ_val = false }
                 else if a == "--allow-unregistered-inactive" { set_unreg = true; unreg_val = true }
                 else if a == "--deny-unregistered-inactive" { set_unreg = true; unreg_val = false }
                 else if a == "--inactive-hours" && i + 1 < args.len() {
                     i += 1; set_hours = true; hours_val = std.num.parse_u64(args[i]) ?? 168
-                }
+                } else if a == "--cache-inactive-hours" && i + 1 < args.len() {
+                    i += 1; set_cache_hours = true; cache_hours_val = std.num.parse_u64(args[i]) ?? 24
+                } else if a == "--max-removals" && i + 1 < args.len() {
+                    i += 1; set_max_rem = true; max_rem_val = std.num.parse_u64(args[i]) ?? 10
+                } else if a == "--clear-scopes" { clear_scopes = true }
+                else if a == "--add-scope" && i + 1 < args.len() { i += 1; add_scopes.push(args[i].clone()) }
                 i += 1
             }
             let ppath = if policy_file.is_empty() { default_policy_path() } else { policy_file }
             let pol = load_worktree_policy(ppath)
-            if action == "set" || action == "init" || set_approved || set_integ || set_unreg || set_hours {
+            let changed = action == "set" || action == "init" || set_approved || set_auto ||
+                set_integ || set_unreg || set_hours || set_cache_hours || set_max_rem ||
+                clear_scopes || !add_scopes.is_empty()
+            if changed {
                 if set_approved { pol.owner_approved = approved_val }
+                if set_auto { pol.auto_apply_approved = auto_val }
                 if set_integ { pol.allow_integrated_cleanup = integ_val }
                 if set_unreg { pol.allow_unregistered_inactive_cleanup = unreg_val }
                 if set_hours { pol.inactive_threshold_hours = hours_val }
-                if !save_worktree_policy(ppath, pol.clone()) {
+                if set_cache_hours { pol.cache_inactive_threshold_hours = cache_hours_val }
+                if set_max_rem { pol.max_removals_per_run = max_rem_val }
+                if clear_scopes { pol.allowed_scopes = [] }
+                for sc in add_scopes {
+                    if !pol.allowed_scopes.contains(sc) { pol.allowed_scopes.push(sc.clone()) }
+                }
+                if !save_worktree_policy(ppath, pol) {
                     out_ln("{\"error\":\"failed to save worktree policy\"}")
                     return 1
                 }
             }
             out_ln(std.json.encode<WorktreeRetentionPolicy>(pol))
             return 0
+        }
+        if args.len() > 1 && args[0] == "worktree-lease-heartbeat" {
+            let wt_path = args[1].clone()
+            let agent_id = ""
+            let ttl_hours: u64 = 4
+            let lease_file = ""
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--agent" && i + 1 < args.len() { i += 1; agent_id = args[i].clone() }
+                else if args[i] == "--ttl-hours" && i + 1 < args.len() { i += 1; ttl_hours = std.num.parse_u64(args[i]) ?? 4 }
+                else if args[i] == "--lease-file" && i + 1 < args.len() { i += 1; lease_file = args[i].clone() }
+                i += 1
+            }
+            let lpath = if lease_file.is_empty() { default_lease_registry_path() } else { lease_file }
+            match heartbeat_worktree_lease(lpath, wt_path, agent_id, ttl_hours * 3600, now_sec()) {
+                .Ok(lease) => { out_ln(std.json.encode<WorktreeLease>(lease)); return 0 }
+                .Err(err) => { out_ln("{\"error\":\"${sanitize_tsv_cell(err)}\"}"); return 2 }
+            }
+        }
+        if args.len() > 0 && args[0] == "worktree-lease-prune" {
+            let lease_file = ""
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--lease-file" && i + 1 < args.len() { i += 1; lease_file = args[i].clone() }
+                i += 1
+            }
+            let lpath = if lease_file.is_empty() { default_lease_registry_path() } else { lease_file }
+            let n = prune_stale_worktree_leases(lpath, now_sec(), true)
+            out_ln("{\"pruned\":$n}")
+            return 0
+        }
+        if args.len() > 0 && args[0] == "worktree-maintain" {
+            let drive = ""
+            let scope = ""
+            let scope_fence = ""
+            let policy_file = ""
+            let lease_file = ""
+            let rec_dir = ""
+            let report_out = ""
+            let dry_run = true
+            let approve = false
+            let include_caches = false
+            let allow_integ = false
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i].clone()
+                if a == "--drive" && i + 1 < args.len() { i += 1; drive = args[i].clone() }
+                else if a == "--scope" && i + 1 < args.len() { i += 1; scope = args[i].clone(); scope_fence = args[i].clone() }
+                else if a == "--fence" && i + 1 < args.len() { i += 1; scope_fence = args[i].clone() }
+                else if a == "--policy-file" && i + 1 < args.len() { i += 1; policy_file = args[i].clone() }
+                else if a == "--lease-file" && i + 1 < args.len() { i += 1; lease_file = args[i].clone() }
+                else if a == "--recovery-dir" && i + 1 < args.len() { i += 1; rec_dir = args[i].clone() }
+                else if a == "--report-out" && i + 1 < args.len() { i += 1; report_out = args[i].clone() }
+                else if a == "--apply" { dry_run = false }
+                else if a == "--dry-run" { dry_run = true }
+                else if a == "--approve-policy" { approve = true }
+                else if a == "--include-caches" { include_caches = true }
+                else if a == "--allow-integrated" { allow_integ = true }
+                i += 1
+            }
+            let copts = WorktreeCleanupOptions {
+                dry_run: dry_run,
+                owner_approved: approve,
+                scope_fence: scope_fence,
+                lease_file: lease_file,
+                recovery_dir: rec_dir,
+                include_caches: include_caches,
+                allow_integrated_override: allow_integ
+            }
+            let rep = run_worktree_maintain(drive, scope, policy_file, copts)
+            let txt = std.json.encode<WorktreeMaintenanceReport>(rep)
+            if !report_out.is_empty() {
+                let pdir = std.path.parent(report_out) ?? ""
+                if !pdir.is_empty() { let _ = try std.sys.Fs.make_dir_all(pdir) }
+                let _ = try std.sys.Fs.write_atomic(report_out, std.bytes.of_str(txt))
+            }
+            out_ln(txt)
+            return if rep.cleanup_report.failed > 0 && rep.cleanup_report.succeeded == 0 { 1 } else { 0 }
         }
         if args.len() > 1 && args[0] == "worktree-lease-register" {
             let wt_path = args[1].clone()

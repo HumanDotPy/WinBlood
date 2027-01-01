@@ -200,6 +200,122 @@ int32_t wb_disk_dir_stats(const uint8_t* path_u8, size_t plen, uint64_t* out_byt
     return 1;
 }
 
+static int is_nested_git_worktree_dir(const WCHAR* sub_dir) {
+    WCHAR git_p[1088];
+    size_t L = wcslen(sub_dir);
+    if (L + 6 >= 1087) return 0;
+    _snwprintf(git_p, 1087, (L > 0 && sub_dir[L - 1] == L'\\') ? L"%ls.git" : L"%ls\\.git", sub_dir);
+    git_p[1087] = L'\0';
+    DWORD a = GetFileAttributesW(git_p);
+    return (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+static void sum_subtree_physical(
+    const WCHAR* dir,
+    uint64_t* out_logical,
+    uint64_t* out_physical,
+    uint64_t* out_unique_physical,
+    uint64_t* out_hardlink_bytes,
+    uint64_t* out_files,
+    uint64_t* out_sparse_files,
+    uint64_t* out_mtime,
+    int depth
+) {
+    if (depth > 20) return;
+    WCHAR pat[1080];
+    size_t L = wcslen(dir);
+    if (L > 0 && dir[L - 1] == L'\\') _snwprintf(pat, 1079, L"%ls*", dir);
+    else _snwprintf(pat, 1079, L"%ls\\*", dir);
+    pat[1079] = L'\0';
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (out_mtime) {
+            uint64_t mt = filetime_to_unix(&fd.ftLastWriteTime);
+            if (mt > *out_mtime) *out_mtime = mt;
+        }
+        WCHAR sub[1080];
+        if (L + wcslen(fd.cFileName) + 2 >= 1079) continue;
+        if (L > 0 && dir[L - 1] == L'\\') _snwprintf(sub, 1079, L"%ls%ls", dir, fd.cFileName);
+        else _snwprintf(sub, 1079, L"%ls\\%ls", dir, fd.cFileName);
+        sub[1079] = L'\0';
+        if (!wb_extend(sub, 1080)) continue;
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            // Avoid double-counting nested linked worktrees inside this worktree!
+            if (is_nested_git_worktree_dir(sub)) continue;
+            sum_subtree_physical(sub, out_logical, out_physical, out_unique_physical, out_hardlink_bytes, out_files, out_sparse_files, out_mtime, depth + 1);
+        } else {
+            uint64_t logical = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            *out_logical += logical;
+            *out_files += 1;
+            uint64_t alloc = logical;
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) {
+                *out_sparse_files += 1;
+                DWORD hi = 0;
+                DWORD lo = GetCompressedFileSizeW(sub, &hi);
+                if (lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR) {
+                    alloc = ((uint64_t)hi << 32) | lo;
+                }
+            }
+            *out_physical += alloc;
+            if (alloc > 0) {
+                int shared = 0;
+                HANDLE fh = CreateFileW(sub, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    BY_HANDLE_FILE_INFORMATION fi;
+                    if (GetFileInformationByHandle(fh, &fi) && fi.nNumberOfLinks > 1) {
+                        shared = 1;
+                    }
+                    CloseHandle(fh);
+                }
+                if (shared) *out_hardlink_bytes += alloc;
+                else *out_unique_physical += alloc;
+            }
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+int32_t wb_disk_dir_usage_physical(
+    const uint8_t* path_u8, size_t plen,
+    uint64_t* out_stats, size_t slen
+) {
+    // out_stats[0]=logical, [1]=physical, [2]=unique_physical, [3]=hardlink_bytes, [4]=files, [5]=sparse_files, [6]=mtime
+    if (!path_u8 || plen == 0 || !out_stats || slen < 7) return 0;
+    char p[4096];
+    if (plen >= sizeof(p)) return 0;
+    memcpy(p, path_u8, plen); p[plen] = '\0';
+    WCHAR wp[1024];
+    if (utf8_to_wide_ext(p, wp, 1024) <= 0) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad)) return 0;
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return 0;
+    uint64_t logical = 0, physical = 0, uniq = 0, hlink = 0, files = 0, sparse = 0;
+    uint64_t mt = filetime_to_unix(&fad.ftLastWriteTime);
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        sum_subtree_physical(wp, &logical, &physical, &uniq, &hlink, &files, &sparse, &mt, 0);
+    } else {
+        logical = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        physical = logical;
+        uniq = logical;
+        files = 1;
+    }
+    out_stats[0] = logical;
+    out_stats[1] = physical;
+    out_stats[2] = uniq;
+    out_stats[3] = hlink;
+    out_stats[4] = files;
+    out_stats[5] = sparse;
+    out_stats[6] = mt;
+    return 1;
+}
+
 int32_t wb_disk_dir_stats_mtime(
     const uint8_t* path_u8, size_t plen,
     uint64_t* out_bytes, size_t blen,
@@ -1064,7 +1180,7 @@ static void draw_pill(HDC mem, RECT r, const WCHAR* label, int active, COLORREF 
     FrameRect(mem, &r, GetStockObject(DC_BRUSH));
     SelectObject(mem, g_df_s);
     SetTextColor(mem, active ? wb.accent_text : text_col);
-    DrawTextW(mem, label, -1, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    DrawTextW(mem, label, -1, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
 }
 
 static void draw_u8(HDC mem, HFONT f, COLORREF col, RECT r, const char* s, UINT fl) {
