@@ -1,0 +1,601 @@
+/// WinBlood Files — Thin Archive Adapter over Canonical `requiem_archive` +
+/// L5-02 Hardened Read-Only 7z/RAR Interop via Windows in-box bsdtar + Exact Duplicate Finder.
+/// Zero duplicate ZIP64/CRC/path-safety/bounds implementation: all ZIP64 streaming, path hardening,
+/// collision defense, junction/reparse containment, and zip-bomb guards live in `requiem_archive`.
+namespace wb_files
+
+pub const ZIP_METHOD_STORE: u16 = 0
+pub const ZIP_METHOD_DEFLATE: u16 = 8
+pub const ZIP_METHOD_ZSTD: u16 = 93
+
+const MAX_INTEROP_LIST_BYTES: u64 = 67_108_864
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct ArchiveLimits {
+    pub max_entries: u64 = 100000
+    pub max_total_bytes: u64 = 137438953472
+    pub max_single_file_bytes: u64 = 34359738368
+    pub max_expansion_ratio: u64 = 250
+    pub ratio_min_uncomp: u64 = 4194304
+    pub reject_symlinks: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveEntry {
+    pub path: str = ""
+    pub method: u16 = 0
+    pub crc32: u32 = 0
+    pub comp_size: u64 = 0
+    pub uncomp_size: u64 = 0
+    pub local_offset: u64 = 0
+    pub mtime_unix: i64 = 0
+    pub ext_attrs: u32 = 0
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub is_zip64: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveFolderRow {
+    pub name: str = ""
+    pub full_path: str = ""
+    pub is_dir: bool = false
+    pub comp_size: u64 = 0
+    pub uncomp_size: u64 = 0
+    pub method: u16 = 0
+    pub mtime_unix: i64 = 0
+    pub child_count: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArchiveBrowseView {
+    pub archive_path: str = ""
+    pub format: str = ""
+    pub current_dir: str = ""
+    pub total_entries: u64 = 0
+    pub entries: Vec<ArchiveFolderRow> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuplicateGroup {
+    pub sha256: str = ""
+    pub size_bytes: u64 = 0
+    pub wasted_bytes: u64 = 0
+    pub paths: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuplicateReport {
+    pub scanned_files: u64 = 0
+    pub group_count: u64 = 0
+    pub total_wasted_bytes: u64 = 0
+    pub groups: Vec<DuplicateGroup> = []
+}
+
+priv fn to_core_limits(lim: ArchiveLimits) -> requiem_archive.ExtractLimits {
+    requiem_archive.ExtractLimits {
+        max_entries: lim.max_entries,
+        max_total_bytes: lim.max_total_bytes,
+        max_single_file_bytes: lim.max_single_file_bytes,
+        max_expansion_ratio: lim.max_expansion_ratio,
+        ratio_check_min_uncomp: lim.ratio_min_uncomp,
+        reject_symlinks: lim.reject_symlinks,
+        reject_executables: false,
+        overwrite_existing: true,
+    }
+}
+
+priv fn entry_from_core(e: requiem_archive.ZipEntryInfo) -> ArchiveEntry {
+    ArchiveEntry {
+        path: e.path.clone(),
+        method: e.method,
+        crc32: e.crc32,
+        comp_size: e.comp_size,
+        uncomp_size: e.uncomp_size,
+        local_offset: e.local_offset,
+        mtime_unix: e.mtime_unix,
+        ext_attrs: e.ext_attrs,
+        is_dir: e.is_dir,
+        is_symlink: e.is_symlink,
+        is_zip64: e.is_zip64,
+    }
+}
+
+// ============================================================================
+// 1. Canonical Safety, Bounds & ZIP64 Adapters (100% delegated to requiem_archive)
+// ============================================================================
+
+pub fn is_windows_reserved_seg(seg: str) -> bool {
+    requiem_archive.is_windows_reserved_name(seg)
+}
+
+pub fn safe_archive_member_path(raw: str, is_dir: bool) -> Result<str, str> {
+    requiem_archive.normalize_member_path(raw, is_dir)
+}
+
+pub fn check_archive_bounds(lim: ArchiveLimits, idx: u64, total_so_far: u64, comp: u64, uncomp: u64) -> Result<(), str> {
+    requiem_archive.check_extract_bounds(to_core_limits(lim), idx, total_so_far, comp, uncomp)
+}
+
+pub fn zip64_list(archive_path: str, max_entries: u64 = 100000) -> Result<Vec<ArchiveEntry>, str> needs { std.sys.Fs } {
+    let core_es = requiem_archive.list_zip64(archive_path, max_entries)?
+    let out: Vec<ArchiveEntry> = Vec.with_capacity(core_es.len())
+    for e in core_es { out.push(entry_from_core(e)) }
+    .Ok(out)
+}
+
+/// Creates a compressed ZIP64 archive (Zstd-93, Deflate-6, or Store) from one or more files/folders
+/// via canonical `requiem_archive.create_zip64_sources` (streaming >=16 MiB, atomic publish).
+pub fn zip64_create_multi(
+    sources: [str],
+    dest_zip: str,
+    method: u16,
+    smart_store: bool
+) -> Result<(u64, u64, u64, bool), str> needs { std.sys.Fs } {
+    let opts = requiem_archive.ZipCreateOptions {
+        method,
+        smart_store,
+        deflate_level: 6,
+        follow_symlinks: false,
+        compute_sha256: false,
+        force_zip64: false,
+    }
+    let sum = requiem_archive.create_zip64_sources(sources, dest_zip, opts, |_| {}, || { false })?
+    .Ok((sum.entries_written, sum.total_uncompressed, sum.archive_bytes, sum.used_zip64))
+}
+
+/// Creates an Explorer/.NET-compatible ZIP64 archive from a directory without overwriting an
+/// existing destination file (replaces legacy C ZIP32 `wb_files_pack_zip`).
+pub fn zip_pack_no_overwrite(src_dir: str, dest_zip: str) -> Result<(u64, u64, u64), str> needs { std.sys.Fs } {
+    if requiem_archive.is_reparse_or_symlink(src_dir) {
+        return .Err("Refusing to pack symlink/reparse source directory: $src_dir")
+    }
+    let st = try { std.sys.Fs.stat(src_dir)? } catch { e => return .Err("Cannot stat source dir: $e") }
+    if st.kind != .Dir { return .Err("Source path is not a directory: $src_dir") }
+    let exists = try { std.sys.Fs.exists(dest_zip)? } catch { std.sys.IoError { .. } => false }
+    if exists { return .Err("Destination archive already exists: $dest_zip") }
+    let opts = requiem_archive.ZipCreateOptions {
+        method: ZIP_METHOD_DEFLATE,
+        smart_store: true,
+        deflate_level: 6,
+        follow_symlinks: false,
+        compute_sha256: false,
+        force_zip64: false,
+    }
+    let sum = requiem_archive.create_zip64_dir(src_dir, dest_zip, opts, |_| {}, || { false })?
+    let files_packed = if sum.entries_written >= sum.dirs_written { sum.entries_written - sum.dirs_written } else { sum.entries_written }
+    .Ok((files_packed, sum.archive_bytes, sum.elapsed_ms))
+}
+
+// ============================================================================
+// 2. Hardened Read-Only 7z / RAR / TAR Interop via Windows in-box bsdtar
+//    (L5-02 private staging + post-extract audit using requiem_archive)
+// ============================================================================
+
+priv fn run_bsdtar(move args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "C:\\Windows\\System32\\tar.exe",
+        args: move args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 600_000_000_000,
+    }
+    try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err("bsdtar failed: $e") }
+}
+
+priv fn exit_zero(st: std.sys.Exit) -> bool {
+    match st { .Code { code } => code == 0, _ => false }
+}
+
+priv fn parse_tar_tvf_line(line: str) -> (bool, bool, bool, u64, str) {
+    let kind = line.byte(0)
+    let is_dir = kind == 'd'
+    let is_link = kind == 'l' || kind == 'h'
+    let is_special = kind != '-' && !is_dir && !is_link
+    let n = line.len()
+    let col: u64 = 0
+    let i: u64 = 0
+    let sz: u64 = 0
+    while i < n && col < 8 {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+        if col == 4 && i > start {
+            sz = try { std.num.parse_u64(line[start..i].clone())? } catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0xFFFF_FFFF_FFFF_FFFF
+            }
+        }
+        col += 1
+    }
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i >= n { return (is_dir, is_link, is_special, sz, "") }
+    let rest = line[i..n].clone()
+    let path = try {
+        let pos = rest.find(" -> ")?
+        rest[0..pos].clone()
+    } catch { NotFound => rest }
+    (is_dir, is_link, is_special, sz, path)
+}
+
+pub fn list_any_archive(archive_path: str, lim: ArchiveLimits) -> Result<(str, Vec<ArchiveEntry>), str> needs { std.sys.Fs, std.sys.Process } {
+    let ext = requiem_archive.path_ext_lower(archive_path)
+    if ext == ".zip" {
+        let es = zip64_list(archive_path, lim.max_entries)?
+        return .Ok(("zip64", es))
+    }
+    if ext != ".7z" && ext != ".rar" && ext != ".tar" && ext != ".gz" && ext != ".xz" && ext != ".zst" {
+        return .Err("Unsupported archive format: $ext")
+    }
+    let arch_st = try { std.sys.Fs.stat(archive_path)? } catch { e => return .Err("Cannot stat archive: $e") }
+    if arch_st.kind != .File { return .Err("Archive is not a regular file: $archive_path") }
+    let archive_size = arch_st.len
+    let core_lim = to_core_limits(lim)
+
+    let out = run_bsdtar(["-tvf", archive_path.clone()])?
+    if !exit_zero(out.status) { return .Err("bsdtar list failed: ${out.stderr.trim()}") }
+    if out.stdout.len() > MAX_INTEROP_LIST_BYTES {
+        return .Err("Archive listing exceeded 64 MiB safety bound")
+    }
+    let list: Vec<ArchiveEntry> = []
+    let clean_paths: Vec<str> = []
+    let is_dirs: Vec<bool> = []
+    let total_uncomp: u64 = 0
+    for ln in out.stdout.lines() {
+        let tr = ln.trim()
+        if tr.is_empty() { continue }
+        let (is_dir, is_link, is_special, sz, path) = parse_tar_tvf_line(tr)
+        if is_special { return .Err("Blocked special entry in archive: $tr") }
+        if is_link && lim.reject_symlinks { return .Err("Blocked symlink/hardlink in archive: $tr") }
+        if path.is_empty() { continue }
+        let norm = requiem_archive.normalize_member_path(path, is_dir)?
+        if !is_dir {
+            requiem_archive.check_extract_bounds(core_lim, list.len(), total_uncomp, archive_size, sz)?
+            total_uncomp += sz
+        } else if list.len() + 1 > lim.max_entries {
+            return .Err("Archive exceeds max_entries (${lim.max_entries})")
+        }
+        clean_paths.push(norm.clone())
+        is_dirs.push(is_dir)
+        list.push(ArchiveEntry { path: norm, uncomp_size: sz, comp_size: archive_size, is_dir, is_symlink: is_link })
+    }
+    if core_lim.max_expansion_ratio > 0 && total_uncomp >= core_lim.ratio_check_min_uncomp {
+        let denom = if archive_size == 0 { 1 } else { archive_size }
+        if total_uncomp / denom > core_lim.max_expansion_ratio {
+            return .Err("Potential zip bomb blocked: expansion ratio ${total_uncomp / denom}x exceeds ${core_lim.max_expansion_ratio}x")
+        }
+    }
+    requiem_archive.validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+    .Ok((ext[1..ext.len()].clone(), list))
+}
+
+/// Browses any `.zip`/ZIP64/`.7z`/`.rar`/`.tar` archive as a virtual folder hierarchy!
+pub fn browse_any_archive(archive_path: str, subdir: str) -> Result<ArchiveBrowseView, str> needs { std.sys.Fs, std.sys.Process } {
+    let ext = requiem_archive.path_ext_lower(archive_path)
+    if ext == ".zip" {
+        let v = requiem_archive.browse_zip64_folder(archive_path, subdir)?
+        let rows: Vec<ArchiveFolderRow> = Vec.with_capacity(v.entries.len())
+        for r in v.entries {
+            rows.push(ArchiveFolderRow {
+                name: r.name.clone(),
+                full_path: r.full_path.clone(),
+                is_dir: r.is_dir,
+                comp_size: r.comp_size,
+                uncomp_size: r.uncomp_size,
+                method: r.method,
+                mtime_unix: r.mtime_unix,
+                child_count: r.child_count,
+            })
+        }
+        return .Ok(ArchiveBrowseView {
+            archive_path: v.archive_path,
+            format: "zip64",
+            current_dir: v.current_dir,
+            total_entries: v.total_entries,
+            entries: rows,
+        })
+    }
+
+    let (fmt, all) = list_any_archive(archive_path, ArchiveLimits {})?
+    let ns = subdir.replace("\\", "/").trim().clone()
+    let prefix = if ns.is_empty() || ns == "/" { "" } else if ns.ends_with("/") { ns.clone() } else { "$ns/" }
+
+    let fidx = Map.new<str, u64>()
+    let rows: Vec<ArchiveFolderRow> = []
+    for e in all {
+        let p = e.path.replace("\\", "/")
+        if !prefix.is_empty() && !p.starts_with(prefix) { continue }
+        let rem = if prefix.is_empty() { p.clone() } else { p[prefix.len()..p.len()].clone() }
+        if rem.is_empty() { continue }
+        let sp: i64 = -1
+        for i in 0..rem.len() { if rem.byte(i) == '/' { sp = i.to_i64(); break } }
+        if sp >= 0 {
+            let su = sp.to_u64()
+            let child = rem[0..su].clone()
+            if child.is_empty() { continue }
+            let nested = su + 1 < rem.len()
+            match fidx.lookup(child) {
+                .Some(idx) => {
+                    if nested && !e.is_dir {
+                        rows[idx].uncomp_size += e.uncomp_size
+                        rows[idx].child_count += 1
+                    }
+                }
+                .None => {
+                    let idx = rows.len()
+                    fidx.insert(child.clone(), idx)
+                    rows.push(ArchiveFolderRow {
+                        name: child.clone(),
+                        full_path: "$prefix$child/",
+                        is_dir: true,
+                        comp_size: 0,
+                        uncomp_size: if nested && !e.is_dir { e.uncomp_size } else { 0 },
+                        method: 0,
+                        mtime_unix: e.mtime_unix,
+                        child_count: if nested && !e.is_dir { 1 } else { 0 },
+                    })
+                }
+            }
+        } else if !e.is_dir {
+            rows.push(ArchiveFolderRow {
+                name: rem,
+                full_path: p,
+                is_dir: false,
+                comp_size: e.comp_size,
+                uncomp_size: e.uncomp_size,
+                method: e.method,
+                mtime_unix: e.mtime_unix,
+                child_count: 0,
+            })
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.is_dir != b.is_dir { if a.is_dir { .Less } else { .Greater } }
+        else {
+            let la = requiem_archive.ascii_lower(a.name)
+            let lb = requiem_archive.ascii_lower(b.name)
+            if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+        }
+    }
+    .Ok(ArchiveBrowseView {
+        archive_path: archive_path.clone(),
+        format: fmt,
+        current_dir: prefix,
+        total_entries: all.len(),
+        entries: rows,
+    })
+}
+
+priv struct StagedInteropItem {
+    rel: str
+    full: str
+    size: u64
+    is_dir: bool
+}
+
+priv fn audit_staged_interop_rec(
+    cur_dir: str,
+    rel_prefix: str,
+    archive_size: u64,
+    lim: requiem_archive.ExtractLimits,
+    depth: u64,
+    mut items: Vec<StagedInteropItem>,
+    mut total_bytes: u64
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > 64 { return .Err("Staged archive exceeded 64-level nesting depth limit") }
+    let entries = try { std.sys.Fs.list(cur_dir)? } catch { e => return .Err("Failed listing staged dir: $e") }
+    for de in entries {
+        if de.name == "." || de.name == ".." { continue }
+        let rel = if rel_prefix.is_empty() { de.name.clone() } else { "$rel_prefix/${de.name}" }
+        let full = requiem_archive.join_win_path(cur_dir, de.name)
+        if requiem_archive.is_reparse_or_symlink(full) {
+            return .Err("Post-extract audit blocked symlink/reparse point: $rel")
+        }
+        let st = try { std.sys.Fs.stat(full)? } catch { e => return .Err("Post-extract stat failed on $rel: $e") }
+        if st.kind == .Symlink || st.kind == .Other {
+            return .Err("Post-extract audit blocked non-regular entry: $rel")
+        }
+        let is_d = st.kind == .Dir
+        let norm = requiem_archive.normalize_member_path(rel, is_d)?
+        if !is_d {
+            requiem_archive.check_extract_bounds(lim, items.len(), total_bytes, archive_size, st.len)?
+            total_bytes += st.len
+        } else if items.len() + 1 > lim.max_entries {
+            return .Err("Post-extract audit exceeded max_entries")
+        }
+        items.push(StagedInteropItem { rel: norm, full: full.clone(), size: st.len, is_dir: is_d })
+        if is_d {
+            audit_staged_interop_rec(full, rel, archive_size, lim, depth + 1, mut items, mut total_bytes)?
+        }
+    }
+    .Ok(())
+}
+
+/// Extracts a full archive or single selected member with full L5-02 containment, streaming
+/// ZIP64 support via `requiem_archive`, and private-staging audit for 7z/RAR/tar.
+pub fn extract_any_archive(
+    archive_path: str,
+    dest_dir: str,
+    member_filter: str,
+    lim: ArchiveLimits
+) -> Result<(u64, u64), str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let ext = requiem_archive.path_ext_lower(archive_path)
+    let core_lim = to_core_limits(lim)
+
+    if ext == ".zip" {
+        if !member_filter.is_empty() {
+            let want = requiem_archive.normalize_member_path(member_filter, false)?
+            let dest_root_real = requiem_archive.ensure_safe_dest_root(dest_dir)?
+            let target = requiem_archive.ensure_safe_extract_path(dest_root_real, dest_dir, want, false, core_lim.overwrite_existing)?
+            let written = requiem_archive.extract_single_zip64(archive_path, want, target, core_lim)?
+            return .Ok((1, written))
+        }
+        let cfg = requiem_archive.ParallelConfig {}
+        let ctrl = requiem_archive.HybridControl.new()
+        let sum = requiem_archive.extract_zip64_hybrid(archive_path, dest_dir, core_lim, cfg, ctrl)?
+        return .Ok((sum.files_extracted, sum.bytes_written))
+    }
+
+    // 7z / RAR / TAR via bsdtar -> private staging -> pure-Blood L5-02 audit -> publish
+    let (_, _) = list_any_archive(archive_path, lim)?
+    let arch_st = try { std.sys.Fs.stat(archive_path)? } catch { e => return .Err("Cannot stat archive: $e") }
+    let archive_size = arch_st.len
+    let dest_root_real = requiem_archive.ensure_safe_dest_root(dest_dir)?
+    let want_member = if member_filter.is_empty() { "" } else { requiem_archive.normalize_member_path(member_filter, false)? }
+
+    let (pid, seed) = std.sys.Fs.temp_seed("wb_interop")
+    let stage_dir = requiem_archive.join_win_path(dest_dir, ".wb-interop-stage-${pid}-${seed}-${std.perf.now_ns()}")
+    try { std.sys.Fs.create_dir_mode(stage_dir, 0o700)? } catch { e => return .Err("Cannot create private stage dir: $e") }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let args: Vec<str> = if want_member.is_empty() {
+        ["-xf", archive_path.clone(), "-C", stage_dir.clone()]
+    } else {
+        ["-xf", archive_path.clone(), "-C", stage_dir.clone(), want_member.clone()]
+    }
+    let out = run_bsdtar(move args)?
+    if !exit_zero(out.status) { return .Err("bsdtar extract failed: ${out.stderr.trim()}") }
+
+    let staged: Vec<StagedInteropItem> = []
+    let actual_total: u64 = 0
+    audit_staged_interop_rec(stage_dir, "", archive_size, core_lim, 0, mut staged, mut actual_total)?
+    if core_lim.max_expansion_ratio > 0 && actual_total >= core_lim.ratio_check_min_uncomp {
+        let denom = if archive_size == 0 { 1 } else { archive_size }
+        if actual_total / denom > core_lim.max_expansion_ratio {
+            return .Err("Post-extract audit blocked expansion bomb: ${actual_total / denom}x > ${core_lim.max_expansion_ratio}x")
+        }
+    }
+    let clean_paths: Vec<str> = Vec.with_capacity(staged.len())
+    let is_dirs: Vec<bool> = Vec.with_capacity(staged.len())
+    for it in staged { clean_paths.push(it.rel.clone()); is_dirs.push(it.is_dir) }
+    requiem_archive.validate_entry_collisions(clean_paths.view_of(), is_dirs.view_of())?
+
+    let targets: Vec<str> = Vec.with_capacity(staged.len())
+    for it in staged {
+        let t = requiem_archive.ensure_safe_extract_path(dest_root_real, dest_dir, it.rel, it.is_dir, core_lim.overwrite_existing)?
+        targets.push(t)
+    }
+    let files_ok: u64 = 0
+    let bytes_ok: u64 = 0
+    for i in 0..staged.len() {
+        let it = staged[i]
+        if it.is_dir { continue }
+        let target = targets[i]
+        if requiem_archive.is_reparse_or_symlink(target) {
+            return .Err("Blocked destination symlink/junction during publish: $target")
+        }
+        let _ = try std.sys.Fs.remove(target)
+        try { std.sys.Fs.rename(it.full, target)? } catch { e => return .Err("Publish failed for ${it.rel}: $e") }
+        files_ok += 1
+        bytes_ok += it.size
+    }
+    .Ok((files_ok, bytes_ok))
+}
+
+/// Extracts a single archive member to a temp preview file (ZIP via `requiem_archive` directly,
+/// 7z/RAR via private-staging audit). Enforces 64 MiB preview ceiling and L5-02 safety.
+pub fn preview_archive_member(archive_path: str, member_path: str, out_file: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    let want = requiem_archive.normalize_member_path(member_path, false)?
+    let pv_lim = requiem_archive.ExtractLimits {
+        max_single_file_bytes: 67_108_864,
+        max_total_bytes: 67_108_864,
+        overwrite_existing: true,
+    }
+    let ext = requiem_archive.path_ext_lower(archive_path)
+    if ext == ".zip" {
+        return requiem_archive.extract_single_zip64(archive_path, want, out_file, pv_lim)
+    }
+    requiem_archive.ensure_safe_dest_file(out_file, true)?
+    let par = requiem_archive.parent_dir(out_file)
+    let stage_parent = if par.is_empty() { "." } else { par }
+    let (_, _) = list_any_archive(archive_path, ArchiveLimits { max_single_file_bytes: 67_108_864 })?
+    let arch_st = try { std.sys.Fs.stat(archive_path)? } catch { e => return .Err("Cannot stat archive: $e") }
+    let (pid, seed) = std.sys.Fs.temp_seed("wb_pv")
+    let stage_dir = requiem_archive.join_win_path(stage_parent, ".wb-pv-stage-${pid}-${seed}-${std.perf.now_ns()}")
+    try { std.sys.Fs.create_dir_mode(stage_dir, 0o700)? } catch { e => return .Err("Cannot create preview stage: $e") }
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let out = run_bsdtar(["-xf", archive_path.clone(), "-C", stage_dir.clone(), want.clone()])?
+    if !exit_zero(out.status) { return .Err("bsdtar preview extract failed: ${out.stderr.trim()}") }
+
+    let staged: Vec<StagedInteropItem> = []
+    let actual_total: u64 = 0
+    audit_staged_interop_rec(stage_dir, "", arch_st.len, pv_lim, 0, mut staged, mut actual_total)?
+    for it in staged {
+        if !it.is_dir && it.rel == want {
+            let _ = try std.sys.Fs.remove(out_file)
+            try { std.sys.Fs.rename(it.full, out_file)? } catch { e => return .Err("Preview publish failed: $e") }
+            return .Ok(it.size)
+        }
+    }
+    .Err("Preview member not found after extraction: $want")
+}
+
+// ============================================================================
+// 3. Fast Pure-Blood Exact Duplicate Finder (Size-Bucket -> Streaming SHA-256)
+// ============================================================================
+
+priv fn collect_files_for_dups(dir: str, recursive: bool, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 24 || out.len() >= 100000 { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let full = requiem_archive.join_win_path(dir, e.name)
+        let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind == .Symlink { continue }
+        if st.kind == .Dir {
+            if recursive { collect_files_for_dups(full, true, depth + 1, mut out) }
+        } else if st.kind == .File && st.len > 0 {
+            out.push(full)
+        }
+    }
+}
+
+pub fn find_duplicates_in_dir(dir: str, recursive: bool) -> Result<DuplicateReport, str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_files_for_dups(dir, recursive, 0, mut files)
+    let scanned = files.len()
+    let by_size = Map.new<u64, Vec<str>>()
+    for full in files {
+        let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+        let list = by_size.lookup(st.len) ?? []
+        list.push(full.clone())
+        by_size.insert(st.len, move list)
+    }
+
+    let groups: Vec<DuplicateGroup> = []
+    let total_wasted: u64 = 0
+    for sz in by_size.keys_view() {
+        let paths = by_size.lookup(sz) ?? []
+        if paths.len() < 2 { continue }
+        let by_hash = Map.new<str, Vec<str>>()
+        for p in paths {
+            match wb_core.sha256_file_hex(p) {
+                .Ok(h) => {
+                    let hp = by_hash.lookup(h) ?? []
+                    hp.push(p.clone())
+                    by_hash.insert(h, move hp)
+                }
+                .Err(_) => {}
+            }
+        }
+        for h in by_hash.keys_view() {
+            let hp = by_hash.lookup(h) ?? []
+            if hp.len() >= 2 {
+                let wasted = sz * (hp.len() - 1)
+                total_wasted += wasted
+                groups.push(DuplicateGroup { sha256: h.clone(), size_bytes: sz, wasted_bytes: wasted, paths: hp })
+            }
+        }
+    }
+    groups.sort_by { a, b =>
+        if a.wasted_bytes > b.wasted_bytes { .Less } else if a.wasted_bytes < b.wasted_bytes { .Greater } else { .Equal }
+    }
+    .Ok(DuplicateReport {
+        scanned_files: scanned,
+        group_count: groups.len(),
+        total_wasted_bytes: total_wasted,
+        groups,
+    })
+}

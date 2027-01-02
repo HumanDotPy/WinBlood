@@ -67,7 +67,9 @@ static ULONG STDMETHODCALLTYPE fm_addref(IDropTarget *self) {
 static ULONG STDMETHODCALLTYPE fm_release(IDropTarget *self) {
     return InterlockedDecrement(&((FmTarget*)self)->refs);
 }
+static int g_drop_tab_idx = -1;
 static void fm_detach_drop(FmTarget *t,int leave) {
+    if(g_drop_tab_idx>=0) { g_drop_tab_idx=-1; if(IsWindow(g_fm_hwnd)) InvalidateRect(g_fm_hwnd,NULL,FALSE); }
     if(t->delegate) {
         if(leave) t->delegate->lpVtbl->DragLeave(t->delegate);
         t->delegate->lpVtbl->Release(t->delegate);
@@ -83,7 +85,17 @@ static HRESULT STDMETHODCALLTYPE fm_leave(IDropTarget *self) {
 }
 static int fm_destination(POINTL at,WCHAR *path,int cap) {
     POINT p={at.x,at.y};
-    if(!ScreenToClient(g_fm_hwnd,&p)||!PtInRect(&g_rc_list_area,p)||address_mode) return 0;
+    if(!ScreenToClient(g_fm_hwnd,&p)||address_mode) return 0;
+    // Cross-tab drag & drop: allow dropping onto any other real-folder tab header!
+    for(int ti=0;ti<g_tab_hit_cnt;ti++) {
+        int id=g_tab_hits[ti].id;
+        if(id>=0&&id<g_tab_cnt&&id!=g_tab_cur&&!g_tabs[id].is_archive&&PtInRect(&g_tab_hits[ti].rc,p)) {
+            if(g_drop_tab_idx!=id) { g_drop_tab_idx=id; InvalidateRect(g_fm_hwnd,NULL,FALSE); }
+            return utf8_to_wide_ext(g_tabs[id].path,path,cap)>0;
+        }
+    }
+    if(g_drop_tab_idx>=0) { g_drop_tab_idx=-1; InvalidateRect(g_fm_hwnd,NULL,FALSE); }
+    if(g_tabs[g_tab_cur].is_archive||!PtInRect(&g_rc_list_area,p)) return 0;
     int n=utf8_to_wide_ext(g_tabs[g_tab_cur].path,path,cap);
     if(!n) return 0;
     int i=(p.y-g_rc_list_area.top+g_tabs[g_tab_cur].scroll_y)/fsc(31);

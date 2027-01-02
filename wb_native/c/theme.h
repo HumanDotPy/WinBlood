@@ -2,8 +2,19 @@
 #include <stdint.h>
 #include <windows.h>
 typedef struct {
-    COLORREF bg,surface,panel,border,text,muted,accent,on_accent,selection,ok,warn,error;
-    int dark,radius,height,centered,bottom,opacity,hide,glass,system_accent;
+    // Core/base roles. `border` aliases border_subtle for legacy painters.
+    COLORREF bg,surface,panel,raised,border_subtle,border,border_control,text,muted,text_disabled;
+    // Accent roles: raw fill for primary controls, contrast-safe ink for text/icons,
+    // restrained gloss endpoints and explicit pressed overlay.
+    COLORREF accent,accent_text,accent_hi,accent_lo,accent_pressed,on_accent;
+    COLORREF selection,selection_hi,selection_rail,focus_ring;
+    // Material endpoints and status pairs from explicit R&D roles (legacy derives).
+    COLORREF surface_top,surface_bottom,panel_top,panel_bottom;
+    COLORREF ok,warn,error,ok_bg,warn_bg,error_bg;
+    int dark,radius,radius_panel,radius_window,height,centered,bottom,opacity,hide,glass,system_accent;
+    int role_mode;              // 1 = explicit round-2 role palette, 0 = legacy derived palette
+    int accent_mode;            // explicit path: 0 preset roles, 1 custom raw accent, 2 Windows accent
+    COLORREF accent_raw;        // raw custom accent (accent_mode == 1)
 } WBPalette;
 extern WBPalette wb;
 int wb_refresh_colors(void);
@@ -12,6 +23,49 @@ static inline void wb_replace_brush(HBRUSH *brush,COLORREF color) {
     if(!next) return;
     if(*brush) DeleteObject(*brush);
     *brush=next;
+}
+
+static inline COLORREF wb_mix_color(COLORREF a,COLORREF b,int weight) {
+    if(weight<0) weight=0;
+    if(weight>16) weight=16;
+    return RGB((GetRValue(a)*(16-weight)+GetRValue(b)*weight)/16,
+               (GetGValue(a)*(16-weight)+GetGValue(b)*weight)/16,
+               (GetBValue(a)*(16-weight)+GetBValue(b)*weight)/16);
+}
+
+// Subtle two-endpoint fill used by the shared shell material. Keeps all GDI
+// painting in one clipped pass and never allocates per-pixel resources.
+static inline void wb_fill_vertical(HDC dc,const RECT *rc,int radius,COLORREF top,COLORREF bottom) {
+    if(!dc||!rc||rc->right<=rc->left||rc->bottom<=rc->top) return;
+    int h=rc->bottom-rc->top;
+    int bands=h<36?h:36;
+    if(bands<1) bands=1;
+    int saved=SaveDC(dc);
+    if(radius>0) {
+        HRGN clip=CreateRoundRectRgn(rc->left,rc->top,rc->right+1,rc->bottom+1,radius,radius);
+        if(clip){ExtSelectClipRgn(dc,clip,RGN_AND);DeleteObject(clip);}
+    } else {
+        IntersectClipRect(dc,rc->left,rc->top,rc->right,rc->bottom);
+    }
+    for(int i=0;i<bands;i++){
+        int y0=rc->top+MulDiv(h,i,bands);
+        int y1=rc->top+MulDiv(h,i+1,bands);
+        RECT band={rc->left,y0,rc->right,y1<rc->bottom?y1+1:rc->bottom};
+        COLORREF col=wb_mix_color(top,bottom,bands>1?(i*16)/(bands-1):0);
+        HBRUSH br=CreateSolidBrush(col);
+        if(br){FillRect(dc,&band,br);DeleteObject(br);}
+    }
+    if(saved) RestoreDC(dc,saved);
+}
+
+// Restrained top-to-bottom material for primary controls and active states.
+static inline void wb_gloss_box(HDC dc,const RECT *rc,int radius,COLORREF top,COLORREF bottom,COLORREF border) {
+    if(!dc||!rc||rc->right<=rc->left||rc->bottom<=rc->top) return;
+    wb_fill_vertical(dc,rc,radius,top,bottom);
+    HPEN pen=CreatePen(PS_SOLID,1,border);
+    HGDIOBJ op=SelectObject(dc,pen),ob=SelectObject(dc,GetStockObject(NULL_BRUSH));
+    RoundRect(dc,rc->left,rc->top,rc->right,rc->bottom,radius,radius);
+    SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(pen);
 }
 
 static inline void wb_settings_notice(void) {
@@ -25,6 +79,12 @@ static inline int wb_layout_dpi(int w,int b,int dpi,int minw,int minh) {
     if(dpi>fit) dpi=fit;
     if(dpi<48) dpi=48;
     return dpi;
+}
+// WM_DPICHANGED arrives before the window has moved. Fit to the destination.
+static inline int wb_move_dpi(const RECT *target,int dpi,int minw,int minh) {
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(MonitorFromRect(target,MONITOR_DEFAULTTONEAREST),&mi)) return dpi;
+    return wb_layout_dpi(mi.rcWork.right-mi.rcWork.left,mi.rcWork.bottom-mi.rcWork.top,dpi,minw,minh);
 }
 static inline int wb_fit_dpi(HWND h,int dpi,int minw,int minh,int height) {
     MONITORINFO mi={sizeof(mi)};

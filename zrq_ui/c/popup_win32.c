@@ -471,7 +471,7 @@ static void populate_empty_landing(void) {
             }
         } else {
             static const char* kQuick[] = {
-                "Requiem Task Manager",
+                "Task Manager",
                 "Recycle Bin",
                 "Downloads",
                 "This PC",
@@ -955,10 +955,28 @@ static void recreate_fonts_and_layout(void) {
     if (g_edit && g_hwnd) {
         RECT rc; GetClientRect(g_hwnd, &rc);
         int W = rc.right - rc.left;
+        int ew = W - sc(310);
+        if (ew < sc(120)) ew = sc(120);
         SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_font_input, TRUE);
-        MoveWindow(g_edit, sc(48), sc(21), W - sc(310), sc(26), TRUE);
+        MoveWindow(g_edit, sc(48), sc(21), ew, sc(26), TRUE);
         ShowWindow(g_edit, g_settings_open ? SW_HIDE : SW_SHOW);
     }
+}
+
+static int query_monitor_dpi(HMONITOR hmon) {
+    typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn fn = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        if (shcore) fn = (GetDpiForMonitorFn)GetProcAddress(shcore, "GetDpiForMonitor");
+    }
+    UINT dx = 0, dy = 0;
+    if (fn && hmon && SUCCEEDED(fn(hmon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 96) {
+        return (int)dx;
+    }
+    return g_dpi >= 96 ? g_dpi : 96;
 }
 
 static void resize_for_preview_state(void) {
@@ -966,14 +984,22 @@ static void resize_for_preview_state(void) {
     POINT pt; GetCursorPos(&pt);
     HMONITOR hmon = IsWindowVisible(g_hwnd)?MonitorFromWindow(g_hwnd,MONITOR_DEFAULTTONEAREST):MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi; mi.cbSize = sizeof(mi); GetMonitorInfoW(hmon, &mi);
-    int w = sc(g_settings.show_preview ? 1120 : 820);
-    int h = sc(600);
     int mon_w = mi.rcWork.right - mi.rcWork.left;
     int mon_h = mi.rcWork.bottom - mi.rcWork.top;
+    int raw_dpi = query_monitor_dpi(hmon);
+    int fit_dpi = wb_layout_dpi(mon_w, mon_h, raw_dpi, g_settings.show_preview ? 960 : 720, 520);
+    if (fit_dpi != g_dpi) {
+        g_dpi = fit_dpi;
+        req_icon_cache_clear();
+    }
+    int w = sc(g_settings.show_preview ? 1120 : 820);
+    int h = sc(600);
     if (w > mon_w - sc(40)) w = mon_w - sc(40);
     if (h > mon_h - sc(40)) h = mon_h - sc(40);
     int x = mi.rcWork.left + (mon_w - w) / 2;
     int y = mi.rcWork.top + (mon_h - h) / 4;
+    if (x < mi.rcWork.left + 8) x = mi.rcWork.left + 8;
+    if (y < mi.rcWork.top + 8) y = mi.rcWork.top + 8;
     SetWindowPos(g_hwnd, HWND_TOPMOST, x, y, w, h, g_visible ? SWP_SHOWWINDOW : SWP_NOACTIVATE);
     recreate_fonts_and_layout();
 }
@@ -1399,6 +1425,14 @@ static void draw_round_box(HDC mem, RECT r, int rad, COLORREF fill, COLORREF bor
     DeleteObject(br); DeleteObject(pen);
 }
 
+static void draw_round_box_fill(HDC mem, RECT r, int rad, COLORREF top, COLORREF bottom, COLORREF border) {
+    wb_fill_vertical(mem,&r,rad,top,bottom);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ op = SelectObject(mem, pen), ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    RoundRect(mem, r.left, r.top, r.right, r.bottom, rad, rad);
+    SelectObject(mem, op); SelectObject(mem, ob); DeleteObject(pen);
+}
+
 static void draw_magnifier(HDC mem, int cx, int cy, int r, COLORREF col) {
     HPEN pen = CreatePen(PS_SOLID, sc(2) > 1 ? sc(2) : 2, col);
     HGDIOBJ op = SelectObject(mem, pen);
@@ -1433,9 +1467,8 @@ static void draw_gear_glyph(HDC mem, int cx, int cy, COLORREF col) {
 }
 
 static void draw_toggle_pill(HDC mem, RECT r, int on) {
-    COLORREF bg = on ? wb.accent : wb.border;
-    COLORREF bd = on ? wb.accent : wb.border;
-    draw_round_box(mem, r, sc(12), bg, bd);
+    if (on) wb_gloss_box(mem, &r, sc(12), wb.accent_hi, wb.accent_lo, wb.accent);
+    else draw_round_box(mem, r, sc(12), wb.panel, wb.border_control);
     int h = r.bottom - r.top;
     int knob = h - sc(6);
     int kx = on ? (r.right - knob - sc(3)) : (r.left + sc(3));
@@ -1455,16 +1488,16 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     RECT hdr = { sc(24), sc(18), W - sc(130), sc(48) };
     SelectObject(mem, g_font_hdr);
     SetTextColor(mem, wb.text);
-    DrawTextW(mem, L"Requiem Search Settings", -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, L"Search Settings", -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     RECT sub = { sc(24), sc(44), W - sc(130), sc(64) };
     SelectObject(mem, g_font_sub);
     SetTextColor(mem, wb.muted);
-    DrawTextW(mem, L"Local-only configuration · No cloud sync · No telemetry · Saved to %LOCALAPPDATA%\\ZeroRequiem\\search-settings.json",
+    DrawTextW(mem, L"Local-only configuration · No cloud sync · No telemetry · Saved locally for this account",
         -1, &sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     RECT close_rc = { W - sc(114), sc(20), W - sc(24), sc(48) };
-    draw_round_box(mem, close_rc, sc(6), wb.border, wb.border);
+    draw_round_box(mem, close_rc, sc(6), wb.panel, wb.border_control);
     SelectObject(mem, g_font_badge);
     SetTextColor(mem, wb.text);
     DrawTextW(mem, L"Done (Esc)", -1, &close_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1482,7 +1515,7 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     int row_h = sc(54);
     for (size_t i = 0; i < sizeof(kRows)/sizeof(*kRows); ++i) {
         RECT card = { sc(24), y, W - sc(24), y + row_h - sc(6) };
-        draw_round_box(mem, card, sc(8), wb.panel, wb.border);
+        draw_round_box_fill(mem, card, sc(8), wb.panel_top, wb.panel_bottom, wb.border_subtle);
 
         RECT tr = { card.left + sc(16), card.top + sc(6), card.right - sc(140), card.top + sc(26) };
         SelectObject(mem, g_font_title);
@@ -1512,7 +1545,7 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     int bw1 = sc(160), bw2 = sc(160), bw3 = sc(125), bh = sc(34);
 
     RECT b1 = { bx, y, bx + bw1, y + bh };
-    draw_round_box(mem, b1, sc(6), wb.border, wb.panel);
+    draw_round_box(mem, b1, sc(6), wb.raised, wb.border_control);
     char clbl[64]; snprintf(clbl, sizeof(clbl), "Clear history (%d)", g_recent_count);
     WCHAR wclbl[64]; MultiByteToWideChar(CP_UTF8, 0, clbl, -1, wclbl, 63);
     SelectObject(mem, g_font_badge); SetTextColor(mem, wb.text);
@@ -1521,26 +1554,26 @@ static void paint_settings_panel(HDC mem, int W, int H) {
     bx += bw1 + sc(12);
 
     RECT b2 = { bx, y, bx + bw2, y + bh };
-    draw_round_box(mem, b2, sc(6), wb.panel, wb.border);
-    SetTextColor(mem, wb.accent);
+    draw_round_box(mem, b2, sc(6), wb.panel, wb.border_control);
+    SetTextColor(mem, wb.accent_text);
     DrawTextW(mem, L"Windows Search", -1, &b2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     g_set_hits[g_set_hit_count++] = (HitBox){ b2, SET_HIT_WIN_SET };
     bx += bw2 + sc(12);
 
     RECT b3 = { bx, y, bx + bw3, y + bh };
-    draw_round_box(mem, b3, sc(6), wb.panel, wb.border);
+    draw_round_box(mem, b3, sc(6), wb.panel, wb.border_control);
     DrawTextW(mem, L"Task Manager", -1, &b3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     g_set_hits[g_set_hit_count++] = (HitBox){ b3, SET_HIT_TASKMGR };
 
     RECT theme={bx+bw3+sc(12),y,W-sc(24),y+bh};
-    draw_round_box(mem,theme,sc(6),wb.panel,wb.border);
+    draw_round_box(mem,theme,sc(6),wb.panel,wb.border_control);
     DrawTextW(mem,L"Personalization",-1,&theme,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     g_set_hits[g_set_hit_count++]=(HitBox){theme,SET_HIT_THEME};
 
     // Index & Hotkey diagnostics card
     y += bh + sc(14);
     RECT diag = { sc(24), y, W - sc(24), H - sc(20) };
-    draw_round_box(mem, diag, sc(8), wb.bg, wb.border);
+    draw_round_box(mem, diag, sc(8), wb.bg, wb.border_subtle);
     char dtxt[512];
     snprintf(dtxt, sizeof(dtxt),
         "Index Service (ZrqFindSvc):  %s   |   Indexed entries: %llu   |   Live USN updates: +%llu   |   Catalog: %d apps/settings/tools\n"
@@ -1579,29 +1612,29 @@ static void paint_window(HWND hwnd) {
     SetRectEmpty(&preview_open); SetRectEmpty(&preview_actions);
     // 1. Top search bar frame
     RECT inp_box = { sc(16), sc(14), W - sc(16), sc(54) };
-    draw_round_box(mem, inp_box, sc(10), wb.panel, wb.border);
+    draw_round_box_fill(mem, inp_box, sc(10), wb.panel_top, wb.panel_bottom, wb.border_control);
     RECT underline={sc(21),sc(52),W-sc(21),sc(54)};
-    SetDCBrushColor(mem,GetFocus()==g_edit?wb.accent:wb.border);
+    SetDCBrushColor(mem,GetFocus()==g_edit?wb.focus_ring:wb.border_subtle);
     FillRect(mem,&underline,GetStockObject(DC_BRUSH));
-    draw_magnifier(mem, sc(32), sc(33), sc(6), wb.accent);
+    draw_magnifier(mem, sc(32), sc(33), sc(6), wb.accent_text);
 
     // Right-side header controls: [Sort] [Preview] [Gear]
     g_btn_gear_rc = (RECT){ W - sc(54), sc(19), W - sc(22), sc(49) };
-    draw_round_box(mem, g_btn_gear_rc, sc(6), wb.panel, wb.border);
+    draw_round_box(mem, g_btn_gear_rc, sc(6), wb.panel, wb.border_control);
     draw_gear_glyph(mem, (g_btn_gear_rc.left + g_btn_gear_rc.right) / 2, (g_btn_gear_rc.top + g_btn_gear_rc.bottom) / 2, wb.text);
 
     g_btn_prev_rc = (RECT){ W - sc(146), sc(19), W - sc(62), sc(49) };
     draw_round_box(mem, g_btn_prev_rc, sc(6),
         g_settings.show_preview ? wb.selection : wb.panel,
-        g_settings.show_preview ? wb.accent : wb.border);
+        g_settings.show_preview ? wb.selection_rail : wb.border_control);
     SelectObject(mem, g_font_badge);
-    SetTextColor(mem, g_settings.show_preview ? wb.accent : wb.muted);
+    SetTextColor(mem, g_settings.show_preview ? wb.accent_text : wb.muted);
     DrawTextW(mem, L"Preview", -1, &g_btn_prev_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     static const WCHAR* kSortW[4] = { L"Relevance", L"Size", L"Date", L"Name" };
     g_btn_sort_rc = (RECT){ W - sc(232), sc(19), W - sc(154), sc(49) };
-    draw_round_box(mem, g_btn_sort_rc, sc(6), wb.panel, wb.border);
-    SetTextColor(mem, wb.accent);
+    draw_round_box(mem, g_btn_sort_rc, sc(6), wb.panel, wb.border_control);
+    SetTextColor(mem, wb.accent_text);
     DrawTextW(mem, kSortW[g_sort_override & 3], -1, &g_btn_sort_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // 2. Category filter pills + Section header (`Recent searches` / `Results`)
@@ -1613,19 +1646,19 @@ static void paint_window(HWND hwnd) {
         int cw = (i == 0) ? sc(44) : (i == 4 ? sc(72) : sc(60));
         g_cat_rects[i] = (RECT){ cx, cy, cx + cw, cy + ch };
         int act = (g_active_cat == i);
-        draw_round_box(mem, g_cat_rects[i], sc(12),
-            act ? wb.accent : wb.panel,
-            act ? wb.accent : wb.border);
+        if (act) wb_gloss_box(mem, &g_cat_rects[i], sc(12), wb.selection_hi, wb.selection, wb.selection_rail);
+        else draw_round_box(mem, g_cat_rects[i], sc(12), wb.panel, wb.border_control);
         SelectObject(mem, g_font_badge);
-        SetTextColor(mem, act ? wb.on_accent : wb.muted);
+        SetTextColor(mem, act ? wb.accent_text : wb.muted);
         DrawTextW(mem, kCats[i], -1, &g_cat_rects[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         cx += cw + sc(6);
     }
 
     int list_right = g_settings.show_preview ? (W - sc(370)) : (W - sc(16));
     hidden_button=(RECT){cx+sc(4),cy,cx+sc(148),cy+ch};
-    draw_round_box(mem,hidden_button,sc(12),include_hidden?wb.selection:wb.panel,include_hidden?wb.accent:wb.border);
-    SetTextColor(mem,include_hidden?wb.accent:wb.text);
+    if(include_hidden) wb_gloss_box(mem,&hidden_button,sc(12),wb.selection_hi,wb.selection,wb.selection_rail);
+    else draw_round_box(mem,hidden_button,sc(12),wb.panel,wb.border_control);
+    SetTextColor(mem,include_hidden?wb.accent_text:wb.text);
     DrawTextW(mem,include_hidden?L"✓ Include hidden":L"Include hidden",-1,&hidden_button,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
     cx=hidden_button.right;
     RECT sec_rc = { cx + sc(10), cy, list_right - sc(74), cy + ch };
@@ -1646,7 +1679,7 @@ static void paint_window(HWND hwnd) {
     if (g_scope[0] != '\0') {
         RECT chip = { sc(16), sc(90), W - sc(16), sc(112) };
         SelectObject(mem, g_font_badge);
-        SetTextColor(mem, wb.accent);
+        SetTextColor(mem, wb.accent_text);
         char scope_lbl[600];
         snprintf(scope_lbl, sizeof(scope_lbl), "Scope: %s   (Backspace on empty query to clear)", g_scope);
         WCHAR ws[600]; MultiByteToWideChar(CP_UTF8, 0, scope_lbl, -1, ws, 599);
@@ -1674,9 +1707,9 @@ static void paint_window(HWND hwnd) {
         const UiRow* r = &g_rows[idx];
         RECT rrect = { sc(12), list_top + i * row_h, list_right, list_top + (i + 1) * row_h - sc(2) };
         if (idx == g_selected) {
-            draw_round_box(mem, rrect, sc(6), wb.selection, wb.accent);
+            wb_gloss_box(mem, &rrect, sc(6), wb.selection_hi, wb.selection, wb.selection_rail);
             RECT bar = { rrect.left, rrect.top + sc(6), rrect.left + sc(3), rrect.bottom - sc(6) };
-            HBRUSH acc = CreateSolidBrush(wb.accent);
+            HBRUSH acc = CreateSolidBrush(wb.accent_hi);
             FillRect(mem, &bar, acc);
             DeleteObject(acc);
         }
@@ -1694,7 +1727,7 @@ static void paint_window(HWND hwnd) {
         } else if (r->kind == REQ_KIND_RUN_CMD) {
             RECT cb = { icon_x, icon_y, icon_x + icon_px, icon_y + icon_px };
             draw_round_box(mem, cb, sc(6), wb.selection, wb.accent);
-            SelectObject(mem, g_font_title); SetTextColor(mem, wb.accent);
+            SelectObject(mem, g_font_title); SetTextColor(mem, wb.accent_text);
             DrawTextW(mem, L">", -1, &cb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else if (r->kind == REQ_KIND_KILL_PROC) {
             RECT cb = { icon_x, icon_y, icon_x + icon_px, icon_y + icon_px };
@@ -1702,15 +1735,15 @@ static void paint_window(HWND hwnd) {
             SelectObject(mem, g_font_title); SetTextColor(mem, wb.text);
             DrawTextW(mem, L"X", -1, &cb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else if (r->kind == REQ_KIND_URL) {
-            draw_magnifier(mem, icon_x + icon_px / 2, icon_y + icon_px / 2, sc(6), wb.accent);
+            draw_magnifier(mem, icon_x + icon_px / 2, icon_y + icon_px / 2, sc(6), wb.accent_text);
         } else {
             HBITMAP ico = req_icon_cache_get(r->path, r->kind, icon_px);
             if (ico) {
                 req_draw_argb_bitmap(mem, ico, icon_x, icon_y, icon_px, icon_px);
             } else {
                 RECT fb = { icon_x, icon_y, icon_x + icon_px, icon_y + icon_px };
-                draw_round_box(mem, fb, sc(5), wb.panel, wb.border);
-                SelectObject(mem, g_font_badge); SetTextColor(mem, wb.accent);
+                draw_round_box(mem, fb, sc(5), wb.panel, wb.border_control);
+                SelectObject(mem, g_font_badge); SetTextColor(mem, wb.accent_text);
                 DrawTextW(mem, r->kind == REQ_KIND_SETTING ? L"S" : (r->kind == REQ_KIND_DIR ? L"D" : L"A"),
                     -1, &fb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
@@ -1770,8 +1803,8 @@ static void paint_window(HWND hwnd) {
                 DrawTextW(mem,sel->kind==REQ_KIND_APP?L"App":sel->kind==REQ_KIND_SETTING?L"Windows setting":L"System tool",-1,&text,DT_CENTER|DT_SINGLELINE);
                 preview_open=(RECT){prc.left+sc(24),py+sc(166),prc.right-sc(24),py+sc(204)};
                 preview_actions=preview_open; OffsetRect(&preview_actions,0,sc(48));
-                draw_round_box(mem,preview_open,sc(8),wb.accent,wb.accent);
-                draw_round_box(mem,preview_actions,sc(8),wb.panel,wb.border);
+                wb_gloss_box(mem,&preview_open,sc(8),wb.accent_hi,wb.accent_lo,wb.accent);
+                draw_round_box(mem,preview_actions,sc(8),wb.panel,wb.border_control);
                 SelectObject(mem,g_font_hdr); SetTextColor(mem,wb.on_accent);
                 DrawTextW(mem,L"Open",-1,&preview_open,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
                 SetTextColor(mem,wb.text);
@@ -1797,7 +1830,7 @@ static void paint_window(HWND hwnd) {
             if (g_rich_prev.meta_lines[0]) {
                 RECT pmeta = { prc.left, py, prc.right, py + sc(62) };
                 WCHAR wm[512]; MultiByteToWideChar(CP_UTF8, 0, g_rich_prev.meta_lines, -1, wm, 511);
-                SelectObject(mem, g_font_badge); SetTextColor(mem, wb.accent);
+                SelectObject(mem, g_font_badge); SetTextColor(mem, wb.accent_text);
                 int mh = DrawTextW(mem, wm, -1, &pmeta, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
                 py += (mh > sc(62) ? sc(62) : mh) + sc(8);
             }
@@ -1809,7 +1842,7 @@ static void paint_window(HWND hwnd) {
                 if (py + box_h + sc(40) > prc.bottom) box_h = prc.bottom - py - sc(40);
                 if (box_h > sc(48)) {
                     RECT tbox = { prc.left, py, prc.right, py + box_h };
-                    draw_round_box(mem, tbox, sc(6), wb.bg, wb.border);
+                    draw_round_box(mem, tbox, sc(6), wb.bg, wb.border_subtle);
                     double sx = (double)(box_w - sc(12)) / (double)g_rich_prev.thumb_w;
                     double sy = (double)(box_h - sc(12)) / (double)g_rich_prev.thumb_h;
                     double k = sx < sy ? sx : sy;
@@ -1856,7 +1889,7 @@ static void paint_window(HWND hwnd) {
     if(include_hidden) {
         RECT note=foot;
         note.right=note.left+sc(242);
-        SetTextColor(mem,wb.accent);
+        SetTextColor(mem,wb.accent_text);
         DrawTextW(mem,L"Hidden items included until close",-1,&note,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
         foot.left=note.right;
         SetTextColor(mem,wb.muted);
@@ -1942,12 +1975,41 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 RedrawWindow(hwnd,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
             }
             break;
+        case WM_SIZE: {
+            if (g_edit) {
+                int W = LOWORD(lp);
+                int ew = W - sc(310);
+                if (ew < sc(120)) ew = sc(120);
+                MoveWindow(g_edit, sc(48), sc(21), ew, sc(26), TRUE);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         case WM_DPICHANGED: {
-            g_dpi = HIWORD(wp);
-            if (g_dpi < 96) g_dpi = 96;
-            req_icon_cache_clear();
             const RECT* nr = (const RECT*)lp;
-            if (nr) SetWindowPos(hwnd, NULL, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            int raw_dpi = HIWORD(wp);
+            if (raw_dpi < 96) raw_dpi = 96;
+            g_dpi = nr ? wb_move_dpi(nr, raw_dpi, g_settings.show_preview ? 960 : 720, 520) : raw_dpi;
+            req_icon_cache_clear();
+            if (nr) {
+                MONITORINFO mi; mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(MonitorFromRect(nr, MONITOR_DEFAULTTONEAREST), &mi)) {
+                    int mw = mi.rcWork.right - mi.rcWork.left;
+                    int mh = mi.rcWork.bottom - mi.rcWork.top;
+                    int w = nr->right - nr->left;
+                    int h = nr->bottom - nr->top;
+                    if (w > mw - 16) w = mw - 16;
+                    if (h > mh - 16) h = mh - 16;
+                    int x = nr->left, y = nr->top;
+                    if (x < mi.rcWork.left + 8) x = mi.rcWork.left + 8;
+                    if (y < mi.rcWork.top + 8) y = mi.rcWork.top + 8;
+                    if (x + w > mi.rcWork.right - 8) x = mi.rcWork.right - 8 - w;
+                    if (y + h > mi.rcWork.bottom - 8) y = mi.rcWork.bottom - 8 - h;
+                    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                } else {
+                    SetWindowPos(hwnd, NULL, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             recreate_fonts_and_layout();
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
@@ -2182,7 +2244,7 @@ int32_t zrq_ui_run(const char* initial_scope, size_t scope_len, uint8_t show_now
 
     g_hwnd = CreateWindowExW(
         g_preview_mode ? WS_EX_TOPMOST : (WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
-        ZRQ_UI_CLASS, L"Requiem Search",
+        ZRQ_UI_CLASS, L"Search",
         WS_POPUP | WS_BORDER, 0, 0, 1120, 600,
         NULL, NULL, hinst, NULL
     );

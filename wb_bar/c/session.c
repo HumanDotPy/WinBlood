@@ -9,14 +9,13 @@
 #include "switcher.h"
 
 static HDESK home,trial;
-static HANDLE guard,ready,leave,enter_trial,park_trial;
+static HANDLE pulse,guard,ready,leave,enter_trial,park_trial;
 static WCHAR name[80];
 enum { PRIMARY=4, PRIMARY_TEST=5 };
 static int mode,visible;
 static int primary_mode(void) { return mode==PRIMARY||mode==PRIMARY_TEST; }
 static int fault_test(void) { return mode>=1&&mode<=3; }
 static DWORD child_pid;
-static const WCHAR stop_name[]=L"Local\\WinBloodDesktopReturn";
 
 static int desktop_name(HDESK d,WCHAR *s) {
     DWORD n=0;
@@ -136,6 +135,12 @@ int32_t wb_bar_session_open(uint8_t test_mode) {
     ready=handshake(GetCurrentProcessId(),TRUE);
     leave=CreateEventW(NULL,TRUE,FALSE,mode&&mode!=PRIMARY&&mode!=WB_SWITCHER?NULL:stop_name);
     if(!ready||!leave) { if(primary_mode()) handoff(); return -1; }
+    if(mode==PRIMARY) {
+        WCHAR channel[80];
+        swprintf(channel,ARRAYSIZE(channel),L"Local\\WinBloodPulse_%lu",GetCurrentProcessId());
+        pulse=CreateEventW(NULL,FALSE,FALSE,channel);
+        if(!pulse) { handoff(); return -1; }
+    }
     ResetEvent(leave);
     return 0;
 }
@@ -234,6 +239,7 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
         DWORD pid=0;
         if(control) GetWindowThreadProcessId(control,&pid);
         if(pid!=pi.dwProcessId||!SendMessageTimeoutW(control,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,4000,NULL)) goto done;
+        if(pulse) SetEvent(pulse);
         if(mode==WB_SWITCHER) { result=switch_loop(control,pi.hProcess); goto done; }
         int simulate_hang=mode==3&&!attempt;
         if(simulate_hang) {
@@ -262,6 +268,7 @@ int32_t wb_bar_session_run(uint32_t attempt,uint64_t *elapsed,size_t len) {
                 if(simulate_hang&&WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT) result=1;
                 break;
             }
+            if(pulse) SetEvent(pulse);
             if(simulate_hang) break;
         }
     } else if(wait==WAIT_OBJECT_0+1) result=0;
@@ -281,6 +288,7 @@ int32_t wb_bar_session_close(void) {
     int ok=rollback();
     if(enter_trial) CloseHandle(enter_trial);
     if(park_trial) CloseHandle(park_trial);
+    if(pulse) CloseHandle(pulse);
     CloseHandle(leave);
     CloseHandle(ready);
     if(primary_mode()) { if(!handoff()) ok=0; }

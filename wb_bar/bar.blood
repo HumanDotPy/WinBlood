@@ -42,7 +42,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     if args.len() > 0 && (args[0] == "--display" || args[0] == "--display-probe") {
         provide { WbBarWin } { return if WbBarWin.modes(if args[0] == "--display-probe" { 1 } else { 0 }) == 0 { 0 } else { 1 } }
     }
-    let modes: Vec<str> = ["--switcher", "--sign-in-once", "--shell", "--shell-test", "--desktop", "--desktop-test", "--recovery-test", "--hang-test", "--return", "--host"]
+    let modes: Vec<str> = ["--open-package", "--switcher", "--sign-in-once", "--shell", "--shell-test", "--desktop", "--desktop-test", "--recovery-test", "--hang-test", "--return", "--host"]
     if args.len() > 0 && modes.contains(args[0]) {
         provide { Desktop, wb_native.Appearance } { return desktop_main(args) }
     }

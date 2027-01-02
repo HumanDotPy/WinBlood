@@ -26,7 +26,7 @@ int32_t wb_bar_place(uint64_t index,uint64_t x,uint64_t y,uint64_t r,uint64_t b)
 uint64_t wb_bar_task_count(void);
 
 enum { MAX_DISPLAYS=16, MAX_TASKS=256, MAX_ENTRIES=4096, MAX_ICONS=32,
-       CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_CLIP_MENU=9,CMD_CLIP_READ=10,CMD_ENTRY=100 };
+       CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_CLIP_MENU=9,CMD_CLIP_READ=10,CMD_CATALOG=11,CMD_ENTRY=100 };
 typedef struct {
     HMONITOR monitor;
     WCHAR device[CCHDEVICENAME];
@@ -63,14 +63,14 @@ static Shortcut shortcuts[512];
 static Entry *entries;
 static HWND control,start,edit,calendar;
 static HINSTANCE module;
-static HWINEVENTHOOK hooks[5];
+static HWINEVENTHOOK hooks[6];
 static UINT shell_msg;
 static int stopping,rebuild_pending,refresh_pending,testing;
 static uint32_t command;
 static int filtered[MAX_ENTRIES],matches,selected,first,rows;
 static WNDPROC old_edit;
 static HIMAGELIST images;
-static HANDLE directory_watch[2];
+static HANDLE directory_watch[4];
 static WCHAR folders[2][MAX_PATH];
 static Task minimized[MAX_TASKS];
 static int minimized_count,group_pending;
@@ -135,12 +135,67 @@ static void scan_links(const WCHAR *dir,int depth) {
     } while(FindNextFileW(find,&fd));
     FindClose(find);
 }
+#include "desktop_apps.h"
+#define APPS_READY (WM_APP+141)
+static AppCatalog *packages;
+static PVOID volatile incoming;
+static LONG volatile scan_running;
+static int primary_catalog;
+static DWORD WINAPI scan_apps(void *sender) {
+    AppCatalog *apps=calloc(1,sizeof(*apps));
+    if(apps) {
+        HRESULT hr=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+        if(SUCCEEDED(hr)) {
+            hr=enumerate_applications(apps);
+            CoUninitialize();
+        }
+        if(FAILED(hr)) { free(apps); apps=NULL; }
+    }
+    // Never dereference pointers from messages sent by other processes.
+    InterlockedExchangePointer(&incoming,apps);
+    InterlockedExchange(&scan_running,2);
+    PostMessageW((HWND)sender,APPS_READY,0,0);
+    return 0;
+}
+static void request_apps(void) {
+    if(!primary_catalog||scan_running) return;
+    InterlockedExchange(&scan_running,1);
+    HANDLE thread=CreateThread(NULL,0,scan_apps,control,0,NULL);
+    if(thread) CloseHandle(thread);
+    else InterlockedExchange(&scan_running,0);
+}
+static const WCHAR *system_package(const WCHAR *target) {
+    if(!wcscmp(target,L"system:calc.exe")) return L"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+    if(!wcscmp(target,L"system:notepad.exe")) return L"Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+    return NULL;
+}
+static const WCHAR *installed_target(const WCHAR *target) {
+    const WCHAR *id=system_package(target);
+    if(id&&packages) for(UINT i=0;i<packages->count;i++)
+        if(!_wcsicmp(packages->items[i].id,id)) return id;
+    return NULL;
+}
+static void add_registered_apps(void) {
+    if(!packages) return;
+    const WCHAR *calc=system_package(L"system:calc.exe"),*notes=system_package(L"system:notepad.exe");
+    for(UINT k=0;k<packages->count&&nentries<MAX_ENTRIES;k++){
+        RegisteredApplication *app=&packages->items[k];
+        if(!_wcsicmp(app->id,calc)||!_wcsicmp(app->id,notes)) continue;
+        Entry *e=&entries[nentries];
+        if(FAILED(StringCchPrintfW(e->path,ARRAYSIZE(e->path),L"shell:AppsFolder\\%ls",app->id))) continue;
+        StringCchCopyW(e->name,ARRAYSIZE(e->name),app->name);
+        e->args[0]=0; e->glyph=0xe71d;
+        nentries++;
+    }
+}
+
 static void catalog(void) {
     nentries=builtin;
     for(int i=0;i<2;i++) {
         WCHAR dir[MAX_PATH];
         if(SUCCEEDED(SHGetFolderPathW(NULL,i?CSIDL_COMMON_PROGRAMS:CSIDL_PROGRAMS,NULL,0,dir))) scan_links(dir,0);
     }
+    add_registered_apps();
     qsort(entries+builtin,nentries-builtin,sizeof(Entry),compare_entries);
 }
 static void layout_items(void);
@@ -186,7 +241,17 @@ static int spawn(const WCHAR *exe,const WCHAR *args) {
     return 1;
 }
 #include "desktop_start.h"
+#include "desktop_launch.h"
+#include "desktop_package.h"
+static HRESULT launch_error;
 static int launch(Entry *e) {
+    launch_error=S_OK;
+    if(e>=entries+builtin) {
+        launch_error=open_shortcut(e->path,e->name);
+        return SUCCEEDED(launch_error);
+    }
+    const WCHAR *id=installed_target(e->path);
+    if(id) { launch_error=open_package(id); return SUCCEEDED(launch_error); }
     WCHAR path[MAX_PATH],system[MAX_PATH];
     if(e<entries+builtin&&!wcscmp(e->path,L"shell:recent")) { recent_documents(current); return 1; }
     if(e<entries+builtin&&!wcsncmp(e->path,L"session:",8)) {
@@ -196,7 +261,7 @@ static int launch(Entry *e) {
         if(!n||n>=MAX_PATH||FAILED(StringCchPrintfW(path,MAX_PATH,L"%ls\\shutdown.exe",system))) return 0;
         return spawn(path,e->args);
     }
-    if(!wcsncmp(e->path,L"ms-settings:",12)||e>=entries+builtin) {
+    if(!wcsncmp(e->path,L"ms-settings:",12)) {
         int ok=(INT_PTR)ShellExecuteW(NULL,L"open",e->path,NULL,NULL,SW_SHOWNORMAL)>32;
         if(ok&&!wcsncmp(e->path,L"ms-settings:",12)) wb_settings_notice();
         return ok;
@@ -213,6 +278,8 @@ static int launch(Entry *e) {
         if(FAILED(StringCchPrintfW(args,ARRAYSIZE(args),L"%ls_%ls",e->args,desktop))) return 0;
         return spawn(path,args);
     }
+    if(!_wcsicmp(e->path,L"system:Taskmgr.exe"))
+        return (INT_PTR)ShellExecuteW(NULL,L"open",path,NULL,NULL,SW_SHOWNORMAL)>32;
     return spawn(path,e->args);
 }
 static int valid(Task *t) {
@@ -278,9 +345,42 @@ static void remove_icon(int i) {
     if(icons[i].image) DestroyIcon(icons[i].image);
     icons[i]=icons[--nicons];
 }
+// Convert a visible target into the outer HWND rectangle. DWM reports physical
+// pixels. Ignore stale composition bounds during a monitor or state transition.
+static RECT frame_padding(HWND h,Display *d,RECT r) {
+    RECT f,p={0};
+    if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&f,sizeof(f)))) {
+        int limit=px(d,16);
+        HMONITOR source=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
+        int scale=d->dpi;
+        for(int i=0;i<ndisplays;i++) if(displays[i].monitor==source) scale=displays[i].dpi;
+        int v[]={f.left-r.left,f.top-r.top,r.right-f.right,r.bottom-f.bottom};
+        LONG *out[]={&p.left,&p.top,&p.right,&p.bottom};
+        for(int i=0;i<4;i++) {
+            int n=MulDiv(v[i],d->dpi,scale);
+            if(n>=0&&n<=limit) *out[i]=n;
+        }
+    }
+    return p;
+}
+static RECT work_rect(Display *d) {
+    RECT a=d->bounds;
+    a.bottom-=d->h;
+    return a;
+}
+static int place_visible(HWND h,Display *d,RECT target) {
+    RECT r;
+    if(!GetWindowRect(h,&r)) return 0;
+    RECT p=frame_padding(h,d,r);
+    target.left-=p.left; target.top-=p.top;
+    target.right+=p.right; target.bottom+=p.bottom;
+    return EqualRect(&r,&target)||SetWindowPos(h,NULL,target.left,target.top,
+        target.right-target.left,target.bottom-target.top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+}
 // Keep work-area changes local to this desktop. SPI_SETWORKAREA would
 // also resize Explorer's windows on the user's original desktop.
 static void fit_apps(HWND foreground) {
+    int any_fullscreen=0;
     for(int i=0;i<ndisplays;i++) {
         Display *d=&displays[i];
         int fullscreen=0;
@@ -301,21 +401,19 @@ static void fit_apps(HWND foreground) {
                 else if(GetTickCount64()<d->hold_until) { fullscreen=1;SetTimer(control,4,480,NULL); }
                 continue;
             }
-            if(!IsZoomed(task->h)||!(style&WS_THICKFRAME)) continue;
-            int edge=a.bottom-d->h;
-            // Leave the invisible sizing border outside the visible frame.
-            RECT frame;
-            if(SUCCEEDED(DwmGetWindowAttribute(task->h,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame)))&&
-                r.bottom>=frame.bottom&&r.bottom-frame.bottom<=px(d,16)) edge+=r.bottom-frame.bottom;
-            if(r.bottom>edge&&edge>r.top)
+            if(!IsZoomed(task->h)||!(style&(WS_CAPTION|WS_THICKFRAME))) continue;
+            RECT pad=frame_padding(task->h,d,r);
+            int edge=work_rect(d).bottom+pad.bottom;
+            if(r.bottom!=edge&&edge>r.top)
                 SetWindowPos(task->h,NULL,r.left,r.top,r.right-r.left,edge-r.top,
                     SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
         }
         if(!fullscreen) d->fullscreen=NULL;
-        if(fullscreen&&i==primary) cancel_banners(0);
+        if(fullscreen) any_fullscreen=1;
         if(IsWindowVisible(d->rail)==fullscreen)
             ShowWindow(d->rail,fullscreen?SW_HIDE:SW_SHOWNOACTIVATE);
     }
+    if(any_fullscreen) cancel_banners(0);
 }
 static void refresh(void) {
     previous=ntasks;
@@ -348,6 +446,7 @@ static void queue_tasks(void) {
     if(control&&!refresh_pending) { refresh_pending=1; SetTimer(control,2,65,NULL); }
 }
 static void CALLBACK changed(HWINEVENTHOOK hook,DWORD event,HWND h,LONG object,LONG child,DWORD tid,DWORD time) {
+    if(event==EVENT_OBJECT_LOCATIONCHANGE&&(object!=OBJID_WINDOW||child||!IsZoomed(h))) return;
     if(h&&object==OBJID_WINDOW&&!child&&(event==EVENT_OBJECT_DESTROY||GetAncestor(h,GA_ROOT)==h)) queue_tasks();
 }
 static void focus_task(Task *t) {
@@ -400,12 +499,12 @@ uint64_t wb_bar_task_count(void) {
 int32_t wb_bar_place(uint64_t index,uint64_t x,uint64_t y,uint64_t r,uint64_t b) {
     if(index>=MAX_TASKS||!valid(&snapshot[index])) return -1;
     HWND h=snapshot[index].h;
-    RECT a=current->bounds;
-    int w=a.right-a.left,height=a.bottom-a.top-current->h;
+    RECT a=work_rect(current);
+    int w=a.right-a.left,height=a.bottom-a.top;
     if(IsZoomed(h)||IsIconic(h)) ShowWindowAsync(h,SW_RESTORE);
-    int left=MulDiv((int)x,w,10000),top=MulDiv((int)y,height,10000);
-    return SetWindowPos(h,NULL,a.left+left,a.top+top,MulDiv((int)r,w,10000)-left,
-        MulDiv((int)b,height,10000)-top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS)?0:-1;
+    RECT target={a.left+MulDiv((int)x,w,10000),a.top+MulDiv((int)y,height,10000),
+        a.left+MulDiv((int)r,w,10000),a.top+MulDiv((int)b,height,10000)};
+    return place_visible(h,current,target)?0:-1;
 }
 static void task_menu(Display *d,int i,POINT p) {
     Task t=tasks[i];
@@ -515,9 +614,13 @@ static void toggle_start(Display *d) {
     if(rows>11) rows=11;
     if(rows<1) rows=1;
     int height=px(d,150)+rows*px(d,38);
+    int max_h=a.bottom-a.top-d->h-16;
+    if(height>max_h&&max_h>px(d,160)) height=max_h;
     int width=px(d,432);
     if(width>a.right-a.left-16) width=a.right-a.left-16;
-    SetWindowPos(start,HWND_TOPMOST,a.left+8,a.bottom-d->h-height-8,width,height,SWP_SHOWWINDOW);
+    int y=a.bottom-d->h-height-8;
+    if(y<a.top+8) y=a.top+8;
+    SetWindowPos(start,HWND_TOPMOST,a.left+8,y,width,height,SWP_SHOWWINDOW);
     MoveWindow(edit,px(d,24),px(d,52),width-px(d,48),px(d,24),TRUE);
     SendMessageW(edit,WM_SETFONT,(WPARAM)d->regular,TRUE);
     SetWindowTextW(edit,L"");
@@ -541,9 +644,9 @@ static void paint_start(HDC dc,RECT r) {
         RECT row={px(d,12),y,w-px(d,12),y+px(d,37)};
         if(selected==first+i) box(dc,row,wb.selection,px(d,9));
         wb_symbol(dc,d->symbol,(RECT){row.left,y,px(d,54),row.bottom},(WCHAR)e->glyph,
-            selected==first+i?wb.accent:wb.muted);
+            selected==first+i?wb.accent_text:wb.muted);
         if(pinned(filtered[first+i])) {
-            wb_symbol(dc,d->symbol,(RECT){row.right-px(d,36),y,row.right,row.bottom},0xe718,wb.accent);
+            wb_symbol(dc,d->symbol,(RECT){row.right-px(d,36),y,row.right,row.bottom},0xe718,wb.accent_text);
             row.right-=px(d,36);
         }
         row.left=px(d,56);
@@ -553,7 +656,7 @@ static void paint_start(HDC dc,RECT r) {
     int y=r.bottom-px(d,48);
     fill(dc,(RECT){1,y,w-1,r.bottom-1},wb.panel);
     label(dc,d->strong,(RECT){px(d,20),y,w/2,r.bottom},wb.text,L"Tile windows",DT_LEFT);
-    label(dc,d->strong,(RECT){w/2,y,w-px(d,20),r.bottom},wb.accent,L"Return to Windows",DT_RIGHT);
+    label(dc,d->strong,(RECT){w/2,y,w-px(d,20),r.bottom},wb.accent_text,L"Return to Windows",DT_RIGHT);
 }
 static void quick_menu(Display *d,POINT p);
 #include "desktop_items.h"
@@ -571,7 +674,6 @@ static void paint_desktop(Display *d,HDC dc,RECT r) {
         PolyBezier(dc,line,4);
     }
     SelectObject(dc,old);
-    label(dc,d->strong,(RECT){0,px(d,25),w-px(d,34),px(d,58)},wb.accent,L"WinBlood",DT_RIGHT);
     label(dc,d->regular,(RECT){0,px(d,60),w-px(d,34),px(d,90)},wb.muted,L"Ctrl + Alt + Backspace    Return to Windows",DT_RIGHT);
     for(int i=0;i<nshortcuts;i++) {
         Shortcut *s=&shortcuts[i];
@@ -589,11 +691,12 @@ static void paint_desktop(Display *d,HDC dc,RECT r) {
 
 static void paint_rail(Display *d,HDC dc,RECT r) {
     int w=r.right,h=r.bottom;
-    fill(dc,r,wb.surface);
+    wb_fill_vertical(dc,&r,0,wb.surface_top,wb.surface_bottom);
     fill(dc,(RECT){0,0,w,1},wb.border);
     int unit=px(d,42);
     d->start=(RECT){px(d,8),px(d,6),px(d,80),h-px(d,6)};
-    box(dc,d->start,wb.accent,px(d,10));
+    RECT start_box=d->start;
+    wb_gloss_box(dc,&start_box,wb.radius?wb.radius:0,wb.accent_hi,wb.accent_lo,wb.accent);
     label(dc,d->strong,d->start,wb.on_accent,L"Start",DT_CENTER);
     d->search=(RECT){d->start.right,0,d->start.right+unit,h};
     wb_symbol(dc,d->symbol,d->search,0xe721,wb.text);
@@ -620,7 +723,7 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         HICON icon=icons[i].image;
         int size=px(d,18);
         if(icon) DrawIconEx(dc,a.left+(unit-size)/2,(h-size)/2,(HICON)icon,size,size,0,NULL,DI_NORMAL);
-        else wb_symbol(dc,d->symbol,a,0xe9d9,wb.accent);
+        else wb_symbol(dc,d->symbol,a,0xe9d9,wb.accent_text);
         end-=unit;
     }
     int count=0;
@@ -637,7 +740,7 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         if(x+width>limit) break;
         RECT a=d->pinned[i]=(RECT){x,px(d,5),x+width-px(d,4),h-px(d,5)};
         box(dc,a,wb.panel,px(d,9));
-        if(pins[i]<builtin) wb_symbol(dc,d->symbol,a,entry->glyph,wb.accent);
+        if(pins[i]<builtin) wb_symbol(dc,d->symbol,a,entry->glyph,wb.accent_text);
         else {
             a.left+=px(d,7); a.right-=px(d,7);
             label(dc,d->regular,a,wb.text,entry->name,DT_CENTER);
@@ -668,12 +771,12 @@ static void paint_rail(Display *d,HDC dc,RECT r) {
         t=&tasks[t->member];
         int on=t->h==GetForegroundWindow();
         box(dc,a,on?wb.selection:wb.panel,px(d,9));
-        if(on) fill(dc,(RECT){x+px(d,12),h-3,a.right-px(d,12),h},wb.accent);
+        if(on) fill(dc,(RECT){x+px(d,12),h-3,a.right-px(d,12),h},wb.selection_rail);
         a.left+=px(d,10); a.right-=px(d,8);
         if(group_size>1) {
             WCHAR number[12];
             swprintf(number,12,L"%d",group_size);
-            label(dc,d->strong,a,wb.accent,number,DT_RIGHT);
+            label(dc,d->strong,a,wb.accent_text,number,DT_RIGHT);
             a.right-=px(d,28);
         }
         HICON icon=(HICON)GetClassLongPtrW(t->h,GCLP_HICONSM);
@@ -816,11 +919,16 @@ static BOOL notification(HWND h,const COPYDATASTRUCT *copy) {
     redraw();
     return TRUE;
 }
+// Only explicit clicks or keyboard selection may transfer foreground rights.
+static int tray_user_action(UINT event) {
+    return event==WM_LBUTTONDOWN||event==WM_LBUTTONUP||event==WM_RBUTTONDOWN||event==WM_RBUTTONUP||
+           event==NIN_BALLOONUSERCLICK||event==NIN_SELECT||event==WM_CONTEXTMENU;
+}
 static void notify_click(int i,UINT event,POINT pt) {
     Icon *item=&icons[i];
     DWORD pid=0;
     if(!item->message||!GetWindowThreadProcessId(item->owner,&pid)||pid!=item->pid) return;
-    AllowSetForegroundWindow(pid);
+    if(tray_user_action(event)) AllowSetForegroundWindow(pid);
     UINT events[]={event,event==WM_RBUTTONUP?WM_CONTEXTMENU:event==WM_LBUTTONUP?NIN_SELECT:0};
     for(int j=0;j<2&&events[j];j++) {
         if(j&&item->version<NOTIFYICON_VERSION) break;
@@ -900,8 +1008,16 @@ static void calendar_popup(Display *d) {
     if(IsWindowVisible(calendar)) { ShowWindow(calendar,SW_HIDE); return; }
     RECT r={0};
     SendMessageW(calendar,MCM_GETMINREQRECT,0,(LPARAM)&r);
-    SetWindowPos(calendar,HWND_TOPMOST,d->bounds.right-r.right-8,d->bounds.bottom-d->h-r.bottom-8,
-        r.right,r.bottom,SWP_SHOWWINDOW);
+    int cw=r.right,ch=r.bottom;
+    int max_w=d->bounds.right-d->bounds.left-16;
+    int max_h=d->bounds.bottom-d->bounds.top-d->h-16;
+    if(cw>max_w&&max_w>120) cw=max_w;
+    if(ch>max_h&&max_h>120) ch=max_h;
+    int cx=d->bounds.right-cw-8;
+    int cy=d->bounds.bottom-d->h-ch-8;
+    if(cx<d->bounds.left+8) cx=d->bounds.left+8;
+    if(cy<d->bounds.top+8) cy=d->bounds.top+8;
+    SetWindowPos(calendar,HWND_TOPMOST,cx,cy,cw,ch,SWP_SHOWWINDOW);
     SetForegroundWindow(calendar);
     SetFocus(calendar);
 }
@@ -1045,6 +1161,10 @@ static BOOL CALLBACK add_display(HMONITOR monitor,HDC dc,LPRECT bounds,LPARAM ar
     if(!d->desk) return FALSE;
     d->dpi=GetDpiForWindow(d->desk);
     d->h=px(d,wb.height);
+    // Windows caps maximized frames at rcWork even on a separate desktop.
+    // Cover any larger bottom reservation without changing Explorer's work area.
+    int reserved=a.bottom-mi.rcWork.bottom;
+    if(reserved>d->h&&reserved<h) d->h=reserved;
     d->regular=CreateFontW(-px(d,14),0,0,0,400,0,0,0,1,0,0,5,0,L"Segoe UI");
     d->strong=CreateFontW(-px(d,15),0,0,0,600,0,0,0,1,0,0,5,0,L"Segoe UI");
     d->symbol=wb_symbols(px(d,18));
@@ -1052,7 +1172,7 @@ static BOOL CALLBACK add_display(HMONITOR monitor,HDC dc,LPRECT bounds,LPARAM ar
         WS_POPUP,a.left,a.bottom-d->h,w,d->h,NULL,NULL,module,d);
     if(!d->rail) return FALSE;
     SetWindowPos(d->desk,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW|SWP_NOACTIVATE);
-    ShowWindow(d->rail,SW_SHOWNOACTIVATE);
+    // refresh shows the rail after checking for fullscreen games.
     return TRUE;
 }
 static void release_displays(void) {
@@ -1114,6 +1234,15 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     }
     // Block only a disposable test host, never the interactive desktop.
     if(testing==3&&m==WM_APP+97) { Sleep(15000); return 0; }
+    if(testing&&m==WM_APP+96) {
+        if(w==(WPARAM)-1) return ndisplays;
+        if((int)w>=0&&(int)w<ndisplays) {
+            if(IsWindowVisible(start)) ShowWindow(start,SW_HIDE);
+            toggle_start(&displays[(int)w]);
+            return 1;
+        }
+        return 0;
+    }
     if(testing&&m==WM_APP+99) {
         int groups=0;
         for(int i=0;i<ntasks;i++) if(tasks[i].group_size) groups++;
@@ -1123,12 +1252,19 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     if(shell_msg&&m==shell_msg) { queue_tasks(); return 0; }
     switch(m) {
     case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE: case 0x0320:
-        if(wb_refresh_colors()) request_rebuild();
+        if(wb_refresh_colors()||(m==WM_SETTINGCHANGE&&w==SPI_SETWORKAREA)) request_rebuild();
         return 0;
     case WM_DISPLAYCHANGE: request_rebuild(); return 0;
     case WM_CLIPBOARDUPDATE: clip_pending=listening; return 0;
+    case APPS_READY:
+        if(InterlockedCompareExchange(&scan_running,0,2)==2) {
+            AppCatalog *fresh=InterlockedExchangePointer(&incoming,NULL);
+            if(fresh) { free(packages); packages=fresh; command=CMD_CATALOG; }
+        }
+        return 0;
     case WM_TIMECHANGE: redraw(); return 0;
     case WM_TIMER:
+        if(w==5) { KillTimer(h,5); request_apps(); command=CMD_CATALOG; }
         if(w==1) redraw();
         if(w==4) { KillTimer(h,4); fit_apps(GetForegroundWindow()); }
         if(w==2) { KillTimer(h,2); refresh_pending=0; refresh(); }
@@ -1234,7 +1370,9 @@ static int smoke(void) {
     if(!sample||wb_bar_task_count()!=1||snapshot[0].h!=sample) return 5;
     if(wb_bar_place(0,0,0,5000,10000)) return 6;
     RECT a;
-    if(!GetWindowRect(sample,&a)||a.left!=current->bounds.left||a.bottom!=current->bounds.bottom-current->h) return 7;
+    if(!GetWindowRect(sample,&a)) return 7;
+    RECT pad=frame_padding(sample,current,a);
+    if(a.left+pad.left!=current->bounds.left||a.bottom-pad.bottom!=work_rect(current).bottom) return 7;
     NOTIFYICONDATAW tray={.cbSize=sizeof(tray),.hWnd=sample,.uID=41,.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP,
         .uCallbackMessage=WM_APP+17,.hIcon=LoadIconW(NULL,MAKEINTRESOURCEW(32512))};
     wcscpy(tray.szTip,L"Test");
@@ -1268,6 +1406,12 @@ static int smoke(void) {
     if(!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONSHOW) return 28;
     SendMessageW(banner,WM_LBUTTONUP,0,MAKELPARAM(15,45));
     if(queued||!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONUSERCLICK) return 29;
+    if(tray_user_action(NIN_BALLOONSHOW)||tray_user_action(NIN_BALLOONHIDE)||
+       tray_user_action(NIN_BALLOONTIMEOUT)||!tray_user_action(NIN_BALLOONUSERCLICK)) return 39;
+    displays[target].fullscreen=sample;
+    if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||queued||IsWindowVisible(banner)||
+        !PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||LOWORD(event.lParam)!=NIN_BALLOONHIDE) return 40;
+    displays[target].fullscreen=NULL;
     quiet=1;
     if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||queued||!PeekMessageW(&event,sample,WM_APP+17,WM_APP+17,PM_REMOVE)||
         LOWORD(event.lParam)!=NIN_BALLOONHIDE) return 30;
@@ -1275,10 +1419,28 @@ static int smoke(void) {
     if(!Shell_NotifyIconW(NIM_MODIFY,&tray)||!queued) return 31;
     if(!Shell_NotifyIconW(NIM_DELETE,&tray)||nicons||queued||IsWindowVisible(banner)) return 10;
     nnotices=0;
-    ShowWindow(sample,SW_MAXIMIZE);
-    fit_apps(sample);
-    if(!GetWindowRect(sample,&a)||a.bottom>current->bounds.bottom-current->h+px(current,16)) return 21;
     DestroyWindow(sample);
+    for(int i=0;i<ndisplays;i++) {
+        Display *d=&displays[i];
+        RECT work=work_rect(d),rail;
+        sample=CreateWindowExW(0,L"STATIC",L"Maximize test",WS_OVERLAPPEDWINDOW|WS_VISIBLE,
+            work.left+50,work.top+50,300,200,NULL,NULL,module,NULL);
+        if(!sample||!GetWindowRect(d->rail,&rail)||GetDpiForWindow(sample)!=d->dpi) return 36;
+        ShowWindow(sample,SW_MAXIMIZE);
+        refresh();
+        for(int delta=-48;delta<=48;delta+=96) {
+            if(!GetWindowRect(sample,&a)) return 37;
+            SetWindowPos(sample,NULL,a.left,a.top,a.right-a.left,rail.top-a.top+delta,SWP_NOZORDER|SWP_NOACTIVATE);
+            DwmFlush();
+            fit_apps(sample);
+            DwmFlush();
+            if(!GetWindowRect(sample,&a)) return 38;
+            int gap=rail.top-(a.bottom-frame_padding(sample,d,a).bottom);
+            fprintf(stderr,"Monitor %d dpi=%d initial offset=%d final gap=%d px\n",i,d->dpi,delta,gap);
+            if(gap) return 21;
+        }
+        DestroyWindow(sample);
+    }
     RECT area=current->bounds;
     HWND game=CreateWindowExW(0,L"STATIC",L"Fullscreen",WS_POPUP|WS_VISIBLE,
         area.left,area.top,area.right-area.left,area.bottom-area.top,NULL,NULL,module,NULL);
@@ -1328,8 +1490,15 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
         directory_watch[i]=FindFirstChangeNotificationW(folders[i],FALSE,FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME);
         if(directory_watch[i]==INVALID_HANDLE_VALUE) directory_watch[i]=NULL;
     }
+    for(int i=0;i<2;i++) {
+        WCHAR dir[MAX_PATH];
+        if(FAILED(SHGetFolderPathW(NULL,i?CSIDL_COMMON_PROGRAMS:CSIDL_PROGRAMS,NULL,0,dir))) continue;
+        HANDLE watch=FindFirstChangeNotificationW(dir,TRUE,FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME);
+        if(watch!=INVALID_HANDLE_VALUE) directory_watch[2+i]=watch;
+    }
     refresh_desktop();
     if(!rebuild()) return -1;
+    if(mode==4) { open_package=request_package; primary_catalog=1; request_apps(); }
     switchable=mode==WB_SWITCHER;
     if(testing) {
         int failure=smoke();
@@ -1337,9 +1506,9 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
     } else if(!switchable&&mode!=5&&!bind_keys(1)) return -1;
     shell_msg=RegisterWindowMessageW(L"SHELLHOOK");
     RegisterShellHookWindow(control);
-    DWORD low[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZESTART,EVENT_OBJECT_DESTROY,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND};
-    DWORD high[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZEEND,EVENT_OBJECT_HIDE,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND};
-    for(int i=0;i<5;i++) hooks[i]=SetWinEventHook(low[i],high[i],NULL,changed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+    DWORD low[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZESTART,EVENT_OBJECT_DESTROY,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND,EVENT_OBJECT_LOCATIONCHANGE};
+    DWORD high[]={EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_MINIMIZEEND,EVENT_OBJECT_HIDE,EVENT_OBJECT_NAMECHANGE,EVENT_SYSTEM_MOVESIZEEND,EVENT_OBJECT_LOCATIONCHANGE};
+    for(int i=0;i<ARRAYSIZE(hooks);i++) hooks[i]=SetWinEventHook(low[i],high[i],NULL,changed,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     SetTimer(control,1,30000,NULL);
     if(!testing) PostMessageW(HWND_BROADCAST,RegisterWindowMessageW(L"TaskbarCreated"),0,0);
     return wb_ready(parent)?0:-1;
@@ -1347,18 +1516,20 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
 
 uint32_t wb_bar_host_next(void) {
     while(!stopping&&!command&&!group_pending&&!clip_pending) {
-        HANDLE handles[3]={wb_guard_handle()};
+        HANDLE handles[1+ARRAYSIZE(directory_watch)]={wb_guard_handle()};
         int count=1;
-        for(int i=0;i<2;i++) if(directory_watch[i]) handles[count++]=directory_watch[i];
+        for(int i=0;i<ARRAYSIZE(directory_watch);i++) if(directory_watch[i]) handles[count++]=directory_watch[i];
         DWORD rc=MsgWaitForMultipleObjectsEx(count,handles,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if(rc==WAIT_OBJECT_0||rc==WAIT_FAILED) break;
         if(rc<WAIT_OBJECT_0+count) {
             HANDLE change=handles[rc-WAIT_OBJECT_0];
+            int programs=change==directory_watch[2]||change==directory_watch[3];
             if(!FindNextChangeNotification(change)) {
                 FindCloseChangeNotification(change);
-                for(int i=0;i<2;i++) if(directory_watch[i]==change) directory_watch[i]=NULL;
+                for(int i=0;i<ARRAYSIZE(directory_watch);i++) if(directory_watch[i]==change) directory_watch[i]=NULL;
             }
-            refresh_desktop();
+            if(programs) SetTimer(control,5,250,NULL);
+            else refresh_desktop();
         }
         MSG msg;
         while(!command&&!stopping&&PeekMessageW(&msg,NULL,0,0,PM_REMOVE)) {
@@ -1382,22 +1553,33 @@ int32_t wb_bar_execute(uint32_t id) {
     if(id==CMD_THEME) {
         catalog(); refresh_desktop();
         if(!rebuild()) stopping=1;
+    } else if(id==CMD_CATALOG) {
+        npins=0;
+        catalog();
     } else if(id==CMD_PIN) filter_start();
     else if(id>=CMD_ENTRY&&id-CMD_ENTRY<(UINT)nentries) {
-        if(!launch(&entries[id-CMD_ENTRY]))
-            MessageBoxW(NULL,L"Could not open this item on the trial desktop.",L"WinBlood",MB_ICONWARNING);
+        Entry *e=&entries[id-CMD_ENTRY];
+        if(!launch(e)) {
+            WCHAR message[1500],detail[320]={0};
+            HRESULT hr=FAILED(launch_error)?launch_error:HRESULT_FROM_WIN32(GetLastError());
+            if(SUCCEEDED(hr)) hr=E_FAIL;
+            FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,NULL,hr,0,detail,ARRAYSIZE(detail),NULL);
+            StringCchPrintfW(message,ARRAYSIZE(message),L"Could not open %ls (0x%08lX).\n%ls\n%ls",e->name,hr,detail,e->path);
+            MessageBoxW(NULL,message,L"Start",MB_ICONWARNING);
+        }
     }
     return 0;
 }
 int32_t wb_bar_host_close(void) {
-    for(int i=0;i<5;i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
+    for(int i=0;i<ARRAYSIZE(hooks);i++) if(hooks[i]) UnhookWinEvent(hooks[i]);
     stop_clips();
     bind_keys(0);
     DeregisterShellHookWindow(control);
-    for(int i=0;i<2;i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
+    for(int i=0;i<ARRAYSIZE(directory_watch);i++) if(directory_watch[i]) FindCloseChangeNotification(directory_watch[i]);
     release_displays();
     DestroyWindow(banner); DestroyWindow(calendar); DestroyWindow(start); DestroyWindow(control);
     while(nicons) remove_icon(nicons-1);
+    free(packages);
     free(entries);
     wb_detach();
     OleUninitialize();

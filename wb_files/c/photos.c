@@ -126,9 +126,9 @@ static void draw(HWND h,HDC dc,RECT r) {
     }
     if(!full) {
         RECT strip={0,usable,r.right,r.bottom};
-        SetDCBrushColor(mem,wb.surface); FillRect(mem,&strip,GetStockObject(DC_BRUSH));
+        wb_fill_vertical(mem,&strip,0,wb.surface_top,wb.surface_bottom);
         strip.left=16; strip.right-=16;
-        SetTextColor(mem,wb.accent);
+        SetTextColor(mem,wb.accent_text);
         WCHAR info[96];
         swprintf(info,96,L"%u × %u    %.0f%%",picture?width:0,picture?height:0,factor*100);
         DrawTextW(mem,info,-1,&strip,DT_SINGLELINE|DT_VCENTER);
@@ -229,14 +229,14 @@ int32_t wb_files_photo(const char *file,size_t len,uint64_t position,uint64_t co
         WNDCLASSEXW wc={.cbSize=sizeof(wc),.hInstance=GetModuleHandleW(NULL),.style=CS_DBLCLKS,
             .lpfnWndProc=photo_proc,.lpszClassName=L"WinBloodPhotos",.hCursor=LoadCursorW(NULL,MAKEINTRESOURCEW(32512))};
         wb_class_icons(&wc); RegisterClassExW(&wc);
-        viewer=CreateWindowExW(0,wc.lpszClassName,L"WinBlood Photos",WS_OVERLAPPEDWINDOW,
+        viewer=CreateWindowExW(0,wc.lpszClassName,L"Photos",WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,CW_USEDEFAULT,980,700,NULL,NULL,wc.hInstance,NULL);
         if(!viewer) { close_viewer(); return -1; }
         DwmSetWindowAttribute(viewer,20,&wb.dark,sizeof(wb.dark));
         font=CreateFontW(-14,0,0,0,500,0,0,0,1,0,0,5,0,L"Segoe UI");
     }
     WCHAR *name=wcsrchr(path,L'\\');
-    swprintf(caption,4608,L"%ls    ·    %llu / %llu    ·    WinBlood Photos",name?name+1:path,position,count);
+    swprintf(caption,4608,L"%ls    ·    %llu / %llu",name?name+1:path,position,count);
     SetWindowTextW(viewer,caption);
     load();
     ShowWindow(viewer,SW_SHOW);

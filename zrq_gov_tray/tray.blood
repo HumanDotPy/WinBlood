@@ -43,11 +43,11 @@ pub struct AlertGate {
     pub last_fired: Map<str, u64> = Map.new()
 }
 
-pub fn filter_new_alerts(mut gate: AlertGate, now_sec: u64, findings: Vec<zrq_gov.Finding>) -> Vec<zrq_gov.Finding> {
+pub fn filter_new_alerts(mut gate: AlertGate, now_sec: u64, findings: Vec<zrq_gov_core.Finding>) -> Vec<zrq_gov_core.Finding> {
     if now_sec < gate.muted_until_sec {
         return []
     }
-    let fired: Vec<zrq_gov.Finding> = []
+    let fired: Vec<zrq_gov_core.Finding> = []
     for f in findings {
         let key = "${f.severity}:${f.subsystem}"
         let allow = match gate.last_fired.lookup(key) {
@@ -56,7 +56,7 @@ pub fn filter_new_alerts(mut gate: AlertGate, now_sec: u64, findings: Vec<zrq_go
         }
         if allow {
             gate.last_fired.insert(move key, now_sec)
-            fired.push(zrq_gov.Finding {
+            fired.push(zrq_gov_core.Finding {
                 severity: f.severity.clone(),
                 subsystem: f.subsystem.clone(),
                 message: f.message.clone(),
@@ -66,29 +66,29 @@ pub fn filter_new_alerts(mut gate: AlertGate, now_sec: u64, findings: Vec<zrq_go
     fired
 }
 
-pub fn severity_code(rep: zrq_gov.Report) -> u8 {
+pub fn severity_code(rep: zrq_gov_core.Report) -> u8 {
     if rep.criticals > 0 { 2 } else if rep.warnings > 0 { 1 } else { 0 }
 }
 
-pub fn build_header(rep: zrq_gov.Report) -> str {
+pub fn build_header(rep: zrq_gov_core.Report) -> str {
     let s = rep.snapshot
-    let cpct = zrq_gov.pct_of(s.commit_used_mb, s.commit_limit_mb)
-    "Requiem Task Manager [${rep.status}] · Commit $cpct% · GPU ${s.gpu_temp_c}C"
+    let cpct = zrq_gov_core.pct_of(s.commit_used_mb, s.commit_limit_mb)
+    "Task Manager [${rep.status}] · Commit $cpct% · GPU ${s.gpu_temp_c}C"
 }
 
-pub fn build_tooltip(rep: zrq_gov.Report) -> str {
+pub fn build_tooltip(rep: zrq_gov_core.Report) -> str {
     let s = rep.snapshot
-    let ram_used = zrq_gov.sat_sub(s.ram_total_mb, s.ram_avail_mb)
-    let rpct = zrq_gov.pct_of(ram_used, s.ram_total_mb)
-    let cpct = zrq_gov.pct_of(s.commit_used_mb, s.commit_limit_mb)
-    let vpct = zrq_gov.pct_of(s.gpu_vram_used_mb, s.gpu_vram_total_mb)
+    let ram_used = zrq_gov_core.sat_sub(s.ram_total_mb, s.ram_avail_mb)
+    let rpct = zrq_gov_core.pct_of(ram_used, s.ram_total_mb)
+    let cpct = zrq_gov_core.pct_of(s.commit_used_mb, s.commit_limit_mb)
+    let vpct = zrq_gov_core.pct_of(s.gpu_vram_used_mb, s.gpu_vram_total_mb)
     let pf = if s.pagefile_on_d { "D:HDD!" } else { "C:NVMe" }
-    let tip = "Requiem Task Manager [${rep.status}]\nRAM $rpct% | Commit $cpct% | VRAM $vpct% (${s.gpu_temp_c}C) | PF $pf"
+    let tip = "Task Manager [${rep.status}]\nRAM $rpct% | Commit $cpct% | VRAM $vpct% (${s.gpu_temp_c}C) | PF $pf"
     if tip.len() > 120 { tip[0..120].clone() } else { tip }
 }
 
-pub fn format_flight_line(fr: zrq_gov.FlightFrame) -> str {
-    let cpct = zrq_gov.pct_of(fr.commit_used_mb, fr.commit_limit_mb)
+pub fn format_flight_line(fr: zrq_gov_core.FlightFrame) -> str {
+    let cpct = zrq_gov_core.pct_of(fr.commit_used_mb, fr.commit_limit_mb)
     let trs = if fr.triggers.is_empty() { "HEARTBEAT" } else { std.text.join(fr.triggers, ",") }
     let top = if fr.top_procs.is_empty() {
         "none"
@@ -102,12 +102,12 @@ pub fn format_flight_line(fr: zrq_gov.FlightFrame) -> str {
 pub fn append_incidents(
     log_path: str,
     old_path: str,
-    rep: zrq_gov.Report,
-    alerts: Vec<zrq_gov.Finding>
+    rep: zrq_gov_core.Report,
+    alerts: Vec<zrq_gov_core.Finding>
 ) -> bool needs { std.sys.Fs } {
     if alerts.is_empty() { return true }
     let s = rep.snapshot
-    let cpct = zrq_gov.pct_of(s.commit_used_mb, s.commit_limit_mb)
+    let cpct = zrq_gov_core.pct_of(s.commit_used_mb, s.commit_limit_mb)
     let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(log_path)?) } catch {
         std.sys.IoError { .. } => .None
         std.Malformed { .. } => .None
@@ -189,7 +189,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
     let local = std.sys.Env.var("LOCALAPPDATA") ?? "."
     let ui_exe = "$local\\Programs\\ZeroRequiem\\bin\\zrq-ui.exe"
 
-    provide { zrq_gov.WinProbe, TrayWin } {
+    provide { zrq_gov_core.WinProbe, TrayWin } {
         provide { wb_native.Appearance } { wb_native.apply_theme() }
         let init_rc = TrayWin.init_ex(instance_name, show_ui, refresh_ms, no_tray)
         if init_rc != 0 {
@@ -197,16 +197,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         }
 
         // Pre-seed Flight Recorder tab with recent persisted frames from disk
-        let recent_fl = zrq_gov.read_flight_frames(flight_path, 40)
+        let recent_fl = zrq_gov_core.read_flight_frames(flight_path, 40)
         for rf in recent_fl {
             TrayWin.push_flight_summary(format_flight_line(rf))
         }
 
         let gate = AlertGate {}
-        let prev = zrq_gov.capture_live()
-        let first_rep = zrq_gov.evaluate(prev.clone(), .None, zrq_gov.Thresholds {})
+        let prev = zrq_gov_core.capture_live()
+        let first_rep = zrq_gov_core.evaluate(prev.clone(), .None, zrq_gov_core.Thresholds {})
         let init_alerts = filter_new_alerts(mut gate, prev.uptime_sec, first_rep.findings)
-        let title0 = if init_alerts.is_empty() { "" } else { "Requiem Task Manager [${first_rep.status}]" }
+        let title0 = if init_alerts.is_empty() { "" } else { "Task Manager [${first_rep.status}]" }
         let body0 = if init_alerts.is_empty() { "" } else { init_alerts[0].message.clone() }
         let _ = append_incidents(log_path, old_path, first_rep, init_alerts)
         let _ = TrayWin.update(
@@ -255,7 +255,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
             } else {
                 ""
             }
-            if zrq_gov.decode_live_flight_frame(raw_fl, if refresh_ms > 2000 { refresh_ms.to_u64() } else { 2000 }) is .Some(fr) {
+            if zrq_gov_core.decode_live_flight_frame(raw_fl, if refresh_ms > 2000 { refresh_ms.to_u64() } else { 2000 }) is .Some(fr) {
                 let is_anom = !fr.triggers.is_empty()
                 if is_anom || (tick_count % 15 == 0) {
                     TrayWin.push_flight_summary(format_flight_line(fr))
@@ -267,7 +267,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
 
             // Full watchdog alert check every 15 ticks (30s) or on explicit report/mute click
             if ev == 1 || ev == 4 || (tick_count % 15 == 0) {
-                let cur = zrq_gov.capture_live()
+                let cur = zrq_gov_core.capture_live()
                 if ev == 4 {
                     if cur.uptime_sec < gate.muted_until_sec {
                         gate.muted_until_sec = 0
@@ -275,15 +275,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                         gate.muted_until_sec = cur.uptime_sec + 3600
                     }
                 }
-                let elapsed_sec = zrq_gov.sat_sub(cur.uptime_sec, prev.uptime_sec)
+                let elapsed_sec = zrq_gov_core.sat_sub(cur.uptime_sec, prev.uptime_sec)
                 let win_ms = if elapsed_sec == 0 { 1000 } else { elapsed_sec * 1000 }
-                let delta = zrq_gov.compute_delta(prev, cur, win_ms)
+                let delta = zrq_gov_core.compute_delta(prev, cur, win_ms)
                 prev = cur.clone()
-                let rep = zrq_gov.evaluate(move cur, .Some(delta), zrq_gov.Thresholds {})
+                let rep = zrq_gov_core.evaluate(move cur, .Some(delta), zrq_gov_core.Thresholds {})
 
                 let alerts = filter_new_alerts(mut gate, prev.uptime_sec, rep.findings)
                 let is_muted: u8 = if prev.uptime_sec < gate.muted_until_sec { 1 } else { 0 }
-                let atitle = if alerts.is_empty() { "" } else { "Requiem Task Manager [${rep.status}]" }
+                let atitle = if alerts.is_empty() { "" } else { "Task Manager [${rep.status}]" }
                 let abody = if alerts.is_empty() { "" } else { alerts[0].message.clone() }
                 if instance_name == "default" {
                     let _ = append_incidents(log_path, old_path, rep, alerts)
@@ -297,7 +297,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                     abody,
                 )
                 if ev == 1 {
-                    TrayWin.show_box("Requiem Task Manager [${rep.status}]", zrq_gov.format_human(rep))
+                    TrayWin.show_box("Task Manager [${rep.status}]", zrq_gov_core.format_human(rep))
                 }
             }
         }
@@ -309,7 +309,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
 
 test "alert gate enforces per-subsystem cooldown and mute cleanly" {
     let gate = AlertGate { cooldown_sec: 900 }
-    let f1: Vec<zrq_gov.Finding> = [zrq_gov.Finding { severity: "WARN", subsystem: "gpu.vram", message: "VRAM high" }]
+    let f1: Vec<zrq_gov_core.Finding> = [zrq_gov_core.Finding { severity: "WARN", subsystem: "gpu.vram", message: "VRAM high" }]
     let fired1 = filter_new_alerts(mut gate, 1000, f1)
     assert fired1.len() == 1
     let fired2 = filter_new_alerts(mut gate, 1200, f1)
@@ -323,7 +323,7 @@ test "alert gate enforces per-subsystem cooldown and mute cleanly" {
 
 test "append_incidents and format_flight_line produce compact valid records in MemFs" {
     provide { std.sys.MemFs } {
-        let s = zrq_gov.Snapshot {
+        let s = zrq_gov_core.Snapshot {
             ram_total_mb: 32593,
             ram_avail_mb: 16000,
             commit_used_mb: 20000,
@@ -337,7 +337,7 @@ test "append_incidents and format_flight_line produce compact valid records in M
             pagefile_on_d: false,
             uptime_sec: 500,
         }
-        let rep = zrq_gov.evaluate(move s, .None, zrq_gov.Thresholds {})
+        let rep = zrq_gov_core.evaluate(move s, .None, zrq_gov_core.Thresholds {})
         assert build_tooltip(rep).len() <= 120
         assert append_incidents("gov.jsonl", "gov.old.jsonl", rep, rep.findings)
         let text = std.sys.Fs.read_text("gov.jsonl")?
@@ -345,12 +345,12 @@ test "append_incidents and format_flight_line produce compact valid records in M
         assert decoded.subsystem == "gpu.vram"
         assert decoded.severity == "WARN"
 
-        let fl = zrq_gov.FlightFrame {
+        let fl = zrq_gov_core.FlightFrame {
             uptime_sec: 500, tick_gap_ms: 5200, cpu_pm: 880,
             commit_used_mb: 60000, commit_limit_mb: 70000, hard_faults_ps: 190,
             max_disk_ms_x10: 310, busy_disk: "0 D:", severity: "CRIT",
             triggers: ["SCHEDULER_FREEZE_GAP", "DISK_STALL"],
-            top_procs: [zrq_gov.FlightProc { pid: 99, name: "hog.exe", ancestry: "hog.exe(99) <- cmd.exe(10)" }],
+            top_procs: [zrq_gov_core.FlightProc { pid: 99, name: "hog.exe", ancestry: "hog.exe(99) <- cmd.exe(10)" }],
         }
         let line = format_flight_line(fl)
         assert line.contains("DISK_STALL")

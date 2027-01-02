@@ -278,7 +278,7 @@ static void scan_start_menu_lnk(ReqCatalogEntry* arr, int* cnt, int max_n, const
 static int build_catalog(ReqCatalogEntry* entries, int max_entries, int full) {
     int cnt = 0;
 
-    // 0. Sibling or installed Requiem Task Manager first-class entry!
+    // 0. Sibling or installed Task Manager first-class entry!
     {
         WCHAR self[MAX_PATH] = L"";
         GetModuleFileNameW(NULL, self, MAX_PATH - 1);
@@ -295,7 +295,7 @@ static int build_catalog(ReqCatalogEntry* entries, int max_entries, int full) {
         if (wtm[0] && GetFileAttributesW(wtm) != INVALID_FILE_ATTRIBUTES) {
             char tm_path[512] = "";
             WideCharToMultiByte(CP_UTF8, 0, wtm, -1, tm_path, sizeof(tm_path) - 1, NULL, NULL);
-            add_catalog(entries, &cnt, max_entries, "Requiem Task Manager",
+            add_catalog(entries, &cnt, max_entries, "Task Manager",
                 "taskmgr processes cpu memory gpu disk network monitor flight recorder", tm_path, "App", REQ_KIND_APP, 0);
         }
     }

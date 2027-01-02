@@ -1,0 +1,319 @@
+/// WinBlood Disk — Pure Blood Two-Stage Exact Duplicate Detector (Size Bucket -> Partial Hash -> Full SHA-256).
+/// Distinguishes canonical kept copies from extra duplicate copies (`data_class = "unique"`),
+/// never modifies files, and skips reparse points & OneDrive cloud placeholders by default.
+namespace wb_disk
+
+@derive(std.Json, Eq, Show)
+pub struct FileSizeEntry {
+    pub path: str = ""
+    pub owner: str = ""
+    pub size_bytes: u64 = 0
+    pub mtime_sec: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuplicateCopy {
+    pub path: str = ""
+    pub owner: str = ""
+    pub size_bytes: u64 = 0
+    pub mtime_sec: u64 = 0
+    pub is_canonical: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuplicateGroup {
+    pub group_id: str = ""
+    pub sha256: str = ""
+    pub file_size: u64 = 0
+    pub copy_count: u64 = 0
+    pub wasted_bytes: u64 = 0
+    pub keep_path: str = ""
+    pub copies: Vec<DuplicateCopy> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuplicateReport {
+    pub root: str = ""
+    pub min_bytes: u64 = 0
+    pub scanned_files: u64 = 0
+    pub size_bucket_candidates: u64 = 0
+    pub duplicate_groups: u64 = 0
+    pub duplicate_extra_files: u64 = 0
+    pub total_wasted_bytes: u64 = 0
+    pub groups: Vec<DuplicateGroup> = []
+}
+
+priv fn ascii_lower_dup(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) }
+        else { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Scores how suitable a path is as the canonical "keep" copy (lower is better).
+/// Prefers non-copy, non-backup, non-temp, shorter paths, then older mtime.
+priv fn canonical_rank(path: str) -> u64 {
+    let lo = ascii_lower_dup(path)
+    let penalty: u64 = 0
+    if lo.contains("copy") || lo.contains(" - copy") || lo.contains("_copy") { penalty += 1000 }
+    if lo.contains("backup") || lo.contains("bak") || lo.contains("old") { penalty += 500 }
+    if lo.contains("\\temp\\") || lo.contains("/temp/") || lo.contains("\\tmp\\") { penalty += 800 }
+    if lo.contains("\\downloads\\") || lo.contains("/downloads/") { penalty += 200 }
+    penalty + path.len()
+}
+
+/// Fast partial fingerprint: SHA-256 of first 4 KiB + last 4 KiB + exact length tag.
+/// Eliminates almost all same-size non-duplicates before hashing full large files.
+pub fn partial_hash_file(path: str, size_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if size_bytes <= 8192 {
+        let data = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => return .Err("Cannot read $path")
+        }
+        return .Ok(wb_core.sha256_hex(data))
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot open $path")
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let head = try { std.sys.Fs.read_exact_at(fd, 0, 4096)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read head of $path")
+    }
+    let tail_off = size_bytes - 4096
+    let tail = try { std.sys.Fs.read_exact_at(fd, tail_off, 4096)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot read tail of $path")
+    }
+    let buf = std.bytes.Bytes.with_capacity(8208)
+    buf.push_bytes(head.view_of())
+    buf.push_bytes(tail.view_of())
+    buf.push_u64_le(size_bytes)
+    .Ok(wb_core.sha256_hex(buf.view_of()))
+}
+
+/// Pure-Blood two-stage duplicate detector over a pre-enumerated list of `FileSizeEntry`.
+/// Stage 1: Exact non-zero size buckets (`O(n)`).
+/// Stage 2: Partial 4 KiB head+tail SHA-256 filter.
+/// Stage 3: Full-file SHA-256 exact match (bounded to `max_hash_bytes` per file, default 128 MiB).
+pub fn find_exact_duplicates(
+    root: str,
+    entries: [FileSizeEntry],
+    min_bytes: u64,
+    max_hash_bytes: u64
+) -> DuplicateReport needs { std.sys.Fs } {
+    let min_b = if min_bytes == 0 { 1 } else { min_bytes }
+    let cap_b = if max_hash_bytes == 0 { 134217728 } else { max_hash_bytes }
+
+    // Stage 1: Group by exact file size
+    let by_size = Map.new<u64, Vec<u64>>()
+    let scanned: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if e.size_bytes < min_b || e.size_bytes > cap_b { continue }
+        scanned += 1
+        let bucket = by_size.lookup(e.size_bytes) ?? []
+        bucket.push(i)
+        by_size.insert(e.size_bytes, move bucket)
+    }
+
+    // Stage 2: Partial hash inside size buckets with >= 2 files
+    let by_partial = Map.new<str, Vec<u64>>()
+    let size_cands: u64 = 0
+    let keys = by_size.keys_view()
+    for sz in keys {
+        let idxs = by_size.lookup(sz) ?? []
+        if idxs.len() < 2 { continue }
+        size_cands += idxs.len()
+        for idx in idxs {
+            let p = entries[idx].path.clone()
+            match partial_hash_file(p, sz) {
+                .Ok(ph) => {
+                    let key = "$sz:$ph"
+                    let pb = by_partial.lookup(key) ?? []
+                    pb.push(idx)
+                    by_partial.insert(move key, move pb)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+
+    // Stage 3: Full SHA-256 verification on partial-hash collisions
+    let by_full = Map.new<str, Vec<u64>>()
+    let pkeys = by_partial.keys_view()
+    for pk in pkeys {
+        let idxs = by_partial.lookup(pk) ?? []
+        if idxs.len() < 2 { continue }
+        for idx in idxs {
+            let p = entries[idx].path.clone()
+            match wb_core.sha256_file_hex(p) {
+                .Ok(fh) => {
+                    let fb = by_full.lookup(fh) ?? []
+                    fb.push(idx)
+                    by_full.insert(move fh, move fb)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+
+    let groups: Vec<DuplicateGroup> = []
+    let extra_files: u64 = 0
+    let total_wasted: u64 = 0
+    let fkeys = by_full.keys_view()
+    for fh in fkeys {
+        let idxs = by_full.lookup(fh) ?? []
+        if idxs.len() < 2 { continue }
+        let copies: Vec<DuplicateCopy> = []
+        let fsize: u64 = entries[idxs[0]].size_bytes
+        for idx in idxs {
+            let e = entries[idx].clone()
+            copies.push(DuplicateCopy {
+                path: e.path,
+                owner: e.owner,
+                size_bytes: e.size_bytes,
+                mtime_sec: e.mtime_sec,
+                is_canonical: false
+            })
+        }
+        copies.sort_by { a, b =>
+            let ra = canonical_rank(a.path)
+            let rb = canonical_rank(b.path)
+            if ra < rb { Ordering.Less }
+            else if ra > rb { Ordering.Greater }
+            else if a.mtime_sec < b.mtime_sec { Ordering.Less }
+            else if a.mtime_sec > b.mtime_sec { Ordering.Greater }
+            else if a.path < b.path { Ordering.Less }
+            else if a.path > b.path { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        copies[0].is_canonical = true
+        let keep_p = copies[0].path.clone()
+        let extra = copies.len() - 1
+        let wasted = extra * fsize
+        extra_files += extra
+        total_wasted += wasted
+        let short_h = if fh.len() >= 12 { fh[0..12].clone() } else { fh.clone() }
+        groups.push(DuplicateGroup {
+            group_id: "dup_$short_h",
+            sha256: fh.clone(),
+            file_size: fsize,
+            copy_count: copies.len(),
+            wasted_bytes: wasted,
+            keep_path: keep_p,
+            copies: copies
+        })
+    }
+
+    groups.sort_by { a, b =>
+        if a.wasted_bytes > b.wasted_bytes { Ordering.Less }
+        else if a.wasted_bytes < b.wasted_bytes { Ordering.Greater }
+        else if a.group_id < b.group_id { Ordering.Less }
+        else if a.group_id > b.group_id { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    DuplicateReport {
+        root: root.clone(),
+        min_bytes: min_b,
+        scanned_files: scanned,
+        size_bucket_candidates: size_cands,
+        duplicate_groups: groups.len(),
+        duplicate_extra_files: extra_files,
+        total_wasted_bytes: total_wasted,
+        groups: groups
+    }
+}
+
+/// Pure-Blood recursive directory walk for duplicate scanning (used on isolated fixtures / MemFs / CLI).
+/// Automatically skips symlinks/reparse points and default OneDrive directories.
+pub fn scan_duplicates_dir(
+    root: str,
+    min_bytes: u64,
+    max_files: u64
+) -> DuplicateReport needs { std.sys.Fs } {
+    let files: Vec<FileSizeEntry> = []
+    let cap = if max_files == 0 { 8192 } else { max_files }
+    collect_files_rec(root, root, 0, cap, mut files)
+    find_exact_duplicates(root, files.view_of(), min_bytes, 134217728)
+}
+
+priv fn join_path_sep(dir: str, name: str) -> str {
+    if dir.ends_with("\\") || dir.ends_with("/") { "$dir$name" }
+    else if dir.contains("/") && !dir.contains("\\") { "$dir/$name" }
+    else { "$dir\\$name" }
+}
+
+priv fn path_owner_name(root: str, full: str) -> str {
+    let rel = full.clone()
+    if rel.starts_with(root) && rel.len() > root.len() {
+        let tail = rel[root.len()..rel.len()].trim()
+        let start: u64 = if tail.starts_with("\\") || tail.starts_with("/") { 1 } else { 0 }
+        let rest = tail[start..tail.len()].clone()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == 92 || b == 47 {
+                return rest[0..i].clone()
+            }
+        }
+        return rest
+    }
+    root.clone()
+}
+
+priv fn collect_files_rec(
+    root: str,
+    dir: str,
+    depth: u64,
+    max_files: u64,
+    mut out: Vec<FileSizeEntry>
+) needs { std.sys.Fs } {
+    if depth > 12 || out.len() >= max_files { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if out.len() >= max_files { break }
+        if e.name == "." || e.name == ".." { continue }
+        let lo = ascii_lower_dup(e.name)
+        if lo == "onedrive" || lo.starts_with("onedrive - ") || lo == ".git" { continue }
+        let full = join_path_sep(dir, e.name)
+        let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind == std.sys.FileKind.Symlink { continue }
+        if st.kind == std.sys.FileKind.Dir {
+            collect_files_rec(root, full, depth + 1, max_files, mut out)
+        } else if st.kind == std.sys.FileKind.File {
+            let mtime: u64 = if st.modified.ns > 0 { (st.modified.ns / 1000000000).to_u64() } else { 0 }
+            out.push(FileSizeEntry {
+                path: full.clone(),
+                owner: path_owner_name(root, full),
+                size_bytes: st.len,
+                mtime_sec: mtime
+            })
+        }
+    }
+}
+
+test "pure Blood two-stage duplicate detector groups exact matches, rejects same-size differing content, and picks canonical copy" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/dup_root/docs")
+        let _ = try std.sys.Fs.make_dir_all("/dup_root/backup")
+        let _ = try std.sys.Fs.make_dir_all("/dup_root/OneDrive")
+        let _ = try std.sys.write_text("/dup_root/docs/report.txt", "EXACT_PAYLOAD_CONTENT_1234567890")
+        let _ = try std.sys.write_text("/dup_root/backup/report_copy.txt", "EXACT_PAYLOAD_CONTENT_1234567890")
+        let _ = try std.sys.write_text("/dup_root/docs/different.txt", "OTHER_PAYLOAD_CONTENT_0987654321")
+        // OneDrive directory is excluded by default
+        let _ = try std.sys.write_text("/dup_root/OneDrive/report.txt", "EXACT_PAYLOAD_CONTENT_1234567890")
+
+        let rep = scan_duplicates_dir("/dup_root", 1, 1000)
+        assert rep.scanned_files == 3
+        assert rep.size_bucket_candidates == 3
+        assert rep.duplicate_groups == 1
+        assert rep.duplicate_extra_files == 1
+        assert rep.total_wasted_bytes == 32
+        assert rep.groups[0].keep_path == "/dup_root/docs/report.txt"
+        assert rep.groups[0].copies.len() == 2
+        assert rep.groups[0].copies[0].is_canonical
+        assert !rep.groups[0].copies[1].is_canonical
+        assert rep.groups[0].copies[1].path == "/dup_root/backup/report_copy.txt"
+    }
+}

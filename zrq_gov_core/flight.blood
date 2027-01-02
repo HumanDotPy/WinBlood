@@ -1,6 +1,6 @@
 /// ZeroRequiem Crash & Freeze Flight Recorder + Agent Mesh Resource Hints (`zrq_gov/flight.blood`).
 /// 100% pure Blood domain logic — zero OS/Win32 coupling, tested in-memory with MemFs.
-namespace zrq_gov
+namespace zrq_gov_core
 
 @derive(std.Json, Eq, Show)
 pub struct FlightProc {

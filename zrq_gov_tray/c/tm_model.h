@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "../../zrq_gov/c/probe_win32.h"
+#include "../../zrq_gov_core/c/probe_win32.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -1,0 +1,352 @@
+/// WinBlood Disk — Pure Blood Optional Game Hibernation Candidate Estimator.
+/// Reads ONLY existing local game metadata (Requiem Arcade library/sessions JSON,
+/// Steam libraryfolders.vdf + appmanifest_*.acf, Epic Manifests/*.item).
+/// Strict invariants:
+///   - Read-only; NEVER reads credentials/tokens/account IDs (ignores LastOwner etc.).
+///   - NEVER deletes or modifies any game or save files.
+///   - Explicitly distinguishes game install binaries (`regenerable`, `regen_cost = "high"`)
+///     from save files (`unique`, `irreplaceable`, never targeted).
+namespace wb_disk
+
+@derive(std.Json, Eq, Show)
+pub struct ArcadeMetaEntry {
+    pub id: str = ""
+    pub playtime_sec: u64 = 0
+    pub last_played: u64 = 0
+    pub favorite: bool = false
+    pub hidden: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArcadeLibraryFile {
+    pub meta: Vec<ArcadeMetaEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArcadeSessionEntry {
+    pub game_id: str = ""
+    pub game_title: str = ""
+    pub platform: str = ""
+    pub started_unix: u64 = 0
+    pub duration_sec: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ArcadeSessionsFile {
+    pub sessions: Vec<ArcadeSessionEntry> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GameHibernationCandidate {
+    pub id: str = ""
+    pub title: str = ""
+    pub platform: str = ""
+    pub install_path: str = ""
+    pub size_bytes: u64 = 0
+    pub last_played_unix: u64 = 0
+    pub idle_days: u64 = 0
+    pub playtime_sec: u64 = 0
+    pub favorite: bool = false
+    pub data_class: str = "regenerable"
+    pub regen_cost: str = "high"
+    pub recommendation: str = ""
+    pub save_note: str = "Save data is Unique/Irreplaceable and stays untouched"
+}
+
+/// Extracts quoted Valve VDF/ACF key-value pairs on a line: `"key"   "value"`.
+pub fn parse_vdf_kv(line: str) -> Option<(str, str)> {
+    let parts: Vec<str> = []
+    let in_q = false
+    let cur = std.bytes.Bytes.new()
+    let esc = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if !in_q {
+            if b == 34 { in_q = true; cur.clear() }
+        } else {
+            if esc {
+                cur.push_byte(b)
+                esc = false
+            } else if b == 92 {
+                esc = true
+            } else if b == 34 {
+                in_q = false
+                let s = cur.to_str() ?? continue
+                parts.push(s)
+                if parts.len() >= 2 { break }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+    }
+    if parts.len() >= 2 { .Some((parts[0].clone(), parts[1].clone())) } else { .None }
+}
+
+/// Parses Steam `libraryfolders.vdf` to find all Steam library roots (read-only).
+pub fn parse_steam_library_roots(vdf_txt: str) -> Vec<str> {
+    let roots: Vec<str> = []
+    let seen = Set.new<str>()
+    for ln in vdf_txt.lines() {
+        if parse_vdf_kv(ln) is .Some((k, v)) {
+            if k == "path" && !v.is_empty() && !seen.contains(v) {
+                let _ = seen.insert(v.clone())
+                roots.push(v)
+            }
+        }
+    }
+    roots
+}
+
+/// Parses a single Steam `appmanifest_<id>.acf` file without touching account fields.
+pub fn parse_steam_acf(
+    acf_txt: str,
+    lib_root: str,
+    now_unix: u64
+) -> Option<GameHibernationCandidate> {
+    let appid = ""
+    let name = ""
+    let installdir = ""
+    let last_played: u64 = 0
+    let last_updated: u64 = 0
+    let size_bytes: u64 = 0
+
+    for ln in acf_txt.lines() {
+        if parse_vdf_kv(ln) is .Some((k, v)) {
+            if k == "appid" { appid = v }
+            else if k == "name" { name = v }
+            else if k == "installdir" { installdir = v }
+            else if k == "LastPlayed" { last_played = std.num.parse_u64(v) ?? 0 }
+            else if k == "LastUpdated" { last_updated = std.num.parse_u64(v) ?? 0 }
+            else if k == "SizeOnDisk" { size_bytes = std.num.parse_u64(v) ?? 0 }
+            // Intentionally ignore LastOwner or any account fields.
+        }
+    }
+    if appid.is_empty() || name.is_empty() || size_bytes == 0 { return .None }
+    // Skip Steamworks Common Redistributables (appid 228980)
+    if appid == "228980" { return .None }
+
+    let ref_ts = if last_played > 0 { last_played } else { last_updated }
+    let idle_days: u64 = if ref_ts > 0 && now_unix > ref_ts { (now_unix - ref_ts) / 86400 } else { 0 }
+    let full_path = if installdir.is_empty() {
+        "$lib_root\\steamapps\\common"
+    } else {
+        "$lib_root\\steamapps\\common\\$installdir"
+    }
+    let gb_tenths = (size_bytes * 10) / 1073741824
+    let rec = if size_bytes >= 21474836480 {
+        "Hibernate or archive via Steam (saves stay preserved; ${gb_tenths / 10}.${gb_tenths % 10} GB redownload)"
+    } else {
+        "Uninstall via Steam launcher or archive (saves stay preserved)"
+    }
+    .Some(GameHibernationCandidate {
+        id: "steam:$appid",
+        title: name,
+        platform: "Steam",
+        install_path: full_path,
+        size_bytes: size_bytes,
+        last_played_unix: ref_ts,
+        idle_days: idle_days,
+        playtime_sec: 0,
+        favorite: false,
+        data_class: "regenerable",
+        regen_cost: if size_bytes >= 21474836480 { "high" } else { "medium" },
+        recommendation: rec
+    })
+}
+
+/// Parses an Epic Games Launcher `.item` manifest (JSON, read-only).
+pub fn parse_epic_item(json_txt: str, now_unix: u64, arcade_last: u64, arcade_play: u64, arcade_fav: bool) -> Option<GameHibernationCandidate> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(wb_core.strip_bom(json_txt)).view_of())
+    let title = try { cur.field("DisplayName")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let loc = try { cur.field("InstallLocation")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let sz = try { cur.field("InstallSize")?.as_u64()? } catch { std.json.Bad { .. } => 0 }
+    let app_name = try { cur.field("AppName")?.as_str()? } catch { std.json.Bad { .. } => title.clone() }
+    if title.is_empty() || loc.is_empty() || sz == 0 { return .None }
+    let idle_days: u64 = if arcade_last > 0 && now_unix > arcade_last { (now_unix - arcade_last) / 86400 } else { 0 }
+    .Some(GameHibernationCandidate {
+        id: "epic:$app_name",
+        title: title,
+        platform: "Epic Games",
+        install_path: loc,
+        size_bytes: sz,
+        last_played_unix: arcade_last,
+        idle_days: idle_days,
+        playtime_sec: arcade_play,
+        favorite: arcade_fav,
+        data_class: "regenerable",
+        regen_cost: if sz >= 21474836480 { "high" } else { "medium" },
+        recommendation: "Hibernate or uninstall via Epic launcher (saves stay preserved)"
+    })
+}
+
+/// Loads Requiem Arcade local playtime/session data from `%LOCALAPPDATA%\ZeroRequiem` (if present).
+pub fn load_arcade_metadata(zrq_dir: str) -> (ArcadeLibraryFile, ArcadeSessionsFile) needs { std.sys.Fs } {
+    let lib_raw = std.sys.Fs.read_text("$zrq_dir\\arcade-library.json") ?? ""
+    let lib = if lib_raw.is_empty() {
+        ArcadeLibraryFile {}
+    } else {
+        try { std.json.decode<ArcadeLibraryFile>(wb_core.strip_bom(lib_raw))? } catch {
+            std.json.Bad { .. } => ArcadeLibraryFile {}
+        }
+    }
+    let ses_raw = std.sys.Fs.read_text("$zrq_dir\\arcade-sessions.json") ?? ""
+    let ses = if ses_raw.is_empty() {
+        ArcadeSessionsFile {}
+    } else {
+        try { std.json.decode<ArcadeSessionsFile>(wb_core.strip_bom(ses_raw))? } catch {
+            std.json.Bad { .. } => ArcadeSessionsFile {}
+        }
+    }
+    (lib, ses)
+}
+
+priv fn norm_game_key(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) }
+        else if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Discovers optional game hibernation candidates from existing Steam/Epic/Arcade local data.
+/// Never touches credentials, never deletes files; excludes favorites and games smaller than `min_bytes`.
+pub fn discover_game_hibernation(
+    steam_root: str,
+    epic_manifests_dir: str,
+    zrq_dir: str,
+    now_unix: u64,
+    min_idle_days: u64,
+    min_bytes: u64
+) -> Vec<GameHibernationCandidate> needs { std.sys.Fs } {
+    let (arc_lib, arc_ses) = if zrq_dir.is_empty() {
+        (ArcadeLibraryFile {}, ArcadeSessionsFile {})
+    } else {
+        load_arcade_metadata(zrq_dir)
+    }
+
+    // Index Arcade metadata by normalized title/id for playtime & favorite enrichment
+    let arc_last = Map.new<str, u64>()
+    let arc_play = Map.new<str, u64>()
+    let arc_fav = Set.new<str>()
+    for m in arc_lib.meta {
+        let nk = norm_game_key(m.id)
+        if !nk.is_empty() {
+            arc_last.insert(nk.clone(), m.last_played)
+            arc_play.insert(nk.clone(), m.playtime_sec)
+            if m.favorite { let _ = arc_fav.insert(nk) }
+        }
+    }
+    for s in arc_ses.sessions {
+        let tk = norm_game_key(s.game_title)
+        if !tk.is_empty() {
+            let prev = arc_last.lookup(tk) ?? 0
+            if s.started_unix > prev { arc_last.insert(tk.clone(), s.started_unix) }
+            let pp = arc_play.lookup(tk) ?? 0
+            arc_play.insert(tk, pp + s.duration_sec)
+        }
+    }
+
+    let cands: Vec<GameHibernationCandidate> = []
+    let seen_ids = Set.new<str>()
+
+    // 1. Steam libraryfolders.vdf + appmanifest_*.acf
+    if !steam_root.is_empty() {
+        let vdf_path = "$steam_root\\steamapps\\libraryfolders.vdf"
+        let roots: Vec<str> = [steam_root.clone()]
+        let vdf_raw = std.sys.Fs.read_text(vdf_path) ?? ""
+        if !vdf_raw.is_empty() {
+            for r in parse_steam_library_roots(vdf_raw) {
+                if !roots.contains(r) { roots.push(r.clone()) }
+            }
+        }
+        for lr in roots {
+            let sdir = "$lr\\steamapps"
+            let ents = try { std.sys.Fs.list(sdir)? } catch { std.sys.IoError { .. } => continue }
+            for e in ents {
+                if !e.name.starts_with("appmanifest_") || !e.name.ends_with(".acf") { continue }
+                let raw = try { std.sys.Fs.read_text("$sdir\\${e.name}")? } catch {
+                    std.sys.IoError { .. } => continue
+                    std.Malformed { .. } => continue
+                }
+                if parse_steam_acf(raw, lr, now_unix) is .Some(g) {
+                    if seen_ids.contains(g.id) { continue }
+                    let tk = norm_game_key(g.title)
+                    let al = arc_last.lookup(tk) ?? 0
+                    if al > g.last_played_unix {
+                        g.last_played_unix = al
+                        g.idle_days = if now_unix > al { (now_unix - al) / 86400 } else { 0 }
+                    }
+                    g.playtime_sec = arc_play.lookup(tk) ?? 0
+                    g.favorite = arc_fav.contains(tk)
+                    if !g.favorite && g.size_bytes >= min_bytes && g.idle_days >= min_idle_days {
+                        let _ = seen_ids.insert(g.id.clone())
+                        cands.push(g)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Epic Games Manifests (*.item)
+    if !epic_manifests_dir.is_empty() {
+        let ents = try { std.sys.Fs.list(epic_manifests_dir)? } catch { std.sys.IoError { .. } => [] }
+        for e in ents {
+            if !e.name.ends_with(".item") { continue }
+            let raw = try { std.sys.Fs.read_text("$epic_manifests_dir\\${e.name}")? } catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let al: u64 = 0
+            let ap: u64 = 0
+            let af = false
+            if parse_epic_item(raw, now_unix, al, ap, af) is .Some(g) {
+                if seen_ids.contains(g.id) { continue }
+                let tk = norm_game_key(g.title)
+                let al2 = arc_last.lookup(tk) ?? 0
+                if al2 > 0 {
+                    g.last_played_unix = al2
+                    g.idle_days = if now_unix > al2 { (now_unix - al2) / 86400 } else { 0 }
+                }
+                g.playtime_sec = arc_play.lookup(tk) ?? 0
+                g.favorite = arc_fav.contains(tk)
+                if !g.favorite && g.size_bytes >= min_bytes && g.idle_days >= min_idle_days {
+                    let _ = seen_ids.insert(g.id.clone())
+                    cands.push(g)
+                }
+            }
+        }
+    }
+
+    cands.sort_by { a, b =>
+        if a.size_bytes > b.size_bytes { Ordering.Less }
+        else if a.size_bytes < b.size_bytes { Ordering.Greater }
+        else if a.idle_days > b.idle_days { Ordering.Less }
+        else if a.idle_days < b.idle_days { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    cands
+}
+
+test "pure Blood game hibernation parses Steam VDF/ACF and Arcade metadata without credentials" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/steam/steamapps")
+        let _ = try std.sys.Fs.make_dir_all("/zrq")
+        let vdf = "\"libraryfolders\"\n{\n  \"0\"\n  {\n    \"path\" \"/steam\"\n  }\n}\n"
+        let _ = try std.sys.write_text("/steam/steamapps/libraryfolders.vdf", vdf)
+        let acf_old = "\"AppState\"\n{\n  \"appid\" \"306130\"\n  \"name\" \"Elder Scrolls Online\"\n  \"installdir\" \"Zenimax Online\"\n  \"LastPlayed\" \"1700000000\"\n  \"SizeOnDisk\" \"96982363654\"\n  \"LastOwner\" \"76561198000000000\"\n}\n"
+        let acf_recent = "\"AppState\"\n{\n  \"appid\" \"714010\"\n  \"name\" \"Aimlabs\"\n  \"installdir\" \"Aimlabs\"\n  \"LastPlayed\" \"1710000000\"\n  \"SizeOnDisk\" \"7590932238\"\n}\n"
+        let _ = try std.sys.write_text("/steam/steamapps/appmanifest_306130.acf", acf_old)
+        let _ = try std.sys.write_text("/steam/steamapps/appmanifest_714010.acf", acf_recent)
+
+        let now: u64 = 1710000000 + (5 * 86400)
+        let cands = discover_game_hibernation("/steam", "", "/zrq", now, 30, 536870912)
+        assert cands.len() == 1
+        assert cands[0].title == "Elder Scrolls Online"
+        assert cands[0].size_bytes == 96982363654
+        assert cands[0].data_class == "regenerable"
+        assert cands[0].regen_cost == "high"
+        assert cands[0].idle_days >= 100
+    }
+}

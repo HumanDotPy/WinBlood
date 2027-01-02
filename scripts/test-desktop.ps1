@@ -3,6 +3,7 @@ param([Parameter(Mandatory)][string]$Payload,[switch]$Capture)
 $ErrorActionPreference='Stop'
 $bar=(Resolve-Path (Join-Path $Payload 'wb-bar.exe')).Path
 $work=Join-Path (Split-Path $PSScriptRoot) '.blood'
+New-Item -ItemType Directory -Force $work | Out-Null
 $driver=Join-Path $work 'test-desktop.exe'
 $registry='HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 function Read-ShellValue {
@@ -21,6 +22,14 @@ try {
     $original=Read-ShellValue
     $owners=Get-DesktopOwners
     & "$PSScriptRoot/one-login.ps1" -Action Test -Payload $Payload
+    clang "$PSScriptRoot/test-desktop-apps.c" -o "$work/test-desktop-apps.exe"
+    if($LASTEXITCODE){throw 'AppsFolder driver compilation failed'}
+    & "$work/test-desktop-apps.exe"
+    if($LASTEXITCODE){throw "Packaged app discovery failed ($LASTEXITCODE)"}
+    clang "$PSScriptRoot/test-desktop-launch.c" -o "$work/test-desktop-launch.exe"
+    if($LASTEXITCODE){throw 'Shortcut driver compilation failed'}
+    & "$work/test-desktop-launch.exe"
+    if($LASTEXITCODE){throw "Desktop shortcut test failed ($LASTEXITCODE)"}
     clang "$PSScriptRoot/test-primary.c" -o "$work/test-primary.exe" -Xlinker user32.lib
     if($LASTEXITCODE){throw 'Primary driver compilation failed'}
     & "$work/test-primary.exe" $bar

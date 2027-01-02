@@ -1,0 +1,627 @@
+/// WinBlood Settings — Pure Blood Installed Apps Inventory, Incremental Cache & Official Uninstaller Planner.
+///
+/// Safety invariants:
+///   1. NEVER invokes MSI repair APIs (`MsiGetProductInfo`, `MsiConfigureProduct`, `Win32_Product`).
+///   2. Inventory is built strictly from read-only Uninstall registry keys (HKLM64/HKLM32/HKCU)
+///      and read-only AppModel MSIX package metadata.
+///   3. Uninstall plans use ONLY official uninstaller paths, reject command-injection metacharacters,
+///      and ALWAYS require explicit user confirmation before launching any uninstaller.
+///   4. Zero credential access; zero silent uninstalls.
+namespace wb_setup
+
+@derive(std.Json, Eq, Show)
+pub struct InstalledApp {
+    pub id: str = ""
+    pub name: str = ""
+    pub publisher: str = ""
+    pub version: str = ""
+    pub source_kind: str = "win32"      // "win32" | "msi" | "msix"
+    pub registry_source: str = "hklm64" // "hklm64" | "hklm32" | "hkcu" | "msix"
+    pub install_scope: str = "machine"  // "machine" | "user"
+    pub install_location: str = ""
+    pub install_date: str = ""
+    pub estimated_size_kb: u64 = 0
+    pub size_source: str = "pending"    // "registry" | "measured" | "pending"
+    pub icon_source: str = ""
+    pub uninstall_cmd: str = ""
+    pub modify_cmd: str = ""
+    pub package_full_name: str = ""
+    pub package_family: str = ""
+    pub can_uninstall: bool = false
+    pub can_modify: bool = false
+    pub last_seen_unix: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppInventoryCache {
+    pub schema_version: u64 = 1
+    pub updated_unix: u64 = 0
+    pub fingerprint: str = ""
+    pub total_count: u64 = 0
+    pub win32_count: u64 = 0
+    pub msi_count: u64 = 0
+    pub msix_count: u64 = 0
+    pub apps: Vec<InstalledApp> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppDeltaReport {
+    pub source: str = ""
+    pub added: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub updated: Vec<str> = []
+    pub unchanged: u64 = 0
+    pub elapsed_ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UninstallPlan {
+    pub app_id: str = ""
+    pub app_name: str = ""
+    pub publisher: str = ""
+    pub source_kind: str = ""
+    pub official_command: str = ""
+    pub executable: str = ""
+    pub arguments: str = ""
+    pub requires_confirmation: bool = true
+    pub uses_msi_repair_api: bool = false
+    pub safe_to_launch: bool = false
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppStorageTarget {
+    pub app_id: str = ""
+    pub app_name: str = ""
+    pub publisher: str = ""
+    pub install_location: str = ""
+    pub associated_hints: Vec<str> = []
+}
+
+priv fn ascii_lo(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) }
+        else { out.push_byte(c) }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalizes `YYYYMMDD` registry install dates to `YYYY-MM-DD`; preserves other clean date strings.
+pub fn normalize_install_date(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() == 8 {
+        let digits = true
+        for i in 0..8 {
+            let b = t.byte(i)
+            if b < 48 || b > 57 { digits = false; break }
+        }
+        if digits {
+            return "${t[0..4]}-${t[4..6]}-${t[6..8]}"
+        }
+    }
+    t
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        t[1..t.len() - 1].clone()
+    } else {
+        t
+    }
+}
+
+/// Returns true if an MSIX package full name is a known runtime framework / resource pack
+/// that Windows Installed Apps hides from the end-user app list.
+pub fn is_hidden_msix_framework(pkg_full: str) -> bool {
+    let lo = ascii_lo(pkg_full)
+    lo.starts_with("microsoft.vclibs.") ||
+    lo.starts_with("microsoft.ui.xaml.") ||
+    lo.starts_with("microsoft.net.native.") ||
+    lo.starts_with("microsoft.windowsappruntime.") ||
+    lo.starts_with("microsoft.directx") ||
+    lo.starts_with("microsoft.services.store.engagement") ||
+    lo.starts_with("microsoft.advertising.") ||
+    lo.starts_with("microsoft.ink.handwriting.") ||
+    lo.contains("_neutral_split.") ||
+    lo.contains(".split.scale-") ||
+    lo.contains(".split.language-")
+}
+
+/// Parses TSV lines emitted by `wb_setup_apps_scan_source_tsv`:
+///   `id\tname\tpublisher\tversion\tsource_kind\treg_source\tscope\tinstall_loc\tinstall_date\tsize_kb\ticon\tuninstall\tmodify\tpkg_full\tpkg_family`
+pub fn parse_apps_tsv(tsv: str, now_unix: u64) -> Vec<InstalledApp> {
+    let apps: Vec<InstalledApp> = []
+    let seen_id = Set.new<str>()
+    for ln in tsv.lines() {
+        if ln.is_empty() { continue }
+        let c = ln.split("\t")
+        if c.len() < 15 { continue }
+        let id = c[0].trim()
+        let name = c[1].trim()
+        if id.is_empty() || name.is_empty() { continue }
+        if seen_id.contains(id) { continue }
+        let src_kind = c[4].trim()
+        let pkg_full = c[13].trim()
+        if src_kind == "msix" && is_hidden_msix_framework(pkg_full) { continue }
+
+        let sz_kb = std.num.parse_u64(c[9].trim()) ?? 0
+        let uninst = c[11].trim()
+        let modif = c[12].trim()
+        let loc = strip_quotes(c[7])
+        let _ = seen_id.insert(id.clone())
+
+        apps.push(InstalledApp {
+            id: id,
+            name: name,
+            publisher: c[2].trim(),
+            version: c[3].trim(),
+            source_kind: src_kind.clone(),
+            registry_source: c[5].trim(),
+            install_scope: c[6].trim(),
+            install_location: loc,
+            install_date: normalize_install_date(c[8]),
+            estimated_size_kb: sz_kb,
+            size_source: if sz_kb > 0 { "registry" } else { "pending" },
+            icon_source: c[10].trim(),
+            uninstall_cmd: uninst.clone(),
+            modify_cmd: modif.clone(),
+            package_full_name: pkg_full.clone(),
+            package_family: c[14].trim(),
+            can_uninstall: !uninst.is_empty() || (src_kind == "msix" && !pkg_full.is_empty()),
+            can_modify: !modif.is_empty(),
+            last_seen_unix: now_unix
+        })
+    }
+    sort_apps_in_place(mut apps, "name")
+    apps
+}
+
+/// Computes summary counts and wraps an app list into an `AppInventoryCache`.
+pub fn build_inventory_cache(
+    apps: [InstalledApp],
+    fingerprint: str,
+    now_unix: u64
+) -> AppInventoryCache {
+    let list: Vec<InstalledApp> = []
+    let w32: u64 = 0
+    let msi: u64 = 0
+    let msix: u64 = 0
+    for a in apps {
+        if a.source_kind == "msi" { msi += 1 }
+        else if a.source_kind == "msix" { msix += 1 }
+        else { w32 += 1 }
+        list.push(a.clone())
+    }
+    sort_apps_in_place(mut list, "name")
+    AppInventoryCache {
+        schema_version: 1,
+        updated_unix: now_unix,
+        fingerprint: fingerprint.clone(),
+        total_count: list.len(),
+        win32_count: w32,
+        msi_count: msi,
+        msix_count: msix,
+        apps: list
+    }
+}
+
+/// Event-driven incremental merge: replaces ONLY entries from `changed_source`
+/// (`"hklm64"`, `"hklm32"`, `"hkcu"`, `"msix"`, or `"all"`), preserves asynchronously
+/// measured folder sizes for unchanged apps, and returns an exact delta report!
+pub fn merge_incremental_source(
+    prev: AppInventoryCache,
+    changed_source: str,
+    fresh_source_apps: [InstalledApp],
+    new_fingerprint: str,
+    now_unix: u64,
+    elapsed_ms: u64
+) -> (AppInventoryCache, AppDeltaReport) {
+    let old_by_id = Map.new<str, InstalledApp>()
+    let kept: Vec<InstalledApp> = []
+
+    for a in prev.apps {
+        if changed_source == "all" || a.registry_source == changed_source {
+            old_by_id.insert(a.id.clone(), a.clone())
+        } else {
+            kept.push(a.clone())
+        }
+    }
+
+    let added: Vec<str> = []
+    let updated: Vec<str> = []
+    let unchanged: u64 = 0
+    let seen_fresh = Set.new<str>()
+
+    for fresh in fresh_source_apps {
+        let _ = seen_fresh.insert(fresh.id.clone())
+        let merged = fresh.clone()
+        match old_by_id.lookup(fresh.id) {
+            .None => {
+                added.push(fresh.name.clone())
+            }
+            .Some(old) => {
+                if merged.estimated_size_kb == 0 && old.size_source == "measured" &&
+                   old.version == merged.version && old.install_location == merged.install_location {
+                    merged.estimated_size_kb = old.estimated_size_kb
+                    merged.size_source = "measured"
+                }
+                if old.name == merged.name && old.version == merged.version &&
+                   old.publisher == merged.publisher && old.uninstall_cmd == merged.uninstall_cmd {
+                    unchanged += 1
+                } else {
+                    updated.push(merged.name.clone())
+                }
+            }
+        }
+        kept.push(merged)
+    }
+
+    let removed: Vec<str> = []
+    let okeys = old_by_id.keys_view()
+    for oid in okeys {
+        if !seen_fresh.contains(oid) {
+            if old_by_id.lookup(oid) is .Some(oa) {
+                removed.push(oa.name)
+            }
+        }
+    }
+
+    let next_cache = build_inventory_cache(kept.view_of(), new_fingerprint, now_unix)
+    let delta = AppDeltaReport {
+        source: changed_source.clone(),
+        added: added,
+        removed: removed,
+        updated: updated,
+        unchanged: unchanged,
+        elapsed_ms: elapsed_ms
+    }
+    (next_cache, delta)
+}
+
+pub fn default_app_cache_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let d = wb_core.winblood_data_dir()
+    "$d\\installed-apps-cache.json"
+}
+
+pub fn load_app_cache(path: str) -> Option<AppInventoryCache> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    try { .Some(std.json.decode<AppInventoryCache>(wb_core.strip_bom(raw))?) } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn save_app_cache(path: str, cache: AppInventoryCache) -> bool needs { std.sys.Fs } {
+    let txt = std.json.encode<AppInventoryCache>(cache)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(txt))?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn sort_apps_in_place(mut apps: Vec<InstalledApp>, sort_by: str) {
+    if sort_by == "size" {
+        apps.sort_by { a, b =>
+            if a.estimated_size_kb > b.estimated_size_kb { Ordering.Less }
+            else if a.estimated_size_kb < b.estimated_size_kb { Ordering.Greater }
+            else if ascii_lo(a.name) < ascii_lo(b.name) { Ordering.Less }
+            else if ascii_lo(a.name) > ascii_lo(b.name) { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    } else if sort_by == "date" {
+        apps.sort_by { a, b =>
+            if a.install_date > b.install_date { Ordering.Less }
+            else if a.install_date < b.install_date { Ordering.Greater }
+            else if ascii_lo(a.name) < ascii_lo(b.name) { Ordering.Less }
+            else if ascii_lo(a.name) > ascii_lo(b.name) { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    } else {
+        apps.sort_by { a, b =>
+            let la = ascii_lo(a.name)
+            let lb = ascii_lo(b.name)
+            if la < lb { Ordering.Less }
+            else if la > lb { Ordering.Greater }
+            else if a.id < b.id { Ordering.Less }
+            else if a.id > b.id { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+    }
+}
+
+pub fn filter_apps(
+    apps: [InstalledApp],
+    query: str,
+    kind_filter: str,
+    sort_by: str
+) -> Vec<InstalledApp> {
+    let q = ascii_lo(query.trim())
+    let kf = ascii_lo(kind_filter.trim())
+    let out: Vec<InstalledApp> = []
+    for a in apps {
+        if !kf.is_empty() && kf != "all" && a.source_kind != kf { continue }
+        if !q.is_empty() {
+            let match_name = ascii_lo(a.name).contains(q)
+            let match_pub = ascii_lo(a.publisher).contains(q)
+            let match_kind = ascii_lo(a.source_kind).contains(q)
+            if !match_name && !match_pub && !match_kind { continue }
+        }
+        out.push(a.clone())
+    }
+    sort_apps_in_place(mut out, sort_by)
+    out
+}
+
+priv fn has_shell_metachars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 124 || b == 38 || b == 59 || b == 62 || b == 60 || b == 96 || b == 10 || b == 13 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_pkg_full_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 160 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+                 b == 46 || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn extract_msi_guid(cmd: str) -> Option<str> {
+    let lb = try { cmd.find("{")? } catch { NotFound { .. } => return .None }
+    let rb = try { cmd.find_from("}", lb)? } catch { NotFound { .. } => return .None }
+    if rb <= lb + 10 || (rb - lb) > 42 { return .None }
+    let g = cmd[lb..rb + 1].clone()
+    for i in 1..g.len() - 1 {
+        let b = g.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) || b == 45
+        if !ok { return .None }
+    }
+    .Some(g)
+}
+
+priv fn split_official_command(cmd: str) -> (str, str) {
+    let t = cmd.trim()
+    if t.is_empty() { return ("", "") }
+    if t.starts_with("\"") {
+        match try { t.find_from("\"", 1)? } catch { NotFound { .. } => 0 } {
+            0 => return (strip_quotes(t), "")
+            end_q => {
+                let exe = t[1..end_q].clone()
+                let args = if end_q + 1 < t.len() { t[end_q + 1..t.len()].trim() } else { "" }
+                return (exe, args)
+            }
+        }
+    }
+    let lo = ascii_lo(t)
+    match try { lo.find(".exe")? } catch { NotFound { .. } => 0 } {
+        0 => {
+            match try { t.find(" ")? } catch { NotFound { .. } => 0 } {
+                0 => (t, "")
+                sp => (t[0..sp].clone(), t[sp + 1..t.len()].trim())
+            }
+        }
+        pos => {
+            let end_e = pos + 4
+            let exe = t[0..end_e].clone()
+            let args = if end_e < t.len() { t[end_e..t.len()].trim() } else { "" }
+            (exe, args)
+        }
+    }
+}
+
+/// Builds a safe, explicit-confirmation uninstall plan using ONLY official Windows uninstaller paths.
+/// NEVER uses MSI repair flags (`/I`, `/F`) or WMI `Win32_Product`.
+pub fn build_uninstall_plan(app: InstalledApp) -> UninstallPlan {
+    let warnings: Vec<str> = []
+    warnings.push("Explicit user confirmation is required before launching any uninstaller.")
+
+    if app.source_kind == "msix" {
+        if !is_valid_pkg_full_name(app.package_full_name) {
+            warnings.push("Invalid MSIX package full name; refusing to build uninstall command.")
+            return UninstallPlan {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                publisher: app.publisher.clone(),
+                source_kind: "msix",
+                requires_confirmation: true,
+                uses_msi_repair_api: false,
+                safe_to_launch: false,
+                warnings: warnings
+            }
+        }
+        let official = "ms-settings:appsfeatures (MSIX package: ${app.package_full_name})"
+        return UninstallPlan {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            publisher: app.publisher.clone(),
+            source_kind: "msix",
+            official_command: official,
+            executable: "powershell.exe",
+            arguments: "-NoProfile -Command \"Remove-AppxPackage -Package '${app.package_full_name}'\"",
+            requires_confirmation: true,
+            uses_msi_repair_api: false,
+            safe_to_launch: true,
+            warnings: warnings
+        }
+    }
+
+    let cmd_lo = ascii_lo(app.uninstall_cmd)
+    if app.source_kind == "msi" || cmd_lo.contains("msiexec") {
+        if extract_msi_guid(app.uninstall_cmd) is .Some(guid) {
+            let official = "msiexec.exe /X $guid"
+            warnings.push("Uses msiexec.exe /X (official uninstall only — never /I or /F repair).")
+            return UninstallPlan {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                publisher: app.publisher.clone(),
+                source_kind: "msi",
+                official_command: official,
+                executable: "C:\\Windows\\System32\\msiexec.exe",
+                arguments: "/X $guid",
+                requires_confirmation: true,
+                uses_msi_repair_api: false,
+                safe_to_launch: true,
+                warnings: warnings
+            }
+        }
+        warnings.push("MSI entry did not contain a valid product GUID; refusing unverified command.")
+        return UninstallPlan {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            publisher: app.publisher.clone(),
+            source_kind: "msi",
+            official_command: app.uninstall_cmd.clone(),
+            requires_confirmation: true,
+            uses_msi_repair_api: false,
+            safe_to_launch: false,
+            warnings: warnings
+        }
+    }
+
+    let raw = app.uninstall_cmd.trim()
+    if raw.is_empty() {
+        warnings.push("No official UninstallString registered for this app.")
+        return UninstallPlan {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            publisher: app.publisher.clone(),
+            source_kind: "win32",
+            requires_confirmation: true,
+            uses_msi_repair_api: false,
+            safe_to_launch: false,
+            warnings: warnings
+        }
+    }
+    if has_shell_metachars(raw) {
+        warnings.push("Blocked unsafe shell metacharacters in UninstallString.")
+        return UninstallPlan {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            publisher: app.publisher.clone(),
+            source_kind: "win32",
+            official_command: raw,
+            requires_confirmation: true,
+            uses_msi_repair_api: false,
+            safe_to_launch: false,
+            warnings: warnings
+        }
+    }
+    let (exe, args) = split_official_command(raw)
+    if exe.is_empty() {
+        warnings.push("Could not resolve official uninstaller executable.")
+        return UninstallPlan {
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            publisher: app.publisher.clone(),
+            source_kind: "win32",
+            official_command: raw,
+            requires_confirmation: true,
+            uses_msi_repair_api: false,
+            safe_to_launch: false,
+            warnings: warnings
+        }
+    }
+    UninstallPlan {
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        publisher: app.publisher.clone(),
+        source_kind: "win32",
+        official_command: raw,
+        executable: exe,
+        arguments: args,
+        requires_confirmation: true,
+        uses_msi_repair_api: false,
+        safe_to_launch: true,
+        warnings: warnings
+    }
+}
+
+/// Resolves app-associated storage target hints for connecting Installed Apps -> Disk Analyzer!
+pub fn build_app_storage_target(
+    app: InstalledApp,
+    local_appdata: str,
+    roaming_appdata: str,
+    program_data: str
+) -> AppStorageTarget {
+    let hints: Vec<str> = []
+    if !app.install_location.is_empty() {
+        hints.push(app.install_location.clone())
+    }
+    if app.source_kind == "msix" && !app.package_family.is_empty() && !local_appdata.is_empty() {
+        hints.push("$local_appdata\\Packages\\${app.package_family}")
+    }
+    if !local_appdata.is_empty() && !app.name.is_empty() {
+        hints.push("$local_appdata\\${app.name}")
+    }
+    if !roaming_appdata.is_empty() && !app.name.is_empty() {
+        hints.push("$roaming_appdata\\${app.name}")
+    }
+    if !program_data.is_empty() && !app.publisher.is_empty() {
+        hints.push("$program_data\\${app.publisher}")
+    }
+    AppStorageTarget {
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        publisher: app.publisher.clone(),
+        install_location: app.install_location.clone(),
+        associated_hints: hints
+    }
+}
+
+test "pure Blood installed apps parser, incremental merge, cache persistence, and official uninstall safety" {
+    let tsv = "msi:hklm64:{11111111-2222-3333-4444-555555555555}\tWinBlood\tHumanDotPy\t0.3.1\tmsi\thklm64\tmachine\tC:\\Program Files\\WinBlood\t20261229\t18432\tC:\\Program Files\\WinBlood\\wb-setup.exe\tMsiExec.exe /I{11111111-2222-3333-4444-555555555555}\t\t\t\n"
+    let line2 = "win32:hkcu:MyTool\tMy Tool\tAcme\t1.0\twin32\thkcu\tuser\tC:\\Users\\Test\\MyTool\t20261201\t0\t\t\"C:\\Users\\Test\\MyTool\\unins000.exe\" /SILENT\t\t\t\n"
+    let line3 = "msix:Vendor.CoolApp_1.0.0.0_x64__abc123\tCool App\tVendor\t1.0.0.0\tmsix\tmsix\tuser\tC:\\Program Files\\WindowsApps\\Vendor.CoolApp\t\t0\t\t\t\tVendor.CoolApp_1.0.0.0_x64__abc123\tVendor.CoolApp_abc123\n"
+    let line4 = "msix:Microsoft.VCLibs.140.00_14.0_x64__8wekyb3d8bbwe\tVCLibs\tMicrosoft\t14.0\tmsix\tmsix\tuser\tC:\\Program Files\\WindowsApps\\VCLibs\t\t0\t\t\t\tMicrosoft.VCLibs.140.00_14.0_x64__8wekyb3d8bbwe\tMicrosoft.VCLibs.140.00_8wekyb3d8bbwe\n"
+    let all_tsv = "$tsv$line2$line3$line4"
+
+    let parsed = parse_apps_tsv(all_tsv, 1000)
+    assert parsed.len() == 3
+    let cache = build_inventory_cache(parsed.view_of(), "fp_v1", 1000)
+    assert cache.total_count == 3 && cache.msi_count == 1 && cache.win32_count == 1 && cache.msix_count == 1
+
+    let wb_list = filter_apps(cache.apps.view_of(), "winblood", "msi", "name")
+    assert wb_list.len() == 1 && wb_list[0].install_date == "2026-12-29"
+    let msi_plan = build_uninstall_plan(wb_list[0].clone())
+    assert msi_plan.safe_to_launch && msi_plan.requires_confirmation && !msi_plan.uses_msi_repair_api
+    assert msi_plan.arguments == "/X {11111111-2222-3333-4444-555555555555}"
+
+    let bad_app = InstalledApp {
+        id: "win32:bad",
+        name: "Bad",
+        source_kind: "win32",
+        uninstall_cmd: "C:\\uninst.exe & calc.exe"
+    }
+    let bad_plan = build_uninstall_plan(bad_app)
+    assert !bad_plan.safe_to_launch && bad_plan.requires_confirmation
+
+    let c_with_size = cache.clone()
+    for i in 0..c_with_size.apps.len() {
+        if c_with_size.apps[i].id == "win32:hkcu:MyTool" {
+            c_with_size.apps[i].estimated_size_kb = 4096
+            c_with_size.apps[i].size_source = "measured"
+        }
+    }
+    let fresh_hkcu = parse_apps_tsv(line2, 2000)
+    let (merged, delta) = merge_incremental_source(c_with_size, "hkcu", fresh_hkcu.view_of(), "fp_v2", 2000, 4)
+    assert merged.total_count == 3 && delta.unchanged == 1 && delta.added.is_empty() && delta.removed.is_empty()
+    let mt = filter_apps(merged.apps.view_of(), "My Tool", "all", "name")
+    assert mt.len() == 1 && mt[0].estimated_size_kb == 4096 && mt[0].size_source == "measured"
+
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/cache")
+        assert save_app_cache("/cache/apps.json", merged.clone())
+        assert load_app_cache("/cache/apps.json") is .Some(loaded) && loaded.total_count == 3 && loaded.fingerprint == "fp_v2"
+    }
+}

@@ -2,6 +2,7 @@
 namespace wb_bar
 
 pub extern service Desktop {
+    fn open_package(host: u32, id: [u8]) -> i32 = "wb_bar_open_package"
     fn open(mode: u8) -> i32 = "wb_bar_session_open"
     fn supervise(attempt: u32, mut elapsed: [u64]) -> i32 = "wb_bar_session_run"
     fn finish() -> i32 = "wb_bar_session_close"
@@ -68,6 +69,7 @@ priv fn desktop_entries() -> Vec<Entry> {
         Entry { label: "Lock this PC", target: "session:lock", glyph: 0xE72E },
         Entry { label: "Sign out", target: "session:power", args: "/l", glyph: 0xF3B1 },
         Entry { label: "Restart this PC", target: "session:power", args: "/r /t 0", glyph: 0xE777 },
+        Entry { label: "Windows Task Manager", target: "system:Taskmgr.exe", glyph: 0xE9D9 },
         Entry { label: "Shut down", target: "session:power", args: "/s /t 0", glyph: 0xE7E8 }
     ]
 }
@@ -237,6 +239,11 @@ priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appear
             wb_native.apply_theme()
             let _ = Desktop.execute(id)
             apply_pins(pins)
+        } else if id == 11 {
+            // Rebind pins by stable path after native catalog indices change.
+            let _ = Desktop.execute(id)
+            apply_pins(pins)
+            let _ = Desktop.execute(3)
         } else if id == 3 && (test_mode == 0 || test_mode == 4 || test_mode == 7) {
             pins = change_pins(path, pins)
             apply_pins(pins)
@@ -276,6 +283,12 @@ priv fn supervise(mode: u8) -> u8 needs { Desktop, std.sys.Stdio } {
 }
 
 pub fn desktop_main(args: [str]) -> u8 needs { Desktop, wb_native.Appearance, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if args[0] == "--open-package" {
+        if args.len() != 3 { return 2 }
+        let host_pid = std.num.parse_u64(args[1]) ?? 0
+        if host_pid == 0 || host_pid > 4294967295 { return 2 }
+        return if Desktop.open_package(host_pid.to_u32(), args[2]) == 0 { 0 } else { 1 }
+    }
     if args[0] == "--return" { return if Desktop.back() == 0 { 0 } else { 1 } }
     if args[0] == "--host" {
         if args.len() != 3 { return 2 }

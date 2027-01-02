@@ -1,9 +1,9 @@
 Package {
     name: "wb_files"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "wb_files.main"
-    caps: [.Clock, .Env, .Fs, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Stdio, .Process, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep {
             name: "wb_native"
@@ -15,6 +15,14 @@ Package {
             name: "wb_core"
             source: .Path { path: "../wb_core" }
             caps: [.Clock, .Env, .Fs]
+        },
+        Dep {
+            name: "requiem_archive"
+            source: .Git {
+                url: "https://github.com/HumanDotPy/RequiemArchive.git"
+                rev: "398fcdfeb6716a75da8fa0ad898fa768fd660cbe"
+            }
+            caps: [.Clock, .Fs, .Scheduler]
         }
     ]
     ffi: Ffi {

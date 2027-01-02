@@ -1,7 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "../zrq_gov_tray/c/tm_model.c"
 #include "../zrq_gov_tray/c/flight_log.h"
-#include "../zrq_gov/c/processor_groups.h"
+#include "../zrq_gov_core/c/processor_groups.h"
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"telemetry fixture failed at %d\n",__LINE__);return 1;}}while(0)
 static TmViewModel m;
 static ZrqFullFrame f;
