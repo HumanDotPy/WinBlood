@@ -16,14 +16,29 @@ static int is_host(DWORD pid) {
     return h&&GetWindowThreadProcessId(h,&owner)&&owner==pid;
 }
 
-// EnumWindows walks this helper's desktop. A UWP top level can belong to
+// EnumDesktopWindows walks this helper's desktop. A UWP top level can belong to
 // ApplicationFrameHost while its child belongs to the activation PID.
-typedef struct { DWORD pid; HWND found; } PackageView;
+typedef struct { DWORD pid; HWND found; const WCHAR *id; HWND prior; } PackageView;
+
+// Single-instance apps can hand activation to a different process. Accept
+// only an exact package app identity, never the window title or exe name.
+static int package_owner(DWORD pid,const PackageView *view,HWND frame) {
+    if(!pid) return 0;
+    if(pid==view->pid) return 1;
+    if(view->prior&&frame!=GetForegroundWindow()) return 0;
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process) return 0;
+    WCHAR actual[APPLICATION_USER_MODEL_ID_MAX_LENGTH+1];
+    UINT32 size=ARRAYSIZE(actual);
+    LONG status=GetApplicationUserModelId(process,&size,actual);
+    CloseHandle(process);
+    return status==ERROR_SUCCESS&&!_wcsicmp(actual,view->id);
+}
 static BOOL CALLBACK find_package_child(HWND h,LPARAM value) {
     PackageView *view=(PackageView*)value;
     DWORD pid=0;
     GetWindowThreadProcessId(h,&pid);
-    if(pid!=view->pid||!IsWindowVisible(h)) return TRUE;
+    if(!IsWindowVisible(h)||!package_owner(pid,view,GetAncestor(h,GA_ROOT))) return TRUE;
     view->found=h;
     return FALSE;
 }
@@ -34,10 +49,10 @@ static BOOL CALLBACK find_package_frame(HWND h,LPARAM value) {
     if(!IsWindowVisible(h)||IsIconic(h)||!GetWindowRect(h,&rect)||IsRectEmpty(&rect)||
        !MonitorFromRect(&rect,MONITOR_DEFAULTTONULL)) return TRUE;
     GetWindowThreadProcessId(h,&pid);
-    if(pid!=view->pid) {
+    if(!package_owner(pid,view,h)) {
         WCHAR cls[80];
         if(!GetClassNameW(h,cls,ARRAYSIZE(cls))||wcscmp(cls,L"ApplicationFrameWindow")) return TRUE;
-        PackageView child={view->pid,NULL};
+        PackageView child=*view;
         EnumChildWindows(h,find_package_child,(LPARAM)&child);
         if(!child.found) return TRUE;
     }
@@ -47,14 +62,16 @@ static BOOL CALLBACK find_package_frame(HWND h,LPARAM value) {
 }
 static HRESULT activate_visible(const WCHAR *id,DWORD host) {
     DWORD pid=0;
+    HDESK desktop=GetThreadDesktop(GetCurrentThreadId());
+    PackageView before={0,NULL,id,NULL};
+    EnumDesktopWindows(desktop,find_package_frame,(LPARAM)&before);
     HRESULT hr=activate_with_pid(id,&pid);
-    if(FAILED(hr)) return hr;
-    if(!pid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     ULONGLONG deadline=GetTickCount64()+30000;
     while(is_host(host)) {
-        PackageView view={pid,NULL};
-        EnumWindows(find_package_frame,(LPARAM)&view);
+        PackageView view={SUCCEEDED(hr)?pid:0,NULL,id,before.found};
+        EnumDesktopWindows(desktop,find_package_frame,(LPARAM)&view);
         if(view.found) return S_OK;
+        if(FAILED(hr)) return hr;
         if(GetTickCount64()>=deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         Sleep(250);
     }
