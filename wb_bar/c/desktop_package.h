@@ -16,6 +16,51 @@ static int is_host(DWORD pid) {
     return h&&GetWindowThreadProcessId(h,&owner)&&owner==pid;
 }
 
+// EnumWindows walks this helper's desktop. A UWP top level can belong to
+// ApplicationFrameHost while its child belongs to the activation PID.
+typedef struct { DWORD pid; HWND found; } PackageView;
+static BOOL CALLBACK find_package_child(HWND h,LPARAM value) {
+    PackageView *view=(PackageView*)value;
+    DWORD pid=0;
+    GetWindowThreadProcessId(h,&pid);
+    if(pid!=view->pid||!IsWindowVisible(h)) return TRUE;
+    view->found=h;
+    return FALSE;
+}
+static BOOL CALLBACK find_package_frame(HWND h,LPARAM value) {
+    PackageView *view=(PackageView*)value;
+    DWORD pid=0,cloak=0;
+    RECT rect;
+    if(!IsWindowVisible(h)||IsIconic(h)||!GetWindowRect(h,&rect)||IsRectEmpty(&rect)||
+       !MonitorFromRect(&rect,MONITOR_DEFAULTTONULL)) return TRUE;
+    GetWindowThreadProcessId(h,&pid);
+    if(pid!=view->pid) {
+        WCHAR cls[80];
+        if(!GetClassNameW(h,cls,ARRAYSIZE(cls))||wcscmp(cls,L"ApplicationFrameWindow")) return TRUE;
+        PackageView child={view->pid,NULL};
+        EnumChildWindows(h,find_package_child,(LPARAM)&child);
+        if(!child.found) return TRUE;
+    }
+    if(FAILED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof(cloak)))||cloak) return TRUE;
+    view->found=h;
+    return FALSE;
+}
+static HRESULT activate_visible(const WCHAR *id,DWORD host) {
+    DWORD pid=0;
+    HRESULT hr=activate_with_pid(id,&pid);
+    if(FAILED(hr)) return hr;
+    if(!pid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    ULONGLONG deadline=GetTickCount64()+30000;
+    while(is_host(host)) {
+        PackageView view={pid,NULL};
+        EnumWindows(find_package_frame,(LPARAM)&view);
+        if(view.found) return S_OK;
+        if(GetTickCount64()>=deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        Sleep(250);
+    }
+    return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+}
+
 // Some applications report successful activation while Explorer is still
 // setting up its desktop. Retry only a persistently cloaked window in the
 // returned process. Never duplicate a visible app or retry one the user closed.
@@ -53,10 +98,10 @@ int32_t wb_bar_open_package(uint32_t host,const char *s,size_t len) {
     if(!host||!is_host(host)||!len||len>1024||!convert(s,len,id,ARRAYSIZE(id))) return 2;
     HRESULT hr=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
     if(FAILED(hr)) return 3;
-    hr=activate_package(id);
+    hr=activate_visible(id,host);
     if(FAILED(hr)&&is_host(host)) {
         StringCchPrintfW(message,ARRAYSIZE(message),
-            L"Windows could not open %ls in WinBlood (0x%08lX).\n\n"
+            L"WinBlood could not confirm a visible window for %ls (0x%08lX).\n\n"
             L"End this trial and retry the app on the Windows desktop? Your other apps will stay open.",id,hr);
         if(MessageBoxW(NULL,message,L"WinBlood Start",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES&&is_host(host)) {
             // Ask the guardian for the normal handoff, without closing user apps.

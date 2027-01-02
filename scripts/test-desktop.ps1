@@ -22,6 +22,10 @@ try {
     $original=Read-ShellValue
     $owners=Get-DesktopOwners
     & "$PSScriptRoot/one-login.ps1" -Action Test -Payload $Payload
+    clang "$PSScriptRoot/test-desktop-apps.c" -o "$work/test-desktop-apps.exe"
+    if($LASTEXITCODE){throw 'AppsFolder driver compilation failed'}
+    & "$work/test-desktop-apps.exe"
+    if($LASTEXITCODE){throw "Packaged app discovery failed ($LASTEXITCODE)"}
     clang "$PSScriptRoot/test-desktop-launch.c" -o "$work/test-desktop-launch.exe"
     if($LASTEXITCODE){throw 'Shortcut driver compilation failed'}
     & "$work/test-desktop-launch.exe"

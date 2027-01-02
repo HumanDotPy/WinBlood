@@ -239,6 +239,11 @@ priv fn host(parent: u32, test_mode: u8) -> u8 needs { Desktop, wb_native.Appear
             wb_native.apply_theme()
             let _ = Desktop.execute(id)
             apply_pins(pins)
+        } else if id == 11 {
+            // Rebind pins by stable path after native catalog indices change.
+            let _ = Desktop.execute(id)
+            apply_pins(pins)
+            let _ = Desktop.execute(3)
         } else if id == 3 && (test_mode == 0 || test_mode == 4 || test_mode == 7) {
             pins = change_pins(path, pins)
             apply_pins(pins)

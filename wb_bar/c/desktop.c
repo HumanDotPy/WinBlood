@@ -26,7 +26,7 @@ int32_t wb_bar_place(uint64_t index,uint64_t x,uint64_t y,uint64_t r,uint64_t b)
 uint64_t wb_bar_task_count(void);
 
 enum { MAX_DISPLAYS=16, MAX_TASKS=256, MAX_ENTRIES=4096, MAX_ICONS=32,
-       CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_CLIP_MENU=9,CMD_CLIP_READ=10,CMD_ENTRY=100 };
+       CMD_TILE=1,CMD_THEME=2,CMD_PIN=3,CMD_GROUP=4,CMD_CLIP_MENU=9,CMD_CLIP_READ=10,CMD_CATALOG=11,CMD_ENTRY=100 };
 typedef struct {
     HMONITOR monitor;
     WCHAR device[CCHDEVICENAME];
@@ -135,12 +135,67 @@ static void scan_links(const WCHAR *dir,int depth) {
     } while(FindNextFileW(find,&fd));
     FindClose(find);
 }
+#include "desktop_apps.h"
+#define APPS_READY (WM_APP+141)
+static AppCatalog *packages;
+static PVOID volatile incoming;
+static LONG volatile scan_running;
+static int primary_catalog;
+static DWORD WINAPI scan_apps(void *sender) {
+    AppCatalog *apps=calloc(1,sizeof(*apps));
+    if(apps) {
+        HRESULT hr=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+        if(SUCCEEDED(hr)) {
+            hr=enumerate_applications(apps);
+            CoUninitialize();
+        }
+        if(FAILED(hr)) { free(apps); apps=NULL; }
+    }
+    // Never dereference pointers from messages sent by other processes.
+    InterlockedExchangePointer(&incoming,apps);
+    InterlockedExchange(&scan_running,2);
+    PostMessageW((HWND)sender,APPS_READY,0,0);
+    return 0;
+}
+static void request_apps(void) {
+    if(!primary_catalog||scan_running) return;
+    InterlockedExchange(&scan_running,1);
+    HANDLE thread=CreateThread(NULL,0,scan_apps,control,0,NULL);
+    if(thread) CloseHandle(thread);
+    else InterlockedExchange(&scan_running,0);
+}
+static const WCHAR *system_package(const WCHAR *target) {
+    if(!wcscmp(target,L"system:calc.exe")) return L"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+    if(!wcscmp(target,L"system:notepad.exe")) return L"Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+    return NULL;
+}
+static const WCHAR *installed_target(const WCHAR *target) {
+    const WCHAR *id=system_package(target);
+    if(id&&packages) for(UINT i=0;i<packages->count;i++)
+        if(!_wcsicmp(packages->items[i].id,id)) return id;
+    return NULL;
+}
+static void add_registered_apps(void) {
+    if(!packages) return;
+    const WCHAR *calc=system_package(L"system:calc.exe"),*notes=system_package(L"system:notepad.exe");
+    for(UINT k=0;k<packages->count&&nentries<MAX_ENTRIES;k++){
+        RegisteredApplication *app=&packages->items[k];
+        if(!_wcsicmp(app->id,calc)||!_wcsicmp(app->id,notes)) continue;
+        Entry *e=&entries[nentries];
+        if(FAILED(StringCchPrintfW(e->path,ARRAYSIZE(e->path),L"shell:AppsFolder\\%ls",app->id))) continue;
+        StringCchCopyW(e->name,ARRAYSIZE(e->name),app->name);
+        e->args[0]=0; e->glyph=0xe71d;
+        nentries++;
+    }
+}
+
 static void catalog(void) {
     nentries=builtin;
     for(int i=0;i<2;i++) {
         WCHAR dir[MAX_PATH];
         if(SUCCEEDED(SHGetFolderPathW(NULL,i?CSIDL_COMMON_PROGRAMS:CSIDL_PROGRAMS,NULL,0,dir))) scan_links(dir,0);
     }
+    add_registered_apps();
     qsort(entries+builtin,nentries-builtin,sizeof(Entry),compare_entries);
 }
 static void layout_items(void);
@@ -195,6 +250,8 @@ static int launch(Entry *e) {
         launch_error=open_shortcut(e->path,e->name);
         return SUCCEEDED(launch_error);
     }
+    const WCHAR *id=installed_target(e->path);
+    if(id) { launch_error=open_package(id); return SUCCEEDED(launch_error); }
     WCHAR path[MAX_PATH],system[MAX_PATH];
     if(e<entries+builtin&&!wcscmp(e->path,L"shell:recent")) { recent_documents(current); return 1; }
     if(e<entries+builtin&&!wcsncmp(e->path,L"session:",8)) {
@@ -1199,9 +1256,15 @@ static LRESULT CALLBACK guardian_proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         return 0;
     case WM_DISPLAYCHANGE: request_rebuild(); return 0;
     case WM_CLIPBOARDUPDATE: clip_pending=listening; return 0;
+    case APPS_READY:
+        if(InterlockedCompareExchange(&scan_running,0,2)==2) {
+            AppCatalog *fresh=InterlockedExchangePointer(&incoming,NULL);
+            if(fresh) { free(packages); packages=fresh; command=CMD_CATALOG; }
+        }
+        return 0;
     case WM_TIMECHANGE: redraw(); return 0;
     case WM_TIMER:
-        if(w==5) { KillTimer(h,5); catalog(); filter_start(); redraw(); }
+        if(w==5) { KillTimer(h,5); request_apps(); command=CMD_CATALOG; }
         if(w==1) redraw();
         if(w==4) { KillTimer(h,4); fit_apps(GetForegroundWindow()); }
         if(w==2) { KillTimer(h,2); refresh_pending=0; refresh(); }
@@ -1435,7 +1498,7 @@ int32_t wb_bar_host_init(uint32_t parent,uint8_t mode) {
     }
     refresh_desktop();
     if(!rebuild()) return -1;
-    if(mode==4) open_package=request_package;
+    if(mode==4) { open_package=request_package; primary_catalog=1; request_apps(); }
     switchable=mode==WB_SWITCHER;
     if(testing) {
         int failure=smoke();
@@ -1490,6 +1553,9 @@ int32_t wb_bar_execute(uint32_t id) {
     if(id==CMD_THEME) {
         catalog(); refresh_desktop();
         if(!rebuild()) stopping=1;
+    } else if(id==CMD_CATALOG) {
+        npins=0;
+        catalog();
     } else if(id==CMD_PIN) filter_start();
     else if(id>=CMD_ENTRY&&id-CMD_ENTRY<(UINT)nentries) {
         Entry *e=&entries[id-CMD_ENTRY];
@@ -1513,6 +1579,7 @@ int32_t wb_bar_host_close(void) {
     release_displays();
     DestroyWindow(banner); DestroyWindow(calendar); DestroyWindow(start); DestroyWindow(control);
     while(nicons) remove_icon(nicons-1);
+    free(packages);
     free(entries);
     wb_detach();
     OleUninitialize();

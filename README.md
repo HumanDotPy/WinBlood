@@ -52,6 +52,8 @@ Shortcuts other than Return are best effort. The gear includes native audio cont
 
 `wb-bar.exe --shell` hosts the inherited Default desktop and refuses an existing Explorer shell or taskbar. The guardian restarts a failing host up to three times. Return, guardian loss or exhaustion of those retries requests Explorer on the same desktop. This mode leaves the sign-in configuration alone.
 
+In primary mode, Start loads registered apps from the current user's AppsFolder in the background. Packaged launch requests run in a separate helper. It looks for a visible window on this desktop, including a hosted application frame with a child owned by the activated process. If activation fails or the window never appears, Start offers recovery. Choose **No** to keep WinBlood running. Some UWP apps still require Windows shell services, so a successful activation alone does not establish compatibility.
+
 **Experimental one-login test for a disposable profile only.** Save work and take a VM snapshot first. Use a stable local installation path. Do not update, move or remove the payload during the test. Run these commands in PowerShell 7 from the checkout. Substitute the installed folder.
 
 ```powershell
